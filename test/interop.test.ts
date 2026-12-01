@@ -1,0 +1,379 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { describe, expect, it } from "vitest";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionToolContext,
+  SessionEntry,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import piDcpExtension from "../src/index.ts";
+import type { SessionReader } from "../src/types.ts";
+
+type AnyRecord = Record<string, unknown>;
+
+interface ToolCallResult {
+  content: Array<{ type: "text"; text: string }>;
+  details: AnyRecord | undefined;
+  isError: boolean | undefined;
+}
+
+/**
+ * Lightweight in-memory Pi Runtime Harness supporting branching (/tree, /undo),
+ * chained context & tool_result hooks, and zero-coupling multi-extension execution.
+ */
+class MockPiRuntime {
+  private entries = new Map<string, SessionEntry>();
+  private insertionOrder: SessionEntry[] = [];
+  private leafId: string | null = null;
+  private tools = new Map<string, ToolDefinition<AnyRecord, AnyRecord>>();
+  private listeners = new Map<string, Array<(event: AnyRecord, ctx: ExtensionContext) => unknown>>();
+  private nextId = 1;
+  public statusText: string | undefined;
+
+  public readonly api: ExtensionAPI;
+  public readonly sessionManager: SessionReader;
+  public readonly ctx: ExtensionContext;
+
+  constructor(private readonly sessionDir: string) {
+    // SAFETY: the harness implements the read-only subset of SessionManager that
+    // both extensions use (cwd/dir/id/file/entries/branch/leaf).
+    this.sessionManager = {
+      getCwd: () => this.sessionDir,
+      getSessionDir: () => this.sessionDir,
+      getSessionId: () => "integration-sess",
+      getSessionFile: () => path.join(this.sessionDir, "integration.jsonl"),
+      getEntries: () => [...this.insertionOrder],
+      getEntry: (id: string) => this.entries.get(id),
+      getBranch: (fromId?: string) => {
+        const target = fromId ?? this.leafId;
+        const chain: SessionEntry[] = [];
+        let cursor = target ? this.entries.get(target) : undefined;
+        while (cursor) {
+          chain.push(cursor);
+          cursor = cursor.parentId ? this.entries.get(cursor.parentId) : undefined;
+        }
+        return chain.reverse();
+      },
+      getLeafId: () => this.leafId,
+    } as unknown as SessionReader;
+
+    // SAFETY: only the UI surface DCP touches (notify/setStatus) is implemented.
+    this.ctx = {
+      cwd: this.sessionDir,
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        setStatus: (_key: string, text: string | undefined) => {
+          this.statusText = text;
+        },
+      },
+      sessionManager: this.sessionManager,
+    } as unknown as ExtensionContext;
+
+    // SAFETY: only the registration surface the extensions under test use is implemented.
+    this.api = {
+      registerTool: (def: ToolDefinition<AnyRecord, AnyRecord>) => {
+        this.tools.set(def.name, def);
+      },
+      appendEntry: (customType: string, data: unknown) => {
+        this.appendRaw({
+          type: "custom",
+          id: `c_${this.nextId++}`,
+          parentId: this.leafId,
+          timestamp: new Date().toISOString(),
+          customType,
+          data,
+        } as SessionEntry);
+      },
+      on: (event: string, handler: (event: AnyRecord, ctx: ExtensionContext) => unknown) => {
+        const list = this.listeners.get(event) ?? [];
+        list.push(handler);
+        this.listeners.set(event, list);
+        return () => {
+          const idx = list.indexOf(handler);
+          if (idx >= 0) list.splice(idx, 1);
+        };
+      },
+    } as unknown as ExtensionAPI;
+  }
+
+  private appendRaw(entry: SessionEntry): SessionEntry {
+    this.entries.set(entry.id, entry);
+    this.insertionOrder.push(entry);
+    this.leafId = entry.id;
+    return entry;
+  }
+
+  appendMessage(message: AgentMessage): SessionEntry {
+    return this.appendRaw({
+      type: "message",
+      id: `m_entry_${this.nextId++}`,
+      parentId: this.leafId,
+      timestamp: new Date().toISOString(),
+      message,
+    } as SessionEntry);
+  }
+
+  async navigateTree(targetLeafId: string | null): Promise<void> {
+    const oldLeafId = this.leafId;
+    this.leafId = targetLeafId;
+    for (const h of this.listeners.get("session_tree") ?? []) {
+      await h({ newLeafId: targetLeafId, oldLeafId }, this.ctx);
+    }
+  }
+
+  async emitSessionStart(): Promise<void> {
+    for (const h of this.listeners.get("session_start") ?? []) {
+      await h({ reason: "startup" }, this.ctx);
+    }
+  }
+
+  async runContextHook(): Promise<AgentMessage[]> {
+    let messages: AgentMessage[] = this.sessionManager
+      .getBranch()
+      .filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message")
+      .map((e) => structuredClone(e.message));
+
+    for (const h of this.listeners.get("context") ?? []) {
+      const res = (await h({ messages }, this.ctx)) as { messages?: AgentMessage[] } | undefined;
+      if (res && Array.isArray(res.messages)) {
+        messages = res.messages;
+      }
+    }
+    return messages;
+  }
+
+  async callTool(
+    name: string,
+    params: AnyRecord,
+    toolCallId = `tc_${this.nextId++}`
+  ): Promise<ToolCallResult> {
+    const tool = this.tools.get(name);
+    if (!tool) throw new Error(`Tool not registered: ${name}`);
+
+    // Simulate Pi persisting the assistant toolCall before tool execution
+    this.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: toolCallId, name, arguments: params }],
+    } as unknown as AgentMessage);
+
+    // SAFETY: this.ctx implements the hook-facing surface; tool execution in the
+    // harness never touches the extra tools/executeTool members.
+    const toolCtx = this.ctx as unknown as ExtensionToolContext;
+    const executed = (await tool.execute(toolCallId, params, undefined, undefined, toolCtx)) as {
+      content: Array<{ type: "text"; text: string }>;
+      details?: AnyRecord;
+      isError?: boolean;
+    };
+
+    let event = {
+      toolName: name,
+      toolCallId,
+      input: params,
+      content: executed.content,
+      details: executed.details,
+      isError: executed.isError ?? false,
+    };
+
+    for (const h of this.listeners.get("tool_result") ?? []) {
+      const patch = (await h(event, this.ctx)) as
+        | { content?: typeof event.content; details?: unknown; isError?: boolean }
+        | undefined;
+      if (patch) {
+        event = {
+          ...event,
+          content: patch.content ?? event.content,
+          details: (patch.details !== undefined ? patch.details : event.details) as AnyRecord | undefined,
+          isError: patch.isError !== undefined ? patch.isError : event.isError,
+        };
+      }
+    }
+
+    const result: ToolCallResult = {
+      content: event.content,
+      details: event.details,
+      isError: event.isError,
+    };
+
+    this.appendMessage({
+      role: "toolResult",
+      toolCallId,
+      toolName: name,
+      content: result.content,
+      details: result.details,
+      isError: result.isError ?? false,
+    } as unknown as AgentMessage);
+
+    return result;
+  }
+
+  getToolNames(): string[] {
+    return Array.from(this.tools.keys());
+  }
+}
+
+/**
+ * The cross-plugin test needs a sibling pi-session-search checkout. Keep the two
+ * repositories independently cloneable: point PI_SESSION_SEARCH_PATH at a local
+ * checkout, or place this repo next to pi-session-search.
+ */
+const siblingRoot =
+  process.env.PI_SESSION_SEARCH_PATH ??
+  path.resolve(import.meta.dirname, "..", "..", "pi-session-search");
+const siblingEntry = path.join(siblingRoot, "src", "index.ts");
+const hasSibling = fs.existsSync(siblingEntry);
+
+async function loadSessionSearchExtension(): Promise<(pi: ExtensionAPI) => void> {
+  const mod = (await import(
+    /* @vite-ignore */ pathToFileURL(siblingEntry).href
+  )) as { default: (pi: ExtensionAPI) => void };
+  return mod.default;
+}
+
+describe("end-to-end integration: pi-dcp standalone", () => {
+  it("registers only `compress` and serves ID markers without any helper extension", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-standalone-"));
+    try {
+      const runtime = new MockPiRuntime(tmpDir);
+      piDcpExtension(runtime.api);
+      await runtime.emitSessionStart();
+
+      expect(runtime.getToolNames()).toEqual(["compress"]);
+
+      runtime.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "Investigate TokenRefreshTimeout in src/auth/refresh.ts" }],
+      } as unknown as AgentMessage);
+
+      const projected = await runtime.runContextHook();
+      expect(projected.length).toBe(1);
+      expect(JSON.stringify(projected[0])).toContain("@m1@");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(!hasSibling)("end-to-end integration: pi-session-search + pi-dcp", () => {
+  it("supports full lifecycle: 2x compress -> recursive merge -> hallucinated ID recovery -> /undo & /tree -> synchronous recall enrichment", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-full-"));
+    try {
+      const runtime = new MockPiRuntime(tmpDir);
+      const piSessionSearchExtension = await loadSessionSearchExtension();
+      piSessionSearchExtension(runtime.api);
+      piDcpExtension(runtime.api);
+
+      expect(runtime.getToolNames().sort()).toEqual(["compress", "session_search"]);
+      await runtime.emitSessionStart();
+
+      // Phase 1 conversation (m1..m2)
+      runtime.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "Investigate TokenRefreshTimeout in src/auth/refresh.ts" }],
+      } as unknown as AgentMessage);
+      runtime.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "Found race condition in TokenRefreshTimeout lock guard." }],
+      } as unknown as AgentMessage);
+
+      // Phase 2 conversation (m3..m4)
+      runtime.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "Patch refresh.ts and run tests" }],
+      } as unknown as AgentMessage);
+      const checkpointBeforeCompress = runtime.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "Patched refresh.ts and all auth tests pass." }],
+      } as unknown as AgentMessage);
+
+      // Verify context projection injects @m1@..@m4@
+      const ctxBefore = await runtime.runContextHook();
+      expect(ctxBefore.length).toBe(4);
+      expect(JSON.stringify(ctxBefore[0])).toContain("@m1@");
+      expect(JSON.stringify(ctxBefore[3])).toContain("@m4@");
+
+      // Trigger hallucinated ID error (EC-03) -> verify SSOT & valid preset returned
+      const badCall = await runtime.callTool("compress", {
+        startId: "m999",
+        endId: "m4",
+        title: "Bad call",
+        summary: "Should fail",
+      });
+      expect(badCall.isError).toBe(true);
+      const badText = badCall.content[0].text;
+      expect(badText).toContain("--- Valid ID Space (SSOT) ---");
+      expect(badText).toContain("--- Ready-to-Use Valid Presets (pick one to retry) ---");
+
+      // Compress #1: m1..m2 -> b1
+      const c1 = await runtime.callTool("compress", {
+        startId: "m1",
+        endId: "m2",
+        title: "Auth race condition root cause",
+        summary: "Identified TokenRefreshTimeout race in src/auth/refresh.ts.",
+        priority: 2,
+      });
+      expect(c1.isError).toBeFalsy();
+      expect(c1.content[0].text).toContain("new block #b1");
+
+      // Compress #2: m3..m4 -> b2
+      const c2 = await runtime.callTool("compress", {
+        startId: "m3",
+        endId: "m4",
+        title: "Auth patch & verification",
+        summary: "Patched refresh.ts and verified tests.",
+        priority: 2,
+      });
+      expect(c2.isError).toBeFalsy();
+      expect(c2.content[0].text).toContain("new block #b2");
+
+      // Recursive merge #3: b1..b2 -> b3 (depth: 1)
+      const c3 = await runtime.callTool("compress", {
+        startId: "b1",
+        endId: "b2",
+        title: "Auth module milestone",
+        summary: "Root-caused and fixed TokenRefreshTimeout end-to-end.",
+        priority: 1,
+      });
+      expect(c3.isError).toBeFalsy();
+      expect(c3.content[0].text).toContain("new block #b3");
+      expect(c3.content[0].text).toContain("depth: 1");
+
+      // Synchronous recall enrichment via session_search (penetrating b3 -> b1 leaf block!)
+      const searchRes = await runtime.callTool("session_search", {
+        query: "TokenRefreshTimeout",
+      });
+      expect(searchRes.isError).toBeFalsy();
+      const enrichedText = searchRes.content[0].text;
+      expect(enrichedText).toContain("[session_search + DCP Recall]");
+      expect(enrichedText).toContain("#b3 (top-level) -> #b1 (leaf)");
+      expect(enrichedText).toContain("Found race condition in TokenRefreshTimeout lock guard.");
+      expect(searchRes.details?.dcpEnriched).toBe(true);
+
+      // Simulate /undo + /tree back to checkpointBeforeCompress (EC-01 & EC-02)
+      await runtime.navigateTree(checkpointBeforeCompress.id);
+      const ctxAfterUndo = await runtime.runContextHook();
+      // All 4 original messages restored as active, zero DCP blocks present on this branch!
+      expect(ctxAfterUndo.length).toBe(4);
+      expect(JSON.stringify(ctxAfterUndo[0])).not.toContain("[DCP Block");
+      expect(JSON.stringify(ctxAfterUndo[0])).toContain("@m1@");
+
+      // New branch can compress cleanly without any state corruption
+      const cNewBranch = await runtime.callTool("compress", {
+        startId: "m1",
+        endId: "m4",
+        title: "New branch summary",
+        summary: "Fresh compression on alternate branch.",
+      });
+      expect(cNewBranch.isError).toBeFalsy();
+      expect(cNewBranch.content[0].text).toContain("new block #b1");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

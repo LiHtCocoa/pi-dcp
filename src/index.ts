@@ -1,0 +1,241 @@
+import * as crypto from "node:crypto";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { loadPiDcpConfig } from "./config.ts";
+import {
+  formatCompressErrorResponse,
+  formatCompressSuccessResponse,
+} from "./id-space.ts";
+import { projectContextMessages } from "./projector.ts";
+import {
+  cleanupExpiredRecallFiles,
+  enrichSessionSearchResult,
+  isSessionSearchDetails,
+} from "./recall-enricher.ts";
+import { DcpStateCache, getTopLevelBlocks } from "./tree-store.ts";
+import {
+  DCP_CUSTOM_TYPE,
+  DCP_SCHEMA_VERSION,
+  type DcpBlockRecord,
+  type DcpChildRef,
+  type DcpRuntimeState,
+  type PiDcpConfig,
+} from "./types.ts";
+import { findActiveTurnStartSlotIdx, validateCompressRange } from "./validator.ts";
+
+export const CompressParams = Type.Object({
+  startId: Type.String({
+    description:
+      "Start boundary of the range to compress: an active message marker (e.g. 'm5' or '@m5@') or an existing top-level block anchor (e.g. 'b1').",
+  }),
+  endId: Type.String({
+    description:
+      "End boundary (inclusive) of the range to compress: an active message marker (e.g. 'm18') or a top-level block anchor (e.g. 'b2'). Must be at or after startId in timeline order.",
+  }),
+  title: Type.String({
+    description:
+      "Concise semantic title describing the completed sub-task or topic (max 80 chars).",
+  }),
+  summary: Type.String({
+    description:
+      "Self-contained On-policy summary preserving key decisions, exact file paths, symbol names, verified facts, and unresolved constraints.",
+  }),
+  priority: Type.Optional(
+    Type.Number({
+      minimum: 1,
+      maximum: 5,
+      default: 3,
+      description:
+        "Retention importance: 1 = critical architectural decision, 5 = low-value exploratory chatter.",
+    })
+  ),
+});
+
+function formatStatusBar(state: DcpRuntimeState): string | undefined {
+  const topBlocks = getTopLevelBlocks(state);
+  if (topBlocks.length === 0) return undefined;
+  const totalSaved = topBlocks.reduce((sum, blk) => sum + Math.max(0, blk.estimatedSavedChars), 0);
+  const savedLabel =
+    totalSaved >= 1000 ? `${(totalSaved / 1000).toFixed(1)}k` : `${totalSaved}`;
+  return `DCP: ${topBlocks.length} blk${topBlocks.length > 1 ? "s" : ""} (~${savedLabel} chars saved)`;
+}
+
+function updateStatusBar(ctx: ExtensionContext, state: DcpRuntimeState, config: PiDcpConfig): void {
+  if (!ctx.hasUI) return;
+  if (!config.ui.showStatusBar) {
+    ctx.ui.setStatus("pi-dcp", undefined);
+    return;
+  }
+  ctx.ui.setStatus("pi-dcp", formatStatusBar(state));
+}
+
+export default function piDcpExtension(pi: ExtensionAPI): void {
+  const stateCache = new DcpStateCache();
+  let config: PiDcpConfig = loadPiDcpConfig();
+
+  const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
+    stateCache.invalidate();
+    const state = stateCache.getOrRebuild(ctx.sessionManager);
+    updateStatusBar(ctx, state, config);
+    return state;
+  };
+
+  // Lifecycle 1: session_start (handles startup, reload, new, resume, and fork)
+  pi.on("session_start", async (_event, ctx) => {
+    config = loadPiDcpConfig({ cwd: ctx.cwd });
+    rebuildAndRefresh(ctx);
+    // Fire-and-forget async cleanup of expired recall overflow files
+    void cleanupExpiredRecallFiles(config.recall.tempFileRetentionDays);
+  });
+
+  // Lifecycle 2: session_tree (/tree navigation and /undo)
+  pi.on("session_tree", async (_event, ctx) => {
+    rebuildAndRefresh(ctx);
+  });
+
+  // Lifecycle 3: session_shutdown (clear in-memory cache and status indicator)
+  pi.on("session_shutdown", async (_event, ctx) => {
+    stateCache.invalidate();
+    if (ctx.hasUI) {
+      ctx.ui.setStatus("pi-dcp", undefined);
+    }
+  });
+
+  // Lifecycle 4: context — pure read-only projection before each LLM request
+  pi.on("context", async (event, ctx) => {
+    const state = stateCache.getOrRebuild(ctx.sessionManager);
+    const projected = projectContextMessages(event.messages, state, config);
+    return { messages: projected };
+  });
+
+  // Lifecycle 5: tool_result — synchronous recall enrichment for pi-session-search
+  pi.on("tool_result", async (event, ctx) => {
+    if (event.toolName !== "session_search") return;
+    if (event.isError) return;
+    if (!isSessionSearchDetails(event.details)) return;
+
+    const state = stateCache.getOrRebuild(ctx.sessionManager);
+    const enriched = enrichSessionSearchResult(event.details, state, config.recall);
+
+    return {
+      content: [{ type: "text", text: enriched.enrichedText }],
+      details: {
+        ...event.details,
+        dcpEnriched: true,
+        expandedBlockIds: enriched.expandedBlockIds,
+        overflowFiles: enriched.overflowFiles,
+      },
+    };
+  });
+
+  // Single active compression tool: compress
+  pi.registerTool({
+    name: "compress",
+    label: "Compress Context",
+    description:
+      "Fold a completed chronological range of active messages (@mN@) and/or existing top-level blocks (bK) into a single hierarchical On-policy summary block. Raw history remains lossless in the session JSONL and can be recalled anytime via session_search. On invalid IDs or torn tool-call pairs, returns the authoritative Valid ID Space (SSOT) and ready-to-use valid presets.",
+    promptSnippet:
+      "Compress a completed range of messages or blocks (@mN@ / bK) into a hierarchical summary block",
+    promptGuidelines: [
+      "Use compress after finishing a self-contained sub-task to fold earlier exploratory messages into a concise On-policy summary block while keeping active work clean.",
+    ],
+    parameters: CompressParams,
+    executionMode: "sequential",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      const state = stateCache.getOrRebuild(ctx.sessionManager);
+      const activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
+
+      const validation = validateCompressRange(state, params.startId, params.endId, {
+        currentToolCallId: toolCallId,
+        activeTurnStartSlotIdx,
+      });
+
+      if (!validation.ok) {
+        const errorText = formatCompressErrorResponse(
+          state,
+          validation.errors,
+          { currentToolCallId: toolCallId, activeTurnStartSlotIdx },
+          validation.alignedSuggestion
+        );
+        return {
+          content: [{ type: "text", text: errorText }],
+          details: { ok: false, errors: validation.errors },
+          isError: true,
+        };
+      }
+
+      const trimmedTitle = params.title.trim().slice(0, 80);
+      const trimmedSummary = params.summary.trim();
+      const priority = Math.min(5, Math.max(1, Math.round(params.priority ?? 3)));
+
+      const children: DcpChildRef[] = validation.slots.map((slot) =>
+        slot.kind === "block"
+          ? { kind: "block", id: slot.blockId }
+          : { kind: "message", id: slot.entryId }
+      );
+
+      const depth = validation.maxChildDepth >= 0 ? validation.maxChildDepth + 1 : 0;
+      const estimatedSavedChars = Math.max(
+        0,
+        validation.estimatedOriginalChars - (trimmedTitle.length + trimmedSummary.length)
+      );
+
+      const record: DcpBlockRecord = {
+        version: DCP_SCHEMA_VERSION,
+        blockId: `blk_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        title: trimmedTitle,
+        summary: trimmedSummary,
+        priority,
+        depth,
+        children,
+        coveredMessageCount: validation.coveredEntryIds.length,
+        estimatedSavedChars,
+        createdAt: Date.now(),
+      };
+
+      // Persist branch-bound custom entry (contains only immutable entry.id / blockId)
+      pi.appendEntry(DCP_CUSTOM_TYPE, record);
+
+      // Rebuild state immediately to assign the new monotonic bK alias and refresh SSOT
+      const nextState = rebuildAndRefresh(ctx);
+      const hydrated = nextState.blocksById.get(record.blockId);
+      const nextActiveTurnStartSlotIdx = findActiveTurnStartSlotIdx(nextState, toolCallId);
+
+      const successText = hydrated
+        ? formatCompressSuccessResponse(
+            nextState,
+            hydrated,
+            validation.startAlias,
+            validation.endAlias,
+            { currentToolCallId: toolCallId, activeTurnStartSlotIdx: nextActiveTurnStartSlotIdx }
+          )
+        : `[DCP] Compressed (${validation.startAlias}..${validation.endAlias}) -> ${record.blockId}.`;
+
+      return {
+        content: [{ type: "text", text: successText }],
+        details: {
+          ok: true,
+          blockId: record.blockId,
+          alias: hydrated?.alias,
+          depth: record.depth,
+          coveredMessageCount: record.coveredMessageCount,
+          estimatedSavedChars: record.estimatedSavedChars,
+        },
+      };
+    },
+  });
+}
+
+export * from "./types.ts";
+export * from "./config.ts";
+export * from "./tree-store.ts";
+export * from "./validator.ts";
+export * from "./id-space.ts";
+export * from "./projector.ts";
+export * from "./recall-enricher.ts";

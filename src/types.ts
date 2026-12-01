@@ -1,0 +1,164 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+/**
+ * The three message roles DCP understands.
+ * Other AgentMessage variants (system, bashExecution, custom) never enter the
+ * runtime state, which only tracks standard role messages from the branch.
+ */
+export type StandardAgentMessage = Extract<
+  AgentMessage,
+  { role: "user" | "assistant" | "toolResult" }
+>;
+
+export type MessageContentBlock = Exclude<StandardAgentMessage["content"], string>[number];
+
+export function isStandardAgentMessage(
+  message: AgentMessage | null | undefined
+): message is StandardAgentMessage {
+  if (!message || typeof message !== "object") return false;
+  const role = (message as { role?: unknown }).role;
+  return role === "user" || role === "assistant" || role === "toolResult";
+}
+
+/** Read-only session view Pi hands to extension hooks and tool executions. */
+export type SessionReader = ExtensionContext["sessionManager"];
+
+export const DCP_CUSTOM_TYPE = "pi-dcp:block" as const;
+export const DCP_SCHEMA_VERSION = 1 as const;
+
+export interface DcpChildRef {
+  kind: "message" | "block";
+  /**
+   * - When kind === "message": Pi's immutable entry.id
+   * - When kind === "block": child DcpBlockRecord.blockId
+   */
+  id: string;
+}
+
+export interface DcpBlockRecord {
+  version: typeof DCP_SCHEMA_VERSION;
+  blockId: string;
+  title: string;
+  summary: string;
+  priority: number;
+  depth: number;
+  children: DcpChildRef[];
+  coveredMessageCount: number;
+  estimatedSavedChars: number;
+  createdAt: number;
+}
+
+export interface HydratedDcpBlock extends DcpBlockRecord {
+  /** Monotonic branch-local runtime alias ("b1", "b2", ...) — never persisted */
+  alias: string;
+  /** Pi custom entry.id where this block was appended */
+  entryId: string;
+}
+
+export interface BranchMessageNode {
+  entryId: string;
+  alias: string;
+  index: number;
+  role: "user" | "assistant" | "toolResult";
+  timestamp: number;
+  message: StandardAgentMessage;
+  textLength: number;
+}
+
+export type TimelineSlot =
+  | {
+      kind: "block";
+      alias: string;
+      blockId: string;
+      startMsgIdx: number;
+      endMsgIdx: number;
+    }
+  | {
+      kind: "message";
+      alias: string;
+      entryId: string;
+      msgIdx: number;
+    };
+
+export interface DcpRuntimeState {
+  leafId: string | null;
+  branchEntryCount: number;
+
+  // 1. Ordered standard messages and monotonic alias bidirectional maps
+  orderedMessages: BranchMessageNode[];
+  msgAliasToId: Map<string, string>;
+  msgIdToAlias: Map<string, string>;
+  msgIdToIndex: Map<string, number>;
+
+  // 2. Compression blocks and monotonic alias bidirectional maps
+  blocksById: Map<string, HydratedDcpBlock>;
+  blockAliasToId: Map<string, string>;
+  parentBlockOf: Map<string, string>;
+
+  // 3. Top-level timeline slots in chronological order
+  timelineSlots: TimelineSlot[];
+
+  // 4. Reverse indices for O(1) recall enrichment
+  /** entry.id -> ancestor chain from innermost leaf block to top-level block [leafBlock, ..., topBlock] */
+  entryToBlockChain: Map<string, HydratedDcpBlock[]>;
+  /** blockId -> recursively covered original message entry.ids in chronological order */
+  blockToLeafEntryIds: Map<string, string[]>;
+}
+
+export interface PiDcpConfig {
+  passivePruning: {
+    enabled: boolean;
+    deduplicateTools: boolean;
+    supersedeWrites: boolean;
+    purgeErrors: boolean;
+    purgeErrorAfterTurns: number;
+    protectedRecentTurns: number;
+  };
+  recall: {
+    maxInlineChars: number;
+    overflowSnippetRadius: number;
+    tempFileRetentionDays: number;
+  };
+  ui: {
+    showStatusBar: boolean;
+  };
+}
+
+/**
+ * Structural duck-typing definitions for consuming pi-session-search tool_result details
+ * without any source-level import coupling between pi-dcp and pi-session-search.
+ */
+export interface IncomingSearchHitMeta {
+  sessionId: string;
+  sessionFile?: string;
+  entryId: string;
+  isCurrentSession: boolean;
+  branchStatus: "active_branch" | "other_branch" | "other_session";
+  role: "user" | "assistant" | "toolResult";
+  toolName?: string;
+  timestamp: number;
+  snippet: string;
+  fullTextLength: number;
+}
+
+export interface IncomingSessionSearchDetails {
+  schema: "pi-session-search/v1";
+  query: string;
+  isRegex: boolean;
+  scope: "current_session" | "all_sessions";
+  totalMatches: number;
+  hits: IncomingSearchHitMeta[];
+  scannedFiles?: number;
+  truncatedByGuardrail?: boolean;
+}
+
+export function isSessionSearchDetails(value: unknown): value is IncomingSessionSearchDetails {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.schema === "pi-session-search/v1" &&
+    typeof candidate.query === "string" &&
+    Array.isArray(candidate.hits)
+  );
+}

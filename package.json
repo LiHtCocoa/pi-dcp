@@ -1,0 +1,60 @@
+{
+  "name": "pi-dcp",
+  "version": "1.0.0",
+  "description": "Branch-aware hierarchical context compression for Pi Coding Agent: fold completed work into lossless, nestable summary blocks with a single compress tool, and expand them back on demand.",
+  "type": "module",
+  "license": "MIT",
+  "author": "LiHtCocoa",
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "context",
+    "compaction",
+    "compression",
+    "summarization",
+    "memory",
+    "agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LiHtCocoa/pi-dcp.git"
+  },
+  "homepage": "https://github.com/LiHtCocoa/pi-dcp#readme",
+  "bugs": {
+    "url": "https://github.com/LiHtCocoa/pi-dcp/issues"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^1.7.0",
+    "@earendil-works/pi-coding-agent": "^1.4.0",
+    "@types/node": "^20.17.0",
+    "typebox": "^1.3.27",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
