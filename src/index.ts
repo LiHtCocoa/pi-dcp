@@ -1,17 +1,24 @@
 import * as crypto from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { loadPiDcpConfig } from "./config.ts";
+import {
+  isDcpEnabledForModel,
+  loadPiDcpConfig,
+  loadPiDcpConfigWithWarnings,
+} from "./config.ts";
 import {
   formatCompressErrorResponse,
   formatCompressSuccessResponse,
 } from "./id-space.ts";
+import { DcpNudgeTracker } from "./nudges.ts";
 import { projectContextMessages } from "./projector.ts";
+import { DCP_SYSTEM_PROMPT } from "./prompts.ts";
 import {
   cleanupExpiredRecallFiles,
   enrichSessionSearchResult,
   isSessionSearchDetails,
 } from "./recall-enricher.ts";
+import { stripAssistantMessageEcho } from "./strip.ts";
 import { DcpStateCache, getTopLevelBlocks } from "./tree-store.ts";
 import {
   DCP_CUSTOM_TYPE,
@@ -69,8 +76,15 @@ function updateStatusBar(ctx: ExtensionContext, state: DcpRuntimeState, config: 
   ctx.ui.setStatus("pi-dcp", formatStatusBar(state));
 }
 
+function getModelKey(ctx: ExtensionContext): string | undefined {
+  const provider = ctx.model?.provider;
+  const id = ctx.model?.id;
+  return provider && id ? `${provider}/${id}` : undefined;
+}
+
 export default function piDcpExtension(pi: ExtensionAPI): void {
   const stateCache = new DcpStateCache();
+  const nudgeTracker = new DcpNudgeTracker();
   let config: PiDcpConfig = loadPiDcpConfig();
 
   const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
@@ -80,9 +94,25 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     return state;
   };
 
+  const isEnabledForCtx = (ctx: ExtensionContext): boolean =>
+    isDcpEnabledForModel(config, ctx.model?.provider, ctx.model?.id);
+
   // Lifecycle 1: session_start (handles startup, reload, new, resume, and fork)
   pi.on("session_start", async (_event, ctx) => {
-    config = loadPiDcpConfig({ cwd: ctx.cwd });
+    const loaded = loadPiDcpConfigWithWarnings({
+      cwd: ctx.cwd,
+      projectTrusted: ctx.isProjectTrusted?.() ?? true,
+    });
+    config = loaded.config;
+    nudgeTracker.clear();
+
+    if (ctx.hasUI && loaded.warnings.length > 0) {
+      ctx.ui.notify(
+        `pi-dcp: ${loaded.warnings.length} configuration warning(s): ${loaded.warnings[0]}`,
+        "warning"
+      );
+    }
+
     rebuildAndRefresh(ctx);
     // Fire-and-forget async cleanup of expired recall overflow files
     void cleanupExpiredRecallFiles(config.recall.tempFileRetentionDays);
@@ -96,19 +126,63 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   // Lifecycle 3: session_shutdown (clear in-memory cache and status indicator)
   pi.on("session_shutdown", async (_event, ctx) => {
     stateCache.invalidate();
+    nudgeTracker.clear();
     if (ctx.hasUI) {
       ctx.ui.setStatus("pi-dcp", undefined);
     }
   });
 
-  // Lifecycle 4: context — pure read-only projection before each LLM request
+  // Lifecycle 4: before_agent_start — inject/clear DCP system prompt section
+  pi.on("before_agent_start", async (event, ctx) => {
+    const sections = event.systemPromptOptions?.sections;
+    if (!sections) return undefined;
+
+    const activeTools = pi.getActiveTools?.();
+    const compressActive = activeTools ? activeTools.includes("compress") : true;
+    const shouldInject =
+      isEnabledForCtx(ctx) && config.prompts.injectSystemPrompt && compressActive;
+
+    if (shouldInject) {
+      sections.dcp = DCP_SYSTEM_PROMPT;
+    } else {
+      delete sections.dcp;
+    }
+    return undefined;
+  });
+
+  // Lifecycle 5: message_end — strip echoed @mN@ markers and reminder tags from assistant output
+  pi.on("message_end", async (event, ctx) => {
+    if (!isEnabledForCtx(ctx)) return undefined;
+    if (event.message.role !== "assistant") return undefined;
+
+    const stripped = stripAssistantMessageEcho(event.message);
+    if (stripped !== event.message) {
+      return { message: stripped };
+    }
+    return undefined;
+  });
+
+  // Lifecycle 6: context — pure read-only projection before each LLM request
   pi.on("context", async (event, ctx) => {
+    if (!isEnabledForCtx(ctx)) return undefined;
+
     const state = stateCache.getOrRebuild(ctx.sessionManager);
-    const projected = projectContextMessages(event.messages, state, config);
+    const usage = ctx.getContextUsage?.();
+    const projected = projectContextMessages(event.messages, state, config, {
+      contextUsage: usage
+        ? {
+            tokens: usage.tokens,
+            contextWindow: usage.contextWindow,
+            percent: usage.percent,
+          }
+        : undefined,
+      modelKey: getModelKey(ctx),
+      nudgeTracker,
+    });
     return { messages: projected };
   });
 
-  // Lifecycle 5: tool_result — synchronous recall enrichment for pi-session-search
+  // Lifecycle 7: tool_result — synchronous recall enrichment for pi-session-search
   pi.on("tool_result", async (event, ctx) => {
     if (event.toolName !== "session_search") return;
     if (event.isError) return;
@@ -234,6 +308,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
 export * from "./types.ts";
 export * from "./config.ts";
+export * from "./strip.ts";
+export * from "./prompts.ts";
+export * from "./nudges.ts";
 export * from "./tree-store.ts";
 export * from "./validator.ts";
 export * from "./id-space.ts";

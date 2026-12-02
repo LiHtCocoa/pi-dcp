@@ -1,5 +1,9 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { BASE_PROTECTED_TOOLS } from "./config.ts";
+import { applyAnchoredNudges, type DcpNudgeTracker } from "./nudges.ts";
+import { stripAssistantMessageEcho } from "./strip.ts";
 import {
+  type DcpContextUsage,
   type DcpRuntimeState,
   type HydratedDcpBlock,
   type MessageContentBlock,
@@ -13,8 +17,20 @@ const PURGE_ERROR_ARG_THRESHOLD = 500;
 
 type TaggedMessage =
   | { kind: "synthetic_block"; alias: string; message: StandardAgentMessage }
-  | { kind: "active_message"; alias: string; msgIdx: number; message: StandardAgentMessage }
+  | {
+      kind: "active_message";
+      alias: string;
+      entryId: string;
+      msgIdx: number;
+      message: StandardAgentMessage;
+    }
   | { kind: "passthrough"; message: AgentMessage };
+
+export interface ProjectContextOptions {
+  contextUsage?: DcpContextUsage;
+  modelKey?: string;
+  nudgeTracker?: DcpNudgeTracker;
+}
 
 function deepCloneMessage<T>(message: T): T {
   return structuredClone(message);
@@ -25,7 +41,10 @@ function deepCloneMessage<T>(message: T): T {
  * SAFETY: the three standard roles share the `role`/`content`/`timestamp` shape;
  * widening the union to `{...msg, content}` keeps one of them and only swaps content.
  */
-function withContent(message: StandardAgentMessage, content: string | MessageContentBlock[]): StandardAgentMessage {
+function withContent(
+  message: StandardAgentMessage,
+  content: string | MessageContentBlock[]
+): StandardAgentMessage {
   return { ...message, content } as StandardAgentMessage;
 }
 
@@ -62,7 +81,10 @@ function appendTextToMessage(message: StandardAgentMessage, suffix: string): Sta
     for (let i = blocks.length - 1; i >= 0; i--) {
       const blk = blocks[i];
       if (blk && blk.type === "text" && typeof (blk as { text?: unknown }).text === "string") {
-        blocks[i] = { ...blk, text: `${(blk as { text: string }).text}${suffix}` } as MessageContentBlock;
+        blocks[i] = {
+          ...blk,
+          text: `${(blk as { text: string }).text}${suffix}`,
+        } as MessageContentBlock;
         return withContent(cloned, blocks);
       }
     }
@@ -72,7 +94,10 @@ function appendTextToMessage(message: StandardAgentMessage, suffix: string): Sta
   return withContent(cloned, [{ type: "text", text: suffix.trimStart() }]);
 }
 
-function prependTextToUserMessage(message: StandardAgentMessage, prefix: string): StandardAgentMessage {
+function prependTextToUserMessage(
+  message: StandardAgentMessage,
+  prefix: string
+): StandardAgentMessage {
   const cloned = deepCloneMessage(message);
   const content = cloned.content;
 
@@ -98,13 +123,19 @@ function extractWritePath(args: Record<string, unknown> | undefined): string | n
 
 /**
  * Stage 2: Optional stateless passive pruning on active uncompressed messages only.
- * Never mutates inputs; protects the most recent `protectedRecentTurns` user turns.
+ * Never mutates inputs; protects the most recent `protectedRecentTurns` user turns
+ * and any tool listed in `protectedTools` (always including `compress`).
  */
 function applyPassivePruning(
   items: TaggedMessage[],
   config: PiDcpConfig["passivePruning"]
 ): TaggedMessage[] {
   if (!config.enabled) return items;
+
+  const protectedToolSet = new Set<string>([
+    ...BASE_PROTECTED_TOOLS,
+    ...(config.protectedTools ?? []),
+  ]);
 
   // Assign turn index to each item (incremented on each user message)
   const turnIndices: number[] = [];
@@ -154,11 +185,16 @@ function applyPassivePruning(
       return { kind: "passthrough", message: deepCloneMessage(item.message) };
     }
     if (item.kind === "synthetic_block") {
-      return { kind: "synthetic_block", alias: item.alias, message: deepCloneMessage(item.message) };
+      return {
+        kind: "synthetic_block",
+        alias: item.alias,
+        message: deepCloneMessage(item.message),
+      };
     }
     return {
       kind: "active_message",
       alias: item.alias,
+      entryId: item.entryId,
       msgIdx: item.msgIdx,
       message: deepCloneMessage(item.message),
     };
@@ -174,6 +210,7 @@ function applyPassivePruning(
       if (typeof callId !== "string") continue;
       const callInfo = callInfoById.get(callId);
       if (!callInfo) continue;
+      if (protectedToolSet.has(callInfo.toolName)) continue;
 
       const sig = `${callInfo.toolName}::${canonicalJson(callInfo.args)}`;
       const list = signatureToResultIndices.get(sig) ?? [];
@@ -200,7 +237,7 @@ function applyPassivePruning(
   }
 
   // Rule 2: Supersede Writes — earlier `write` calls to the same file path have `content` replaced
-  if (config.supersedeWrites) {
+  if (config.supersedeWrites && !protectedToolSet.has("write")) {
     const pathToWriteCalls = new Map<string, Array<{ itemIdx: number; blockIdx: number }>>();
     for (let i = 0; i < result.length; i++) {
       const item = result[i];
@@ -255,6 +292,7 @@ function applyPassivePruning(
       if (typeof callId !== "string") continue;
       const callInfo = callInfoById.get(callId);
       if (!callInfo || isProtected(callInfo.itemIdx)) continue;
+      if (protectedToolSet.has(callInfo.toolName)) continue;
 
       const callTarget = result[callInfo.itemIdx];
       if (callTarget.kind !== "active_message") continue;
@@ -277,16 +315,18 @@ function applyPassivePruning(
 
 /**
  * Pure-function projection pipeline executed in Pi's `context` hook:
- *   Stage 1: Active tree folding + adjacent role normalization
- *   Stage 2: Optional stateless passive pruning (active messages only)
+ *   Stage 1: Active tree folding + assistant echo stripping + adjacent role normalization
+ *   Stage 2: Optional stateless passive pruning (active messages only, honoring protectedTools)
  *   Stage 3: Short alias marker injection (\n@mN@) on active messages
+ *   Stage 4: Optional anchored context-limit / turn / iteration nudges
  *
  * Never mutates `inputMessages` or writes to disk.
  */
 export function projectContextMessages(
   inputMessages: AgentMessage[],
   state: DcpRuntimeState,
-  config: PiDcpConfig
+  config: PiDcpConfig,
+  options: ProjectContextOptions = {}
 ): AgentMessage[] {
   if (!Array.isArray(inputMessages) || inputMessages.length === 0) {
     return [];
@@ -310,7 +350,7 @@ export function projectContextMessages(
     }
   }
 
-  // Stage 1: Active tree folding
+  // Stage 1: Active tree folding + assistant echo stripping
   const stage1: TaggedMessage[] = [];
   const emittedTopBlocks = new Set<string>();
 
@@ -343,11 +383,15 @@ export function projectContextMessages(
       }
       // Original message covered by topBlock is folded out of the projected context
     } else if (isStandardAgentMessage(rawMsg)) {
+      const cloned = deepCloneMessage(rawMsg);
+      const cleaned =
+        cloned.role === "assistant" ? stripAssistantMessageEcho(cloned) : cloned;
       stage1.push({
         kind: "active_message",
         alias: node.alias,
+        entryId: node.entryId,
         msgIdx: node.index,
-        message: deepCloneMessage(rawMsg),
+        message: cleaned,
       });
     } else {
       stage1.push({ kind: "passthrough", message: deepCloneMessage(rawMsg) });
@@ -371,10 +415,11 @@ export function projectContextMessages(
       prev?.kind === "synthetic_block"
     ) {
       // Merge the synthetic block summary header above the active user message so role alternation stays valid
-      // while preserving item.alias for Stage 3 @mN@ injection.
+      // while preserving item.alias and item.entryId for Stage 3/4.
       normalized[normalized.length - 1] = {
         kind: "active_message",
         alias: item.alias,
+        entryId: item.entryId,
         msgIdx: item.msgIdx,
         message: prependTextToUserMessage(item.message, String(prev.message.content)),
       };
@@ -387,14 +432,28 @@ export function projectContextMessages(
   const stage2 = applyPassivePruning(normalized, config.passivePruning);
 
   // Stage 3: Short alias marker injection (\n@mN@) on active messages only
-  const output: AgentMessage[] = [];
-  for (const item of stage2) {
+  const stage3: TaggedMessage[] = stage2.map((item) => {
     if (item.kind === "active_message" && item.alias) {
-      output.push(appendTextToMessage(item.message, `\n@${item.alias}@`));
-    } else {
-      output.push(item.message);
+      return {
+        ...item,
+        message: appendTextToMessage(item.message, `\n@${item.alias}@`),
+      };
     }
-  }
+    return item;
+  });
 
-  return output;
+  // Stage 4: Optional anchored nudges (when context usage and tracker are provided)
+  const stage4 =
+    options.nudgeTracker && options.contextUsage
+      ? applyAnchoredNudges(
+          stage3,
+          state,
+          config,
+          options.nudgeTracker,
+          options.contextUsage,
+          options.modelKey
+        )
+      : stage3;
+
+  return stage4.map((item) => item.message);
 }

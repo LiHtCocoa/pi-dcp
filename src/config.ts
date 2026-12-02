@@ -1,9 +1,14 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { PiDcpConfig } from "./types.ts";
+import type { ContextLimitValue, PiDcpConfig } from "./types.ts";
+
+/** Tools always excluded from passive pruning to prevent recursive or destructive pruning. */
+export const BASE_PROTECTED_TOOLS = ["compress"] as const;
 
 export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
+  enabled: true,
+  disabledModels: [],
   passivePruning: {
     enabled: false,
     deduplicateTools: true,
@@ -11,6 +16,23 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
     purgeErrors: true,
     purgeErrorAfterTurns: 4,
     protectedRecentTurns: 4,
+    protectedTools: ["compress"],
+  },
+  contextLimits: {
+    enabled: true,
+    minContextLimit: 100_000,
+    maxContextLimit: 200_000,
+    minContextPercent: 50,
+    maxContextPercent: 80,
+    modelMinLimits: {},
+    modelMaxLimits: {},
+    nudgeFrequency: 5,
+    iterationNudgeThreshold: 15,
+    nudgeForce: "soft",
+    summaryBuffer: true,
+  },
+  prompts: {
+    injectSystemPrompt: true,
   },
   recall: {
     maxInlineChars: 20_000,
@@ -22,17 +44,31 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   },
 };
 
-function readJsonObject(filePath: string): Record<string, unknown> | null {
+export function isDcpEnabledForModel(
+  config: Pick<PiDcpConfig, "enabled" | "disabledModels">,
+  provider: string | undefined,
+  modelId: string | undefined
+): boolean {
+  if (!config.enabled) return false;
+  if (!provider || !modelId) return true;
+  return !config.disabledModels.includes(`${provider}/${modelId}`);
+}
+
+function readJsonObject(filePath: string): {
+  value: Record<string, unknown> | null;
+  warning?: string;
+} {
   try {
-    if (!fs.existsSync(filePath)) return null;
+    if (!fs.existsSync(filePath)) return { value: null };
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+      return { value: parsed as Record<string, unknown> };
     }
-    return null;
-  } catch {
-    return null;
+    return { value: null, warning: `Invalid config format (expected JSON object): ${filePath}` };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { value: null, warning: `Unable to parse config file ${filePath}: ${message}` };
   }
 }
 
@@ -47,12 +83,71 @@ function asPositiveInt(val: unknown, fallback: number, min = 0): number {
   return fallback;
 }
 
-function mergeConfigLayer(base: PiDcpConfig, override: Record<string, unknown> | null): PiDcpConfig {
+function asPercent(val: unknown, fallback: number): number {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0 && val <= 100) {
+    return val;
+  }
+  return fallback;
+}
+
+function isValidContextLimit(val: unknown): val is ContextLimitValue {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val >= 1;
+  }
+  if (typeof val === "string") {
+    const match = val.trim().match(/^(\d+(?:\.\d+)?)%$/);
+    if (!match) return false;
+    const pct = Number.parseFloat(match[1]);
+    return Number.isFinite(pct) && pct > 0 && pct <= 100;
+  }
+  return false;
+}
+
+function asContextLimit(val: unknown, fallback: ContextLimitValue): ContextLimitValue {
+  if (!isValidContextLimit(val)) return fallback;
+  return typeof val === "number" ? Math.floor(val) : val.trim();
+}
+
+function asStringArray(val: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(val)) return [...fallback];
+  return val.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+function asModelLimitMap(
+  val: unknown,
+  base: Record<string, ContextLimitValue>
+): Record<string, ContextLimitValue> {
+  const result: Record<string, ContextLimitValue> = { ...base };
+  if (!val || typeof val !== "object" || Array.isArray(val)) return result;
+  for (const [key, entryVal] of Object.entries(val as Record<string, unknown>)) {
+    if (isValidContextLimit(entryVal)) {
+      result[key] = typeof entryVal === "number" ? Math.floor(entryVal) : entryVal.trim();
+    }
+  }
+  return result;
+}
+
+function asNudgeForce(val: unknown, fallback: "soft" | "strong"): "soft" | "strong" {
+  return val === "soft" || val === "strong" ? val : fallback;
+}
+
+function mergeConfigLayer(
+  base: PiDcpConfig,
+  override: Record<string, unknown> | null
+): PiDcpConfig {
   if (!override) return base;
 
   const pp =
     override.passivePruning && typeof override.passivePruning === "object"
       ? (override.passivePruning as Record<string, unknown>)
+      : {};
+  const cl =
+    override.contextLimits && typeof override.contextLimits === "object"
+      ? (override.contextLimits as Record<string, unknown>)
+      : {};
+  const pr =
+    override.prompts && typeof override.prompts === "object"
+      ? (override.prompts as Record<string, unknown>)
       : {};
   const rc =
     override.recall && typeof override.recall === "object"
@@ -64,6 +159,8 @@ function mergeConfigLayer(base: PiDcpConfig, override: Record<string, unknown> |
       : {};
 
   return {
+    enabled: asBool(override.enabled, base.enabled),
+    disabledModels: asStringArray(override.disabledModels, base.disabledModels),
     passivePruning: {
       enabled: asBool(pp.enabled, base.passivePruning.enabled),
       deduplicateTools: asBool(pp.deduplicateTools, base.passivePruning.deduplicateTools),
@@ -79,6 +176,30 @@ function mergeConfigLayer(base: PiDcpConfig, override: Record<string, unknown> |
         base.passivePruning.protectedRecentTurns,
         0
       ),
+      protectedTools: asStringArray(
+        pp.protectedTools,
+        base.passivePruning.protectedTools ?? [...BASE_PROTECTED_TOOLS]
+      ),
+    },
+    contextLimits: {
+      enabled: asBool(cl.enabled, base.contextLimits.enabled),
+      minContextLimit: asContextLimit(cl.minContextLimit, base.contextLimits.minContextLimit),
+      maxContextLimit: asContextLimit(cl.maxContextLimit, base.contextLimits.maxContextLimit),
+      minContextPercent: asPercent(cl.minContextPercent, base.contextLimits.minContextPercent),
+      maxContextPercent: asPercent(cl.maxContextPercent, base.contextLimits.maxContextPercent),
+      modelMinLimits: asModelLimitMap(cl.modelMinLimits, base.contextLimits.modelMinLimits),
+      modelMaxLimits: asModelLimitMap(cl.modelMaxLimits, base.contextLimits.modelMaxLimits),
+      nudgeFrequency: asPositiveInt(cl.nudgeFrequency, base.contextLimits.nudgeFrequency, 1),
+      iterationNudgeThreshold: asPositiveInt(
+        cl.iterationNudgeThreshold,
+        base.contextLimits.iterationNudgeThreshold,
+        1
+      ),
+      nudgeForce: asNudgeForce(cl.nudgeForce, base.contextLimits.nudgeForce),
+      summaryBuffer: asBool(cl.summaryBuffer, base.contextLimits.summaryBuffer),
+    },
+    prompts: {
+      injectSystemPrompt: asBool(pr.injectSystemPrompt, base.prompts.injectSystemPrompt),
     },
     recall: {
       maxInlineChars: asPositiveInt(rc.maxInlineChars, base.recall.maxInlineChars, 500),
@@ -103,6 +224,48 @@ export interface LoadConfigOptions {
   cwd?: string;
   globalConfigPath?: string;
   projectConfigPath?: string;
+  /** Whether project-level `.pi/pi-dcp.json` is trusted (defaults to true if omitted). */
+  projectTrusted?: boolean;
+}
+
+export interface LoadedPiDcpConfig {
+  config: PiDcpConfig;
+  warnings: string[];
+}
+
+/**
+ * Loads PiDcpConfig with two-level override precedence and validation warnings:
+ * defaults <- ~/.pi/agent/pi-dcp.json <- <cwd>/.pi/pi-dcp.json (when trusted)
+ */
+export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): LoadedPiDcpConfig {
+  const warnings: string[] = [];
+  const globalPath =
+    options.globalConfigPath ?? path.join(os.homedir(), ".pi", "agent", "pi-dcp.json");
+  const allowProject = options.projectTrusted ?? true;
+  const projectPath = allowProject
+    ? (options.projectConfigPath ??
+      (options.cwd ? path.join(options.cwd, ".pi", "pi-dcp.json") : undefined))
+    : undefined;
+
+  const globalLayer = readJsonObject(globalPath);
+  if (globalLayer.warning) warnings.push(globalLayer.warning);
+  let config = mergeConfigLayer(DEFAULT_PI_DCP_CONFIG, globalLayer.value);
+
+  if (projectPath) {
+    const projectLayer = readJsonObject(projectPath);
+    if (projectLayer.warning) warnings.push(projectLayer.warning);
+    config = mergeConfigLayer(config, projectLayer.value);
+  }
+
+  if (config.contextLimits.maxContextPercent <= config.contextLimits.minContextPercent) {
+    warnings.push(
+      `contextLimits.maxContextPercent (${config.contextLimits.maxContextPercent}) must be greater than minContextPercent (${config.contextLimits.minContextPercent}); reset to defaults.`
+    );
+    config.contextLimits.maxContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.maxContextPercent;
+    config.contextLimits.minContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.minContextPercent;
+  }
+
+  return { config, warnings };
 }
 
 /**
@@ -110,15 +273,5 @@ export interface LoadConfigOptions {
  * defaults <- ~/.pi/agent/pi-dcp.json <- <cwd>/.pi/pi-dcp.json
  */
 export function loadPiDcpConfig(options: LoadConfigOptions = {}): PiDcpConfig {
-  const globalPath =
-    options.globalConfigPath ?? path.join(os.homedir(), ".pi", "agent", "pi-dcp.json");
-  const projectPath =
-    options.projectConfigPath ??
-    (options.cwd ? path.join(options.cwd, ".pi", "pi-dcp.json") : undefined);
-
-  let config = mergeConfigLayer(DEFAULT_PI_DCP_CONFIG, readJsonObject(globalPath));
-  if (projectPath) {
-    config = mergeConfigLayer(config, readJsonObject(projectPath));
-  }
-  return config;
+  return loadPiDcpConfigWithWarnings(options).config;
 }

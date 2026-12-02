@@ -24,6 +24,16 @@ export function isStandardAgentMessage(
 /** Read-only session view Pi hands to extension hooks and tool executions. */
 export type SessionReader = ExtensionContext["sessionManager"];
 
+/** Context usage snapshot matching Pi's `ctx.getContextUsage()`. */
+export interface DcpContextUsage {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+}
+
+/** Context limit expressed as an absolute positive token count or a percentage string like `"80%"`. */
+export type ContextLimitValue = number | string;
+
 export const DCP_CUSTOM_TYPE = "pi-dcp:block" as const;
 export const DCP_SCHEMA_VERSION = 1 as const;
 
@@ -107,6 +117,8 @@ export interface DcpRuntimeState {
 }
 
 export interface PiDcpConfig {
+  enabled: boolean;
+  disabledModels: string[];
   passivePruning: {
     enabled: boolean;
     deduplicateTools: boolean;
@@ -114,6 +126,23 @@ export interface PiDcpConfig {
     purgeErrors: boolean;
     purgeErrorAfterTurns: number;
     protectedRecentTurns: number;
+    protectedTools?: string[];
+  };
+  contextLimits: {
+    enabled: boolean;
+    minContextLimit: ContextLimitValue;
+    maxContextLimit: ContextLimitValue;
+    minContextPercent: number;
+    maxContextPercent: number;
+    modelMinLimits: Record<string, ContextLimitValue>;
+    modelMaxLimits: Record<string, ContextLimitValue>;
+    nudgeFrequency: number;
+    iterationNudgeThreshold: number;
+    nudgeForce: "soft" | "strong";
+    summaryBuffer: boolean;
+  };
+  prompts: {
+    injectSystemPrompt: boolean;
   };
   recall: {
     maxInlineChars: number;
