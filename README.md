@@ -37,13 +37,16 @@ demand (see [Recall](#recall--expanding-blocks-back)).
 | Projection | Pure `context` hook: fold covered messages out, inject block headers, tag the rest with `@mN@` |
 | Passive pruning | Optional, stateless, aggressive: dedupe tool results, supersede writes, purge old error arguments |
 | Recall | `tool_result` hook expands folded blocks when `session_search` hits inside them |
+| Context limits | Optional anchored `<dcp-system-reminder>` nudges once usage crosses `minContextLimit`, escalating at `maxContextLimit` |
+| System prompt | `before_agent_start` adds a DCP section (anti-echo rule + when to compress) while `compress` is active |
+| Echo stripping | `message_end` removes echoed `@mN@` marker lines and reminder tags from assistant output |
 
 Because blocks are branch-bound custom entries, `/undo`, `/tree`, and forking behave correctly for
 free: a rewind to before a compression simply means those blocks are not on the branch anymore.
 
 ## Install
 
-Requires Pi **1.4.0** or newer.
+Requires Pi **1.7.0** or newer.
 
 ```bash
 pi install git:github.com/LiHtCocoa/pi-dcp
@@ -138,13 +141,32 @@ Defaults:
 
 ```json
 {
+  "enabled": true,
+  "disabledModels": [],
   "passivePruning": {
     "enabled": false,
     "deduplicateTools": true,
     "supersedeWrites": true,
     "purgeErrors": true,
     "purgeErrorAfterTurns": 4,
-    "protectedRecentTurns": 4
+    "protectedRecentTurns": 4,
+    "protectedTools": ["compress"]
+  },
+  "contextLimits": {
+    "enabled": true,
+    "minContextLimit": 100000,
+    "maxContextLimit": 200000,
+    "minContextPercent": 50,
+    "maxContextPercent": 80,
+    "modelMinLimits": {},
+    "modelMaxLimits": {},
+    "nudgeFrequency": 5,
+    "iterationNudgeThreshold": 15,
+    "nudgeForce": "soft",
+    "summaryBuffer": true
+  },
+  "prompts": {
+    "injectSystemPrompt": true
   },
   "recall": {
     "maxInlineChars": 20000,
@@ -157,6 +179,10 @@ Defaults:
 }
 ```
 
+Values that fail validation fall back to the default, and the resolved config reports warnings in
+the UI at `session_start` (unparseable file, invalid type, or `maxContextPercent <=
+minContextPercent`).
+
 Two starting points:
 
 * **Cloud API / prompt cache matters** — keep `passivePruning.enabled: false` (the default). The
@@ -165,14 +191,64 @@ Two starting points:
 
 Set `ui.showStatusBar: false` to silence the `DCP: 2 blks (~12.4k chars saved)` status entry.
 
+### Global switches
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch. `false` makes every hook a no-op: no projection, no nudges, no system prompt section, no echo stripping. |
+| `disabledModels` | `[]` | `"provider/modelId"` keys that behave as if `enabled` were `false` on that model. |
+
+### Passive pruning
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `passivePruning.enabled` | `false` | Master switch for turn pruning (see above). |
+| `deduplicateTools` | `true` | Replace a tool result superseded by a later identical call with a one-line pointer. |
+| `supersedeWrites` | `true` | Drop file contents from earlier reads once a later write or re-edit supersedes them. |
+| `purgeErrors` | `true` | Drop tool errors once they stopped being actionable. |
+| `purgeErrorAfterTurns` | `4` | Turns an error stays visible before it becomes a candidate. |
+| `protectedRecentTurns` | `4` | Trailing turns that are never pruned. |
+| `protectedTools` | `["compress"]` | Tools whose results are never pruned. `compress` is always protected, so a range can never be built on pruned history. |
+
+### Context limits and nudges
+
+`compress` is also advertised proactively. Once usage crosses a threshold, pi-dcp appends a
+`<dcp-system-reminder>` nudge to a message that is already in the transcript. Nudges are
+**anchored** to the entry that triggered them, so each one is injected once and stays byte-stable
+(no prompt-cache churn) until the range containing it gets compressed. Echoed reminders are
+stripped again on `message_end`.
+
+Each direction (min/max) resolves in three tiers: per-model map → global limit → percentage of the
+model's context window. A limit is either a token count or a percentage string (`"60%"`).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `contextLimits.enabled` | `true` | Master switch for nudging. |
+| `minContextLimit` | `100000` | Global floor; below it no nudge fires. |
+| `maxContextLimit` | `200000` | Global ceiling; at or above it the "max limit reached" nudge fires. |
+| `minContextPercent` | `50` | Percentage fallback for the floor. |
+| `maxContextPercent` | `80` | Percentage fallback for the ceiling; must be greater than `minContextPercent`. |
+| `modelMinLimits` | `{}` | Per-model floor overrides, e.g. `{"anthropic/claude-sonnet-4": 120000}`. |
+| `modelMaxLimits` | `{}` | Per-model ceiling overrides. |
+| `nudgeFrequency` | `5` | Minimum distance, in entries, between repeated turn nudges. |
+| `iterationNudgeThreshold` | `15` | Assistant turns since the last user message before an iteration nudge fires. |
+| `nudgeForce` | `"soft"` | `"soft"` attaches the turn nudge to the preceding assistant message; `"strong"` attaches it to a user message. |
+| `summaryBuffer` | `true` | Subtract the estimated size of active summaries from measured usage before the max check, so summaries do not trigger cascading emergency nudges. |
+| `prompts.injectSystemPrompt` | `true` | Inject the DCP system prompt section (only while `compress` is an active tool). It states the anti-echo rule and when compressing is worth it. |
+
+With `passivePruning` enabled (capacity-first mode) only the newest nudge is kept; otherwise every
+anchored nudge stays until its range is compressed.
+
 ## Hooks used
 
 | Hook | Purpose |
 | --- | --- |
-| `session_start` | Load config, rebuild the block tree, refresh the status bar, clean expired temp files |
+| `session_start` | Load config, report validation warnings, rebuild the block tree, refresh the status bar, clean expired temp files |
 | `session_tree` | Rebuild after `/tree` navigation or `/undo` |
-| `session_shutdown` | Drop cached state and the status entry |
-| `context` | The pure projection described above |
+| `session_shutdown` | Drop cached state, the nudge tracker, and the status entry |
+| `before_agent_start` | Add or remove the DCP system prompt section (`prompts.injectSystemPrompt`) |
+| `message_end` | Strip echoed `@mN@` marker lines and `<dcp-system-reminder>` tags from assistant output |
+| `context` | The pure projection described above, plus anchored nudges |
 | `tool_result` | Enrich `session_search` results (no-op when that extension is absent) |
 
 ## Validation rules in brief
@@ -196,16 +272,21 @@ Layout:
 src/
   index.ts            # extension entry: hooks + compress tool
   types.ts            # block records, runtime state, config shape, message narrowing
-  config.ts           # two-level config loading and merging
+  config.ts           # two-level config loading, merging, validation warnings
   tree-store.ts       # rebuild the block tree from getBranch(), assign mN/bK aliases
   validator.ts        # ID normalization and range validation
   id-space.ts         # SSOT snapshot + guaranteed-valid retry presets
-  projector.ts        # pure context projection (fold, prune, tag)
+  projector.ts        # pure context projection (fold, prune, tag, nudge)
+  nudges.ts           # context limit resolution, anchored nudge injection
+  prompts.ts          # system prompt section and nudge texts
+  strip.ts            # remove echoed @mN@ markers and reminder tags
   recall-enricher.ts  # tool_result enrichment for session_search
 test/
   tree-store.test.ts             # alias assignment, branch rebuilds
   validator-and-id-space.test.ts # validation and preset generation
   projector.test.ts              # folding, purity, all three pruning rules
+  nudges-and-config.test.ts      # limit resolution, anchoring, config merging
+  strip.test.ts                  # echo stripping, idempotence, false positives
   recall-enricher.test.ts        # ancestor path, dedupe, overflow, cleanup
   interop.test.ts                # pi-dcp standalone + cross-extension lifecycle
 ```

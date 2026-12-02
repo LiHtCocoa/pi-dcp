@@ -34,13 +34,16 @@ m21..m48  ──compress──▶  #b2  "修复与验证"
 | 投影 | 纯函数 `context` 钩子：折叠已覆盖消息、注入块头、给其余消息打 `@mN@` |
 | 被动裁剪 | 可选、无状态、偏激进：工具结果去重、写覆盖、旧错误参数清理 |
 | 召回 | `tool_result` 钩子：`session_search` 命中折叠块时展开原文 |
+| 上下文上限 | 可选：用量越过 `minContextLimit` 后锚定注入 `<dcp-system-reminder>` 提醒，达 `maxContextLimit` 升级为紧急提醒 |
+| 系统提示 | `before_agent_start` 在 `compress` 启用时注入 DCP 提示段（防回显约定 + 何时该压缩） |
+| 回显剥离 | `message_end` 剔除 assistant 输出里回显的 `@mN@` 标记行与提醒标签 |
 
 块是分支绑定的 custom entry，所以 `/undo`、`/tree`、fork 天然正确：回退到压缩之前，
 这些块就不在该分支上了。
 
 ## 安装
 
-需要 Pi **1.4.0** 或更高版本。
+需要 Pi **1.7.0** 或更高版本。
 
 ```bash
 pi install git:github.com/LiHtCocoa/pi-dcp
@@ -126,13 +129,32 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 ```json
 {
+  "enabled": true,
+  "disabledModels": [],
   "passivePruning": {
     "enabled": false,
     "deduplicateTools": true,
     "supersedeWrites": true,
     "purgeErrors": true,
     "purgeErrorAfterTurns": 4,
-    "protectedRecentTurns": 4
+    "protectedRecentTurns": 4,
+    "protectedTools": ["compress"]
+  },
+  "contextLimits": {
+    "enabled": true,
+    "minContextLimit": 100000,
+    "maxContextLimit": 200000,
+    "minContextPercent": 50,
+    "maxContextPercent": 80,
+    "modelMinLimits": {},
+    "modelMaxLimits": {},
+    "nudgeFrequency": 5,
+    "iterationNudgeThreshold": 15,
+    "nudgeForce": "soft",
+    "summaryBuffer": true
+  },
+  "prompts": {
+    "injectSystemPrompt": true
   },
   "recall": {
     "maxInlineChars": 20000,
@@ -145,6 +167,9 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 }
 ```
 
+不符合校验的值回落为默认值；`session_start` 时若有告警（文件无法解析、类型不对、或
+`maxContextPercent` 不大于 `minContextPercent`），会在 UI 里提示。
+
 两种起手式：
 
 * **云端 API / 在意 prompt cache** —— 保持 `passivePruning.enabled: false`（默认），投影前缀字节稳定，缓存继续命中。
@@ -152,14 +177,61 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 `ui.showStatusBar: false` 可关掉 `DCP: 2 blks (~12.4k chars saved)` 状态项。
 
+### 总开关
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 总开关。为 `false` 时所有钩子退化为空操作：不投影、不提醒、不注入系统提示、不剥回显。 |
+| `disabledModels` | `[]` | `"provider/modelId"` 列表，对这些模型等同于 `enabled: false`。 |
+
+### 被动裁剪
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `passivePruning.enabled` | `false` | 裁剪总开关（参见上文）。 |
+| `deduplicateTools` | `true` | 被后续相同调用取代的 tool 结果压成一行指针。 |
+| `supersedeWrites` | `true` | 被后续写入/重编辑取代的旧文件内容移除。 |
+| `purgeErrors` | `true` | 工具报错失去价值后移除。 |
+| `purgeErrorAfterTurns` | `4` | 报错保持可见的轮数，之后才进入候选。 |
+| `protectedRecentTurns` | `4` | 末尾若干轮永不裁剪。 |
+| `protectedTools` | `["compress"]` | 结果永不裁剪的工具。`compress` 始终受保护，因此范围不会建立在被裁掉的历史上。 |
+
+### 上下文上限与提醒
+
+`compress` 也会被主动提示：用量越过阈值后，pi-dcp 往会话中已有的消息上追加
+`<dcp-system-reminder>` 提醒。提醒**锚定**在触发它的那条 entry 上，只注入一次，后续保持字节稳定
+（不抖 prompt cache），直到覆盖它的范围被压缩。模型若回显提醒文本，`message_end` 会再剥一次。
+
+min/max 两侧各自三级解析：按模型映射 → 全局上限 → 上下文窗口百分比。上限可写 token 数或
+百分比字符串（如 `"60%"`）。
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `contextLimits.enabled` | `true` | 提醒总开关。 |
+| `minContextLimit` | `100000` | 全局下限，低于它不发提醒。 |
+| `maxContextLimit` | `200000` | 全局上限，达到即发“已到上限”提醒。 |
+| `minContextPercent` | `50` | 下限的百分比兜底。 |
+| `maxContextPercent` | `80` | 上限的百分比兜底，必须大于 `minContextPercent`。 |
+| `modelMinLimits` | `{}` | 按模型覆写下限，如 `{"anthropic/claude-sonnet-4": 120000}`。 |
+| `modelMaxLimits` | `{}` | 按模型覆写上限。 |
+| `nudgeFrequency` | `5` | 相邻两次轮次提醒之间的最小距离（按 entry 计）。 |
+| `iterationNudgeThreshold` | `15` | 距上条用户消息累计多少个 assistant 轮后发迭代提醒。 |
+| `nudgeForce` | `"soft"` | `"soft"` 把轮次提醒挂在前面那条 assistant 消息上；`"strong"` 改挂到用户消息上。 |
+| `summaryBuffer` | `true` | 比较上限前先扣除活跃摘要的估算体积，避免摘要本身触发连锁紧急提醒。 |
+| `prompts.injectSystemPrompt` | `true` | 注入 DCP 系统提示段（仅当 `compress` 是启用工具时）。内容为防回显约定与何时该压缩的判断标准。 |
+
+开启 `passivePruning` 的容量优先模式下只保留最新一条提醒；否则所有锚定提醒都保留到所在范围被压缩。
+
 ## 使用的钩子
 
 | 钩子 | 用途 |
 | --- | --- |
-| `session_start` | 加载配置、重建块树、刷新状态栏、清理过期临时文件 |
+| `session_start` | 加载配置、报告校验告警、重建块树、刷新状态栏、清理过期临时文件 |
 | `session_tree` | `/tree` 或 `/undo` 后重建 |
-| `session_shutdown` | 释放缓存与状态项 |
-| `context` | 上述纯函数投影 |
+| `session_shutdown` | 释放缓存、提醒追踪器与状态项 |
+| `before_agent_start` | 添加或移除 DCP 系统提示段（`prompts.injectSystemPrompt`） |
+| `message_end` | 剔除 assistant 输出里回显的 `@mN@` 标记行与 `<dcp-system-reminder>` 标签 |
+| `context` | 上述纯函数投影，加上锚定提醒 |
 | `tool_result` | 增强 `session_search` 结果（未安装该扩展时为空操作） |
 
 ## 校验规则概要
@@ -182,16 +254,21 @@ npm run check
 src/
   index.ts            # 扩展入口：钩子 + compress 工具
   types.ts            # 块记录、运行时状态、配置结构与消息收窄
-  config.ts           # 两级配置加载与合并
+  config.ts           # 两级配置加载、合并与校验告警
   tree-store.ts       # 从 getBranch() 重建块树、分配 mN/bK
   validator.ts        # ID 归一化与范围校验
   id-space.ts         # SSOT 快照 + 保证合法的重试预设
-  projector.ts        # 纯函数投影（折叠、裁剪、标记）
+  projector.ts        # 纯函数投影（折叠、裁剪、标记、提醒）
+  nudges.ts           # 上下文上限解析与锚定提醒注入
+  prompts.ts          # 系统提示段与各提醒文本
+  strip.ts            # 剔除回显的 @mN@ 标记与提醒标签
   recall-enricher.ts  # session_search 的 tool_result 增强
 test/
   tree-store.test.ts             # 别名分配、分支重建
   validator-and-id-space.test.ts # 校验与预设生成
   projector.test.ts              # 折叠、纯函数性、三条裁剪规则
+  nudges-and-config.test.ts      # 上限解析、锚定、配置合并
+  strip.test.ts                  # 回显剥离、幂等、误伤检查
   recall-enricher.test.ts        # 祖先链、去重、溢出、清理
   interop.test.ts                # pi-dcp 单独运行 + 跨扩展全流程
 ```
