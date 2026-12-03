@@ -150,11 +150,10 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   if (!config.contextLimits.enabled || !contextUsage || contextUsage.tokens == null || items.length === 0) return items;
   let tailIdx = -1;
   let assistantStepsSinceUser = 0;
-  let seenUser = false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind !== "active_message") continue;
-    if (item.message.role === "user") { seenUser = true; break; }
+    if (item.message.role === "user") break;
     if (item.message.role === "assistant") assistantStepsSinceUser++;
   }
   for (let i = items.length - 1; i >= 0; i--) {
@@ -174,11 +173,11 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
     }
   }
   const target = items[targetIdx];
+  tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantStepsSinceUser);
   if (hasExistingNudge(target.message)) return items;
   const snapshot = renderIdSpaceSnapshot(state, { includePriority: true, activeTurnStartSlotIdx: findActiveTurnStartSlotIdx(state) });
   const nudge = formatPressureNudge({ triggerKind: evaluation.triggerKind as Exclude<PressureTriggerKind, "none">,
     rawTokens: evaluation.rawTokens, contextWindow: evaluation.contextWindow, usagePercent: evaluation.usagePercent, idSpaceSnapshot: snapshot });
-  tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantStepsSinceUser);
   const result = [...items];
   result[targetIdx] = { ...target, message: appendNudgeToMessage(target.message as StandardAgentMessage, nudge) };
   return result;
