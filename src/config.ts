@@ -87,7 +87,7 @@ function asPositiveInt(val: unknown, fallback: number, min = 0): number {
 }
 
 function asNullablePositiveNumber(val: unknown, fallback: number | null): number | null {
-  if (val === null || val === 0) return null;
+  if (val === null || (typeof val === "number" && val <= 0)) return null;
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : fallback;
 }
 
