@@ -338,11 +338,10 @@ export function renderIdSpaceSnapshot(
   if (activeRanges.length === 0) {
     lines.push("Active uncompressed ranges: (none)");
   } else {
-    const totalActive = activeRanges.reduce((sum, r) => sum + r.count, 0);
     const rangeStr = activeRanges
-      .map((r) => (r.startAlias === r.endAlias ? r.startAlias : `${r.startAlias}..${r.endAlias}`) + ` (${r.count} msgs, ~${formatCharCount(r.totalChars)})`)
+      .map((r) => `${r.startAlias === r.endAlias ? r.startAlias : `${r.startAlias}..${r.endAlias}`} (${r.count} msgs, ~${formatCharCount(r.totalChars)})`)
       .join(", ");
-    lines.push(`Active uncompressed ranges: ${rangeStr} (${totalActive} msgs)`);
+    lines.push(`Active uncompressed ranges: ${rangeStr}`);
   }
 
   const latestUserSlotIdx = findLatestUserSlotIdx(state, activeTurnStartSlotIdx);
