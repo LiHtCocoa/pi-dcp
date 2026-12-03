@@ -17,17 +17,40 @@ export interface IdSpaceRenderOptions extends ValidationOptions {
   includePriority?: boolean;
 }
 
-interface ActiveRange {
+export interface ActiveRange {
   startAlias: string;
   endAlias: string;
   count: number;
+  totalChars: number;
 }
 
-function collapseActiveRanges(slots: TimelineSlot[]): ActiveRange[] {
+export interface IdSpaceMetrics {
+  topBlockCount: number;
+  activeMessageCount: number;
+  activeTotalChars: number;
+  compressibleActiveCount: number;
+  compressibleActiveChars: number;
+}
+
+export function computeIdSpaceMetrics(state: DcpRuntimeState, options: ValidationOptions = {}): IdSpaceMetrics {
+  const activeTurnStartSlotIdx = options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
+  let topBlockCount = 0, activeMessageCount = 0, activeTotalChars = 0, compressibleActiveCount = 0, compressibleActiveChars = 0;
+  state.timelineSlots.forEach((slot, idx) => {
+    if (slot.kind === "block") { topBlockCount++; return; }
+    const chars = state.orderedMessages[slot.msgIdx]?.textLength ?? 0;
+    activeMessageCount++;
+    activeTotalChars += chars;
+    if (idx < activeTurnStartSlotIdx) { compressibleActiveCount++; compressibleActiveChars += chars; }
+  });
+  return { topBlockCount, activeMessageCount, activeTotalChars, compressibleActiveCount, compressibleActiveChars };
+}
+
+function collapseActiveRanges(slots: TimelineSlot[], state: DcpRuntimeState): ActiveRange[] {
   const ranges: ActiveRange[] = [];
   let runStart: TimelineSlot | null = null;
   let runEnd: TimelineSlot | null = null;
   let runCount = 0;
+  let runChars = 0;
 
   const flush = () => {
     if (runStart && runEnd) {
@@ -35,11 +58,13 @@ function collapseActiveRanges(slots: TimelineSlot[]): ActiveRange[] {
         startAlias: runStart.alias,
         endAlias: runEnd.alias,
         count: runCount,
+        totalChars: runChars,
       });
     }
     runStart = null;
     runEnd = null;
     runCount = 0;
+    runChars = 0;
   };
 
   for (const slot of slots) {
@@ -47,6 +72,7 @@ function collapseActiveRanges(slots: TimelineSlot[]): ActiveRange[] {
       if (!runStart) runStart = slot;
       runEnd = slot;
       runCount++;
+      runChars += state.orderedMessages[slot.msgIdx]?.textLength ?? 0;
     } else {
       flush();
     }
@@ -308,13 +334,13 @@ export function renderIdSpaceSnapshot(
     }
   }
 
-  const activeRanges = collapseActiveRanges(state.timelineSlots);
+  const activeRanges = collapseActiveRanges(state.timelineSlots, state);
   if (activeRanges.length === 0) {
     lines.push("Active uncompressed ranges: (none)");
   } else {
     const totalActive = activeRanges.reduce((sum, r) => sum + r.count, 0);
     const rangeStr = activeRanges
-      .map((r) => (r.startAlias === r.endAlias ? r.startAlias : `${r.startAlias}..${r.endAlias}`))
+      .map((r) => (r.startAlias === r.endAlias ? r.startAlias : `${r.startAlias}..${r.endAlias}`) + ` (${r.count} msgs, ~${formatCharCount(r.totalChars)})`)
       .join(", ");
     lines.push(`Active uncompressed ranges: ${rangeStr} (${totalActive} msgs)`);
   }
