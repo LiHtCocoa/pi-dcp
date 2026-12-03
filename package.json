@@ -1,6 +1,6 @@
 {
   "name": "pi-dcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Branch-aware hierarchical context compression for Pi Coding Agent: fold completed work into lossless, nestable summary blocks with a single compress tool, and expand them back on demand.",
   "type": "module",
   "license": "MIT",
@@ -28,6 +28,7 @@
     "src",
     "README.md",
     "README.zh-CN.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "pi": {

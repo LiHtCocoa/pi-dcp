@@ -308,6 +308,11 @@ test/
 宿主提供的包（`@earendil-works/pi-coding-agent`、`@earendil-works/pi-agent-core`、`typebox`）
 声明在 `peerDependencies`（Pi 运行时注入），同时列进 `devDependencies` 以便本地针对真实 API 做类型检查。
 
+## 更新日志
+
+见 [CHANGELOG.md](./CHANGELOG.md)。注意 1.1.0 移除了导出的
+`CONTEXT_LIMIT_NUDGE` / `TURN_NUDGE` / `ITERATION_NUDGE` 常量，改用 `formatPressureNudge()`。
+
 ## 已知限制
 
 * 块是摘要，天然有损——这正是它的定位，需要原文时用 `session_search` 找回。

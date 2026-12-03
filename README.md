@@ -309,15 +309,15 @@ src/
   validator.ts        # ID normalization and range validation
   id-space.ts         # SSOT snapshot + guaranteed-valid retry presets
   projector.ts        # pure context projection (fold, prune, tag, nudge)
-  nudges.ts           # context limit resolution, anchored nudge injection
-  prompts.ts          # system prompt section and nudge texts
+  nudges.ts           # threshold resolution, pressure evaluation, tail nudge injection
+  prompts.ts          # system prompt section and the pressure nudge formatter
   strip.ts            # remove echoed @mN@ markers and reminder tags
   recall-enricher.ts  # tool_result enrichment for session_search
 test/
   tree-store.test.ts             # alias assignment, branch rebuilds
   validator-and-id-space.test.ts # validation and preset generation
   projector.test.ts              # folding, purity, all three pruning rules
-  nudges-and-config.test.ts      # limit resolution, anchoring, config merging
+  nudges-and-config.test.ts      # limit resolution, step gates, config merging
   strip.test.ts                  # echo stripping, idempotence, false positives
   recall-enricher.test.ts        # ancestor path, dedupe, overflow, cleanup
   interop.test.ts                # pi-dcp standalone + cross-extension lifecycle
@@ -330,6 +330,12 @@ repository stays independently cloneable.
 Host-provided packages (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-agent-core`,
 `typebox`) are declared as `peerDependencies` — Pi injects them at runtime — and mirrored in
 `devDependencies` so local typechecks run against the real API.
+
+## Changelog
+
+See [CHANGELOG.md](./CHANGELOG.md). Note that 1.1.0 removes the exported
+`CONTEXT_LIMIT_NUDGE` / `TURN_NUDGE` / `ITERATION_NUDGE` constants in favour of
+`formatPressureNudge()`.
 
 ## Limitations
 

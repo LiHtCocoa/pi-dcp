@@ -615,6 +615,111 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     }
   });
 
+  it("keeps the step gate working when the host reports percent: null", () => {
+    const tracker = new DcpNudgeTracker();
+    const msgs: AgentMessage[] = [
+      userMsg("u1".padEnd(8_000, ".")),
+      msg({ role: "assistant", content: [{ type: "text", text: "a1" }] }),
+      userMsg("u2"),
+    ];
+    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
+    const state = buildRuntimeStateFromBranch(entries, "e3");
+    const limits: PiDcpConfig["contextLimits"] = {
+      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      minCompressibleChars: 100,
+    };
+
+    // `percent: null` forces the tracker to derive the percentage from tokens/window
+    const evaluate = (tokens: number) =>
+      evaluateContextPressure(
+        limits,
+        state,
+        { tokens, contextWindow: 200_000, percent: null },
+        tracker,
+        0
+      ).triggerKind;
+
+    expect(evaluate(110_000)).toBe("soft");
+    tracker.recordTrigger({ tokens: 110_000, contextWindow: 200_000, percent: null }, 0, 0);
+
+    // The derived baseline percent (~55) must be stored, not 0: +1 token is nowhere near 10pt
+    expect(tracker.getBaseline()?.percent).toBeCloseTo(55, 5);
+    expect(evaluate(110_001)).toBe("none");
+    expect(evaluate(115_000)).toBe("none");
+
+    // ...while a real step still fires
+    expect(evaluate(140_000)).toBe("soft");
+  });
+
+  it("re-arms the iteration gate when a new user turn resets the step counter", () => {
+    const tracker = new DcpNudgeTracker();
+    const threshold = DEFAULT_PI_DCP_CONFIG.contextLimits.iterationNudgeThreshold;
+
+    // Turn 1 hits the iteration threshold; the baseline is already armed so only iteration can fire
+    tracker.recordTrigger({ tokens: 150_000, contextWindow: 200_000, percent: 75 }, 0, 0);
+    tracker.recordTrigger({ tokens: 150_000, contextWindow: 200_000, percent: 75 }, 0, threshold);
+    expect(tracker.getIterationSteps()).toBe(threshold);
+
+    // A new user turn restarts the counter, so the gate must re-arm instead of waiting 2x
+    tracker.syncWithState(
+      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+      0,
+      100_000,
+      0
+    );
+    expect(tracker.getIterationSteps()).toBeNull();
+
+    // Reaching the threshold again fires on the very next opportunity
+    const msgs: AgentMessage[] = [
+      userMsg("u".padEnd(8_000, ".")),
+      ...Array.from({ length: threshold }, (_, i) =>
+        msg({ role: "assistant", content: [{ type: "text", text: `step ${i}` }] })
+      ),
+    ];
+    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
+    const state = buildRuntimeStateFromBranch(entries, `e${msgs.length}`);
+    const evaluation = evaluateContextPressure(
+      { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleChars: 100 },
+      state,
+      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+      tracker,
+      threshold
+    );
+    expect(evaluation.triggerKind).toBe("iteration");
+  });
+
+  it("only reports gatedByLowYield when a threshold was actually crossed", () => {
+    const msgs: AgentMessage[] = [userMsg("tiny")];
+    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
+    const state = buildRuntimeStateFromBranch(entries, "e1");
+    const limits: PiDcpConfig["contextLimits"] = {
+      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      minCompressibleChars: 4_000,
+    };
+
+    // Below min: nothing to report, and definitely not "gated"
+    const below = evaluateContextPressure(
+      limits,
+      state,
+      { tokens: 5_000, contextWindow: 200_000, percent: 2.5 },
+      new DcpNudgeTracker(),
+      0
+    );
+    expect(below.triggerKind).toBe("none");
+    expect(below.gatedByLowYield).toBe(false);
+
+    // Above max but nothing compressible: gated
+    const above = evaluateContextPressure(
+      limits,
+      state,
+      { tokens: 190_000, contextWindow: 200_000, percent: 95 },
+      new DcpNudgeTracker(),
+      0
+    );
+    expect(above.triggerKind).toBe("none");
+    expect(above.gatedByLowYield).toBe(true);
+  });
+
   it("never double-injects onto a tail that already carries a reminder", () => {
     const tracker = new DcpNudgeTracker();
     const msgs: AgentMessage[] = [

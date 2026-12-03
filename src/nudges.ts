@@ -183,7 +183,9 @@ export class DcpNudgeTracker {
     if (usage.tokens == null) return;
     this.baseline = {
       tokens: usage.tokens,
-      percent: usage.percent ?? 0,
+      // Derive from tokens/window when the host reports `percent: null`, otherwise the
+      // next delta would be measured against 0 and every turn would re-trigger.
+      percent: usagePercentOf(usage, usage.tokens),
       topBlockCount,
     };
     if (assistantStepsSinceUser !== undefined) {
@@ -201,12 +203,24 @@ export class DcpNudgeTracker {
    * - `topBlockCount` differs (a `compress` created a block, or `/tree` switched branch)
    * - usage dropped more than 10% below the baseline (built-in compaction or trim)
    * - usage fell back below the soft threshold
+   *
+   * `assistantStepsSinceUser` is optional: when it shrinks below the last iteration nudge's
+   * step count, a new user turn started, so the iteration gate is re-armed for that turn.
    */
   syncWithState(
     usage: DcpContextUsage,
     topBlockCount: number,
-    resolvedMin: number | undefined
+    resolvedMin: number | undefined,
+    assistantStepsSinceUser?: number
   ): void {
+    if (
+      assistantStepsSinceUser !== undefined &&
+      this.lastIterationSteps !== null &&
+      assistantStepsSinceUser < this.lastIterationSteps
+    ) {
+      this.lastIterationSteps = null;
+    }
+
     const baseline = this.baseline;
     if (!baseline || usage.tokens == null) return;
 
@@ -267,7 +281,7 @@ export function evaluateContextPressure(
   }
 
   const { min, max } = resolveContextLimits(limits, contextUsage, modelKey);
-  tracker.syncWithState(contextUsage, metrics.topBlockCount, min);
+  tracker.syncWithState(contextUsage, metrics.topBlockCount, min, assistantStepsSinceUser);
 
   let effectiveTokensForMax = rawTokens;
   if (limits.summaryBuffer && max !== undefined) {
@@ -287,6 +301,11 @@ export function evaluateContextPressure(
     resolvedMax: max,
   };
 
+  // Below both thresholds there is nothing to nag about, gated or not
+  if (!overMinLimit && !overMaxLimit) {
+    return resolved;
+  }
+
   // Net-yield gate: without compressible prefix content (and without 2+ blocks to merge)
   // any nudge would be busywork, even past the critical threshold.
   const hasYield =
@@ -298,10 +317,6 @@ export function evaluateContextPressure(
 
   if (overMaxLimit) {
     return { ...resolved, level: "critical", triggerKind: "critical" };
-  }
-
-  if (!overMinLimit) {
-    return resolved;
   }
 
   const stepPercent = typeof limits.nudgeStepPercent === "number" ? limits.nudgeStepPercent : 0;
@@ -449,12 +464,13 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   }
   if (tailIdx === -1) return items;
 
+  const assistantSteps = countAssistantStepsSinceUser(items);
   const evaluation = evaluateContextPressure(
     limits,
     state,
     contextUsage,
     tracker,
-    countAssistantStepsSinceUser(items),
+    assistantSteps,
     modelKey
   );
   if (evaluation.triggerKind === "none") {
@@ -463,7 +479,6 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
 
   // A message that already carries a reminder (e.g. re-projected on the next turn) must not
   // receive a second one; recover the watermark instead so the next step gate still works.
-  const assistantSteps = countAssistantStepsSinceUser(items);
   if (!items[tailIdx].entryId || hasExistingNudge(items[tailIdx].message)) {
     tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
     return items;
