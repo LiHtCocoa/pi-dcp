@@ -26,6 +26,24 @@
 
 ### Changed
 
+- **Reminders report configured budgets, never the model window as a denominator.** The old
+  wording divided live usage by the hard context window, so a 230k-token session on a 1M-token
+  model printed `MAX CONTEXT LIMIT REACHED (23%)` — a contradiction between "exceeded" and a low
+  percentage. Each variant now reads `Context budget: <usage> / <ceiling> tokens` plus one reason
+  clause (`past <N> soft target` / `<N> assistant turns since the last user message` /
+  `exceeded: … (configured ceiling)`), and only the ceiling variant mentions the model window at
+  all.
+- The reminder's snapshot heading is now `--- Current ID Space ---`, supplied once by
+  `renderIdSpaceSnapshot({ heading })`; the `compress` tool keeps `--- Valid ID Space (SSOT) ---`
+  for its authoritative contract replies.
+- `DCP_SYSTEM_PROMPT` is rewritten to state mechanics, summary expectations and the anti-echo rule
+  only. The static "WHEN TO COMPRESS / DO NOT COMPRESS IF" checklist is gone — that judgement now
+  comes solely from the live reminders, so the two can no longer drift apart.
+- The `compress` tool description is reduced to the interface contract and `promptGuidelines` is
+  removed (it duplicated the system prompt).
+- `PressurePromptContext` now carries `softTarget` / `ceiling` / `assistantSteps`; `usagePercent`
+  and `contextWindow` were dropped from the reminder payload.
+
 - **Threshold resolution takes the tighter of the global absolute limit and the percentage.**
   `minContextPercent` / `maxContextPercent` were previously shadowed by the absolute defaults, so a
   128k model could never reach `maxContextLimit: 200000`. A 128k window now resolves to

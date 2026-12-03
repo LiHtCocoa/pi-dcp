@@ -16,6 +16,11 @@ export interface CompressPreset {
 export interface IdSpaceRenderOptions extends ValidationOptions {
   /** Whether to include detailed block priority in top-level block list (true on success, compact on error) */
   includePriority?: boolean;
+  /**
+   * Heading line. Defaults to the `compress` tool's authoritative wording; pressure reminders
+   * pass `"--- Current ID Space ---"` since the same snapshot is advisory there, not a contract.
+   */
+  heading?: string;
 }
 
 /** Lightweight, token-free sizing of the current ID space. */
@@ -359,7 +364,7 @@ export function renderIdSpaceSnapshot(
     findActiveTurnStartSlotIdx(state, options.currentToolCallId);
   const includePriority = options.includePriority ?? true;
 
-  const lines: string[] = ["--- Valid ID Space (SSOT) ---"];
+  const lines: string[] = [options.heading ?? "--- Valid ID Space (SSOT) ---"];
   lines.push(`Timeline: ${formatCompactTimeline(state.timelineSlots)}`);
 
   const topBlocks: HydratedDcpBlock[] = [];

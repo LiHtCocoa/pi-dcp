@@ -222,10 +222,10 @@ reads the legal `mN`/`bK` boundaries up front instead of guessing and retrying a
 
 ```
 <dcp-system-reminder>
-Context usage: 62% (79.4k / 128.0k tokens, soft compression threshold reached).
-If an earlier sub-task or exploration range is cleanly closed ... fold it with `compress` ...
+Context budget: 112.0k / 200.0k tokens (past 100.0k soft target).
+Consider folding completed ranges with `compress` using the IDs below.
 
---- Valid ID Space (SSOT) ---
+--- Current ID Space ---
 Timeline: [b1] -> [b2] -> [m5..m10]
 Top-level blocks:
 - b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
@@ -235,6 +235,12 @@ Active uncompressed ranges: m5..m10 (6 msgs, ~10.0k tokens)
 - Compressible before latest user msg: m5..m9
 </dcp-system-reminder>
 ```
+
+Both sides of that fraction are **configured budgets**, never the model's hard window. Quoting the
+window as a denominator is what made a 230k usage on a 1M-token model read as "MAX LIMIT REACHED
+(23%)". The three variants differ only in the reason clause — `past <N> soft target`, `<N>
+assistant turns since the last user message`, or `exceeded: … (configured ceiling)` — and the
+ceiling variant is the only place the model window is ever mentioned.
 
 Only the tail is ever touched: no snapshot is written into history, so every earlier prefix stays
 byte-identical and prompt caching keeps working. Echoed reminders are stripped again on

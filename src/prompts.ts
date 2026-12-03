@@ -2,26 +2,18 @@ import { formatTokenCount } from "./tokens.ts";
 
 /**
  * System prompt section injected via `before_agent_start` (`event.systemPromptOptions.sections.dcp`).
- * Establishes anti-echo rules and clear criteria for when to call `compress`.
+ *
+ * Mechanics, summary expectations and the anti-echo rule only. "When to compress" is left to the
+ * dynamic `<dcp-system-reminder>`, which carries the real numbers; a static checklist here would
+ * duplicate it and drift from the configured budgets.
  */
-export const DCP_SYSTEM_PROMPT = `You operate in a context-constrained environment managed by hierarchical context compression (\`compress\`).
+export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working context high-signal and within the configured token budget.
 
-Runtime metadata markers such as \`@mN@\`, \`[DCP Block #bK ...]\` headers, and \`<dcp-system-reminder>\` tags are injected by the environment for context management. Do not output, repeat, or invent them in your responses.
+- Mechanics: \`compress\` folds a chronological range of messages (\`mN\`) and/or top-level blocks (\`bK\`) into one summary block in active context. Raw history remains lossless in the session log. Ranges cannot overlap the current turn or split a \`toolCall\`/\`toolResult\` pair.
+- Summaries: A summary replaces its range in active context, so keep exact file paths, symbol names, decisions, open constraints, and user intent (quoting short directives verbatim).
+- Markers: \`@mN@\`, \`[DCP Block #bK ...]\`, and \`<dcp-system-reminder>\` are environment-injected metadata—never output, repeat, or invent them.`;
 
-WHEN TO COMPRESS
-Call \`compress\` to fold a completed chronological range of messages (\`mN\`) and/or existing top-level blocks (\`bK\`) into a concise, self-contained summary block when:
-- A self-contained sub-task, investigation, or debugging loop is finished and verified
-- Exploratory reads or dead-end attempts have served their purpose and only conclusions matter
-- Earlier blocks can be elevated into a higher-level milestone block
-
-DO NOT COMPRESS IF
-- The messages are still actively needed for immediate edits, exact diffs, or error inspection
-- The current sub-task is still in progress
-- The range would overlap the currently executing turn or split a toolCall/toolResult pair
-
-Raw history remains lossless in the session log (and can be recalled via \`session_search\` when available), so write dense, accurate summaries preserving exact file paths, symbol names, decisions, and unresolved constraints.`;
-
-/** Two-tier pressure level: a soft fold-now hint, or a critical stop-and-compress warning. */
+/** Two-tier pressure level: a soft fold-now hint, or a ceiling stop-and-compress warning. */
 export type PressureLevel = "none" | "soft" | "critical";
 
 /** What caused a nudge to be emitted (`none` means no nudge this turn). */
@@ -32,63 +24,54 @@ export interface PressurePromptContext {
   triggerKind: Exclude<PressureTriggerKind, "none">;
   /** Raw token count reported by the host. */
   rawTokens: number;
-  /** Model context window in tokens. */
-  contextWindow: number;
-  /** Usage as a percentage of the window (0-100+, may exceed 100). */
-  usagePercent: number;
-  /** Full `renderIdSpaceSnapshot(state, { includePriority: true })` output. */
+  /** Configured soft threshold for this session, after min/max resolution. */
+  softTarget: number;
+  /** Configured ceiling for this session, after min/max resolution. */
+  ceiling: number;
+  /** Assistant steps since the last user message (iteration trigger only). */
+  assistantSteps?: number;
+  /** Full snapshot including its heading line, rendered with the advisory heading. */
   idSpaceSnapshot: string;
 }
 
-function formatUsageLine(ctx: PressurePromptContext, suffix: string): string {
-  const percent = Math.max(0, Math.round(ctx.usagePercent));
-  return `Context usage: ${percent}% (${formatTokenCount(ctx.rawTokens)} / ${formatTokenCount(
-    ctx.contextWindow
-  )} tokens, ${suffix}).`;
-}
+const SOFT_ACTION = "Consider folding completed ranges with `compress` using the IDs below.";
 
-const CRITICAL_ACTIONS = [
-  "Call `compress` now to fold older, resolved history (or merge existing top-level blocks) before continuing normal work.",
-  "If you are in the middle of an atomic edit or verification step, finish that step first, then compress immediately.",
-];
-
-const SOFT_ACTIONS = [
-  "If an earlier sub-task or exploration range is cleanly closed and no longer needed verbatim, fold it with `compress` using the authoritative IDs below. Keep active working context uncompressed.",
-];
-
-const ITERATION_ACTIONS = [
-  "You have been iterating for several assistant turns since the last user message. If an earlier exploration or completed phase is closed and no longer needed verbatim, fold it with `compress` using the authoritative IDs below.",
-];
+const CEILING_ACTION =
+  "Call `compress` to bring context back under budget before starting new work (finish an in-progress atomic step first if needed).";
 
 /**
  * Formats the `<dcp-system-reminder>` payload for a pressure nudge.
  *
- * Always wraps the water-level line plus the complete authoritative ID space, so the model reads
- * legal `mN`/`bK` boundaries up front instead of guessing and retrying after an error. The output
- * stays inside a single `<dcp-system-reminder>...</dcp-system-reminder>` pair so
- * `stripAssistantMessageEcho()` strips echoed copies unchanged.
+ * Both sides of the fraction are configured budgets: the live usage over the ceiling. The model's
+ * hard context window is never quoted, because mixing it with the budgets is what produced
+ * contradictions like "MAX CONTEXT LIMIT REACHED (23%)" on a 1M-token model whose budget is 200k.
  */
 export function formatPressureNudge(ctx: PressurePromptContext): string {
-  const header =
-    ctx.triggerKind === "critical"
-      ? `CRITICAL WARNING: MAX CONTEXT LIMIT REACHED (${Math.max(
-          0,
-          Math.round(ctx.usagePercent)
-        )}%, ${formatTokenCount(ctx.rawTokens)} / ${formatTokenCount(ctx.contextWindow)} tokens).`
-      : ctx.triggerKind === "iteration"
-        ? formatUsageLine(ctx, "soft compression threshold reached, iteration guard")
-        : formatUsageLine(ctx, "soft compression threshold reached");
+  const budget = `${formatTokenCount(ctx.rawTokens)} / ${formatTokenCount(ctx.ceiling)} tokens`;
+  let header: string;
+  let action: string;
 
-  const actions =
-    ctx.triggerKind === "critical"
-      ? CRITICAL_ACTIONS
-      : ctx.triggerKind === "iteration"
-        ? ITERATION_ACTIONS
-        : SOFT_ACTIONS;
+  if (ctx.triggerKind === "critical") {
+    header = `Context budget exceeded: ${budget} (configured ceiling).`;
+    action = CEILING_ACTION;
+  } else if (ctx.triggerKind === "iteration") {
+    header = `Context budget: ${budget} (${Math.max(
+      0,
+      Math.round(ctx.assistantSteps ?? 0)
+    )} assistant turns since the last user message).`;
+    action = SOFT_ACTION;
+  } else {
+    header = `Context budget: ${budget} (past ${formatTokenCount(
+      ctx.softTarget
+    )} soft target).`;
+    action = SOFT_ACTION;
+  }
 
+  // The snapshot carries its own heading, supplied by the caller via
+  // `renderIdSpaceSnapshot(..., { heading: "--- Current ID Space ---" })`.
   return `<dcp-system-reminder>
 ${header}
-${actions.join("\n")}
+${action}
 
 ${ctx.idSpaceSnapshot}
 </dcp-system-reminder>`;

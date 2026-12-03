@@ -214,12 +214,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     name: "compress",
     label: "Compress Context",
     description:
-      "Fold a completed chronological range of active messages (@mN@) and/or existing top-level blocks (bK) into a single hierarchical On-policy summary block. Raw history remains lossless in the session JSONL and can be recalled anytime via session_search. On invalid IDs or torn tool-call pairs, returns the authoritative Valid ID Space (SSOT) and ready-to-use valid presets.",
+      "Fold a chronological range of active messages (mN) and/or top-level blocks (bK) into one summary block in active context. Raw history stays lossless in the session log; invalid boundaries return the current ID space and valid ranges.",
     promptSnippet:
-      "Compress a completed range of messages or blocks (@mN@ / bK) into a hierarchical summary block",
-    promptGuidelines: [
-      "Use compress after finishing a self-contained sub-task to fold earlier exploratory messages into a concise On-policy summary block while keeping active work clean.",
-    ],
+      "Fold a range of messages or blocks (mN / bK) into a summary block",
     parameters: CompressParams,
     executionMode: "sequential",
     annotations: {

@@ -511,9 +511,13 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   const nudgeText = formatPressureNudge({
     triggerKind: evaluation.triggerKind,
     rawTokens: evaluation.rawTokens,
-    contextWindow: evaluation.contextWindow,
-    usagePercent: evaluation.usagePercent,
-    idSpaceSnapshot: renderIdSpaceSnapshot(state, { includePriority: true }),
+    softTarget: evaluation.resolvedMin ?? 0,
+    ceiling: evaluation.resolvedMax ?? evaluation.contextWindow,
+    assistantSteps,
+    idSpaceSnapshot: renderIdSpaceSnapshot(state, {
+      includePriority: true,
+      heading: "--- Current ID Space ---",
+    }),
   });
 
   tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);

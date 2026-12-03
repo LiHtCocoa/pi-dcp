@@ -206,10 +206,10 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 ```
 <dcp-system-reminder>
-Context usage: 62% (79.4k / 128.0k tokens, soft compression threshold reached).
-If an earlier sub-task or exploration range is cleanly closed ... fold it with `compress` ...
+Context budget: 112.0k / 200.0k tokens (past 100.0k soft target).
+Consider folding completed ranges with `compress` using the IDs below.
 
---- Valid ID Space (SSOT) ---
+--- Current ID Space ---
 Timeline: [b1] -> [b2] -> [m5..m10]
 Top-level blocks:
 - b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
@@ -219,6 +219,11 @@ Active uncompressed ranges: m5..m10 (6 msgs, ~10.0k tokens)
 - Compressible before latest user msg: m5..m9
 </dcp-system-reminder>
 ```
+
+分数上下都是**配置的预算**，绝不用模型硬窗口作分母。把窗口当分母，正是 1M 窗口模型在 230k
+用量时被打出「MAX LIMIT REACHED (23%)」的原因。三个变体只有原因子句不同——`past <N> soft
+target`、`<N> assistant turns since the last user message`、`exceeded: … (configured ceiling)`；
+其中只有 ceiling 变体会提到模型窗口。
 
 只动尾部一条消息：快照不写进历史，所以更早的前缀保持字节稳定，prompt cache 不受影响。
 模型若回显提醒文本，`message_end` 会再剥一次。

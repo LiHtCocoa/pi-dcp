@@ -271,7 +271,7 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     expect(textOf(projected[3])).toContain("search result 1");
   });
 
-  it("injects a soft reminder on the preceding assistant with the full ID space, and a critical one over max", () => {
+  it("injects a soft reminder on the preceding assistant with the full ID space, and a ceiling warning over max", () => {
     const tracker = new DcpNudgeTracker();
     const msgs: AgentMessage[] = [
       userMsg("Turn 1".padEnd(8_000, ".")),
@@ -301,10 +301,17 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
       nudgeTracker: tracker,
     });
 
-    // Soft reminder attaches to the preceding assistant (index 1), not the user tail (index 3)
+    // Soft reminder attaches to the preceding assistant (index 1), not the user tail (index 3).
+    // min = min(100k, 50% x 200k) = 100k, max = min(200k, 80% x 200k) = 160k
     expect(textOf(softProjected[1])).toContain("<dcp-system-reminder>");
-    expect(textOf(softProjected[1])).toContain("soft compression threshold reached");
-    expect(textOf(softProjected[1])).toContain("--- Valid ID Space (SSOT) ---");
+    expect(textOf(softProjected[1])).toContain("Context budget: 120.0k / 160.0k tokens");
+    expect(textOf(softProjected[1])).toContain("(past 100.0k soft target)");
+    expect(textOf(softProjected[1])).toContain("Consider folding completed ranges");
+    expect(textOf(softProjected[1])).toContain("--- Current ID Space ---");
+    // The heading comes from the snapshot only; the formatter must not add a second copy
+    expect(textOf(softProjected[1]).match(/--- Current ID Space ---/g)).toHaveLength(1);
+    // The model window is never used as a denominator next to the configured budget
+    expect(textOf(softProjected[1])).not.toContain("200.0k tokens (past");
     expect(textOf(softProjected[1])).toContain("Active uncompressed ranges:");
     expect(textOf(softProjected[3])).not.toContain("<dcp-system-reminder>");
     // ToolCall block on the assistant is preserved intact
@@ -325,13 +332,14 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
       contextUsage: usage(205_000, 102),
       nudgeTracker: tracker,
     });
-    expect(textOf(urgentProjected[4])).toContain("MAX CONTEXT LIMIT REACHED");
-    expect(textOf(urgentProjected[4])).toContain("--- Valid ID Space (SSOT) ---");
+    expect(textOf(urgentProjected[4])).toContain("Context budget exceeded: 205.0k / 160.0k tokens");
+    expect(textOf(urgentProjected[4])).toContain("(configured ceiling)");
+    expect(textOf(urgentProjected[4])).toContain("--- Current ID Space ---");
 
     // The injected reminder is fully strippable by the anti-echo pass
     const stripped = stripAssistantMessageEcho(urgentProjected[4] as never);
     expect(textOf(stripped)).not.toContain("dcp-system-reminder");
-    expect(textOf(stripped)).not.toContain("Valid ID Space");
+    expect(textOf(stripped)).not.toContain("Current ID Space");
   });
 
   it("only touches the current tail message, never re-anchoring older turns", () => {
