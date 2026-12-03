@@ -1,409 +1,185 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { CONTEXT_LIMIT_NUDGE, ITERATION_NUDGE, TURN_NUDGE } from "./prompts.ts";
-import type {
-  ContextLimitValue,
-  DcpContextUsage,
-  DcpRuntimeState,
-  MessageContentBlock,
-  PiDcpConfig,
-  StandardAgentMessage,
-} from "./types.ts";
+import { computeIdSpaceMetrics, renderIdSpaceSnapshot, type IdSpaceMetrics } from "./id-space.ts";
+import { formatPressureNudge } from "./prompts.ts";
+import { findActiveTurnStartSlotIdx, type ValidationOptions } from "./validator.ts";
+import type { ContextLimitValue, DcpContextUsage, DcpRuntimeState, MessageContentBlock, PiDcpConfig, StandardAgentMessage } from "./types.ts";
 
-export interface ResolvedContextLimits {
-  min: number | undefined;
-  max: number | undefined;
+export interface ResolvedContextLimits { min: number | undefined; max: number | undefined; }
+export type PressureLevel = "none" | "soft" | "critical";
+export type PressureTriggerKind = "none" | "soft" | "iteration" | "critical";
+export interface NudgeBaseline { tokens: number; percent: number; topBlockCount: number; }
+export interface PressureEvaluation {
+  level: PressureLevel; triggerKind: PressureTriggerKind; rawTokens: number; effectiveTokensForMax: number;
+  contextWindow: number; usagePercent: number; resolvedMin: number | undefined; resolvedMax: number | undefined;
+  metrics: IdSpaceMetrics; gatedByLowYield: boolean;
 }
 
-/**
- * Resolves a context limit value (absolute token count or percentage string like "80%")
- * into an absolute token count.
- */
-export function resolveContextTokenLimit(
-  value: ContextLimitValue | undefined,
-  contextWindow: number | undefined
-): number | undefined {
+export function resolveContextTokenLimit(value: ContextLimitValue | undefined, contextWindow: number | undefined): number | undefined {
   if (value === undefined) return undefined;
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
-  }
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
   const match = value.trim().match(/^(\d+(?:\.\d+)?)%$/);
   if (!match) return undefined;
   const pct = Number.parseFloat(match[1]);
-  if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return undefined;
-  if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return undefined;
-  }
+  if (!Number.isFinite(pct) || pct <= 0 || pct > 100 || !contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) return undefined;
   return Math.round((pct / 100) * contextWindow);
 }
 
-/**
- * 3-tier context limit resolution:
- *   1. Per-model override (`modelMaxLimits` / `modelMinLimits[provider/modelId]`)
- *   2. Global absolute/percentage limit (`maxContextLimit` / `minContextLimit`)
- *   3. Percentage fallback (`maxContextPercent` / `minContextPercent` * contextWindow)
- */
-export function resolveContextLimits(
-  limits: PiDcpConfig["contextLimits"],
-  contextUsage: DcpContextUsage | undefined,
-  modelKey?: string
-): ResolvedContextLimits {
-  const contextWindow =
-    contextUsage && Number.isFinite(contextUsage.contextWindow) && contextUsage.contextWindow > 0
-      ? contextUsage.contextWindow
-      : undefined;
-
-  const resolveOne = (
-    perModel: Record<string, ContextLimitValue>,
-    globalLimit: ContextLimitValue | undefined,
-    fallbackPercent: number
-  ): number | undefined => {
-    if (modelKey && perModel[modelKey] !== undefined) {
-      const resolved = resolveContextTokenLimit(perModel[modelKey], contextWindow);
-      if (resolved !== undefined) return resolved;
-    }
-    if (globalLimit !== undefined) {
-      const resolved = resolveContextTokenLimit(globalLimit, contextWindow);
-      if (resolved !== undefined) return resolved;
-    }
-    if (contextWindow !== undefined && fallbackPercent > 0 && fallbackPercent <= 100) {
-      return Math.round((fallbackPercent / 100) * contextWindow);
-    }
-    return undefined;
+export function resolveContextLimits(limits: PiDcpConfig["contextLimits"], usage: DcpContextUsage | undefined, modelKey?: string): ResolvedContextLimits {
+  const window = usage && Number.isFinite(usage.contextWindow) && usage.contextWindow > 0 ? usage.contextWindow : undefined;
+  const resolveOne = (map: Record<string, ContextLimitValue>, absolute: ContextLimitValue | undefined, percent: number): number | undefined => {
+    if (modelKey && map[modelKey] !== undefined) return resolveContextTokenLimit(map[modelKey], window);
+    const abs = resolveContextTokenLimit(absolute, window);
+    const pct = window && percent > 0 && percent <= 100 ? Math.round(window * percent / 100) : undefined;
+    if (abs !== undefined && pct !== undefined) return Math.min(abs, pct);
+    return abs ?? pct;
   };
-
-  return {
-    min: resolveOne(limits.modelMinLimits, limits.minContextLimit, limits.minContextPercent),
-    max: resolveOne(limits.modelMaxLimits, limits.maxContextLimit, limits.maxContextPercent),
-  };
+  let min = resolveOne(limits.modelMinLimits, limits.minContextLimit, limits.minContextPercent);
+  let max = resolveOne(limits.modelMaxLimits, limits.maxContextLimit, limits.maxContextPercent);
+  if (min !== undefined && max !== undefined && min >= max && limits.maxContextPercent > 0) {
+    min = Math.round(max * limits.minContextPercent / limits.maxContextPercent);
+  }
+  return { min, max };
 }
 
-/**
- * Estimates token footprint of active top-level compression summaries (~4 chars/token)
- * so `summaryBuffer` can subtract them when checking the max threshold, preventing
- * cascading emergency-compression loops.
- */
 export function estimateActiveSummaryTokens(state: DcpRuntimeState): number {
   let chars = 0;
-  for (const slot of state.timelineSlots) {
-    if (slot.kind !== "block") continue;
+  for (const slot of state.timelineSlots) if (slot.kind === "block") {
     const block = state.blocksById.get(slot.blockId);
-    if (!block) continue;
-    chars += block.title.length + block.summary.length + 64;
+    if (block) chars += block.title.length + block.summary.length + 64;
   }
   return Math.ceil(chars / 4);
 }
 
-export function evaluateContextThresholds(
-  limits: PiDcpConfig["contextLimits"],
-  state: DcpRuntimeState,
-  contextUsage: DcpContextUsage | undefined,
-  modelKey?: string
-): { overMinLimit: boolean; overMaxLimit: boolean } {
-  if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
-    return { overMinLimit: false, overMaxLimit: false };
-  }
-
-  const { min, max } = resolveContextLimits(limits, contextUsage, modelKey);
-  const rawTokens = contextUsage.tokens;
-  const overMinLimit = min !== undefined ? rawTokens >= min : false;
-
-  let effectiveTokensForMax = rawTokens;
-  if (limits.summaryBuffer && max !== undefined && rawTokens >= max) {
-    const summaryTokens = estimateActiveSummaryTokens(state);
-    if (summaryTokens > 0) {
-      effectiveTokensForMax = Math.max(0, rawTokens - summaryTokens);
-    }
-  }
-  const overMaxLimit = max !== undefined ? effectiveTokensForMax >= max : false;
-
-  return { overMinLimit, overMaxLimit };
+export function evaluateContextThresholds(limits: PiDcpConfig["contextLimits"], state: DcpRuntimeState, usage: DcpContextUsage | undefined, modelKey?: string): { overMinLimit: boolean; overMaxLimit: boolean } {
+  if (!limits.enabled || !usage || usage.tokens == null) return { overMinLimit: false, overMaxLimit: false };
+  const { min, max } = resolveContextLimits(limits, usage, modelKey);
+  const overMinLimit = min !== undefined && usage.tokens >= min;
+  let effective = usage.tokens;
+  if (limits.summaryBuffer && max !== undefined && effective >= max) effective = Math.max(0, effective - estimateActiveSummaryTokens(state));
+  return { overMinLimit, overMaxLimit: max !== undefined && effective >= max };
 }
 
-/**
- * Session-scoped tracker for anchored nudges, keyed by Pi's immutable branch `entryId`.
- * Anchoring keeps injected nudges pinned to the message where they triggered so
- * prompt-cache prefixes remain byte-stable across subsequent turns until compressed.
- */
 export class DcpNudgeTracker {
-  public readonly contextLimitAnchors = new Set<string>();
-  public readonly turnAnchors = new Set<string>();
-  public readonly iterationAnchors = new Set<string>();
-
-  clear(): void {
-    this.contextLimitAnchors.clear();
-    this.turnAnchors.clear();
-    this.iterationAnchors.clear();
+  private baseline: NudgeBaseline | null = null;
+  private lastIterationStepCount = 0;
+  getBaseline(): NudgeBaseline | null { return this.baseline ? { ...this.baseline } : null; }
+  recordTrigger(usage: DcpContextUsage, topBlockCount: number, assistantSteps = 0): void {
+    this.baseline = { tokens: usage.tokens ?? 0, percent: usage.percent ?? (usage.contextWindow ? (usage.tokens ?? 0) / usage.contextWindow * 100 : 0), topBlockCount };
+    this.lastIterationStepCount = assistantSteps;
   }
-
-  pruneToActiveEntries(activeEntryIds: Set<string>): void {
-    for (const set of [this.contextLimitAnchors, this.turnAnchors, this.iterationAnchors]) {
-      for (const id of set) {
-        if (!activeEntryIds.has(id)) {
-          set.delete(id);
-        }
-      }
+  syncWithState(usage: DcpContextUsage, topBlockCount: number, resolvedMin: number | undefined): void {
+    if (!this.baseline) return;
+    const tokens = usage.tokens ?? 0;
+    if (topBlockCount !== this.baseline.topBlockCount || (resolvedMin !== undefined && tokens < resolvedMin) ||
+      (this.baseline.tokens > 0 && tokens < this.baseline.tokens * 0.9)) {
+      this.baseline = null;
+      this.lastIterationStepCount = 0;
     }
   }
+  hasIterationAdvanced(steps: number): boolean { return steps > this.lastIterationStepCount; }
+  clear(): void { this.baseline = null; this.lastIterationStepCount = 0; }
 }
 
-export interface NudgeCandidateItem {
-  kind: "synthetic_block" | "active_message" | "passthrough";
-  entryId?: string;
-  message: AgentMessage;
-}
-
+export interface NudgeCandidateItem { kind: "synthetic_block" | "active_message" | "passthrough"; entryId?: string; message: AgentMessage; }
 function hasExistingNudge(message: AgentMessage): boolean {
   if (!("content" in message)) return false;
   const content = (message as StandardAgentMessage).content;
-  if (typeof content === "string") {
-    return content.includes("<dcp-system-reminder>");
-  }
-  if (!Array.isArray(content)) return false;
-  return content.some(
-    (part) =>
-      part &&
-      typeof part === "object" &&
-      part.type === "text" &&
-      typeof (part as { text?: unknown }).text === "string" &&
-      (part as { text: string }).text.includes("<dcp-system-reminder>")
-  );
+  if (typeof content === "string") return content.includes("<dcp-system-reminder>");
+  return Array.isArray(content) && content.some((p) => p && typeof p === "object" && p.type === "text" &&
+    typeof (p as {text?: unknown}).text === "string" && (p as {text:string}).text.includes("<dcp-system-reminder>"));
 }
-
-/**
- * Merges nudge text into an existing user or assistant message without creating a
- * standalone synthetic assistant message.
- * - If the message already has a `text` part, appends `\n\n<nudge>` to the last text part.
- * - If an assistant message contains only `toolCall` parts, inserts a text part
- *   immediately before the first `toolCall`.
- */
-export function appendNudgeToMessage(
-  message: StandardAgentMessage,
-  nudgeText: string
-): StandardAgentMessage {
+export function appendNudgeToMessage(message: StandardAgentMessage, nudgeText: string): StandardAgentMessage {
   const cloned = structuredClone(message);
-  const content = cloned.content;
-
-  if (typeof content === "string") {
-    return { ...cloned, content: `${content}\n\n${nudgeText}` } as StandardAgentMessage;
-  }
-
-  if (!Array.isArray(content)) {
-    return cloned;
-  }
-
-  const blocks = [...(content as MessageContentBlock[])];
+  if (typeof cloned.content === "string") return { ...cloned, content: `${cloned.content}\n\n${nudgeText}` } as StandardAgentMessage;
+  if (!Array.isArray(cloned.content)) return cloned;
+  const blocks = [...(cloned.content as MessageContentBlock[])];
   for (let i = blocks.length - 1; i >= 0; i--) {
-    const blk = blocks[i];
-    if (blk && blk.type === "text" && typeof (blk as { text?: unknown }).text === "string") {
-      blocks[i] = {
-        ...blk,
-        text: `${(blk as { text: string }).text}\n\n${nudgeText}`,
-      } as MessageContentBlock;
+    const block = blocks[i];
+    if (block?.type === "text" && typeof (block as {text?:unknown}).text === "string") {
+      blocks[i] = { ...block, text: `${(block as {text:string}).text}\n\n${nudgeText}` } as MessageContentBlock;
       return { ...cloned, content: blocks } as StandardAgentMessage;
     }
   }
-
-  const firstToolCallIdx = blocks.findIndex((blk) => blk && blk.type === "toolCall");
-  if (firstToolCallIdx !== -1) {
-    blocks.splice(firstToolCallIdx, 0, { type: "text", text: nudgeText });
-    return { ...cloned, content: blocks } as StandardAgentMessage;
-  }
-
   blocks.push({ type: "text", text: nudgeText });
   return { ...cloned, content: blocks } as StandardAgentMessage;
 }
 
-/**
- * Evaluates current context usage, records any new anchor in `tracker`, and injects
- * nudge text into anchored active messages.
- *
- * - In default cache-friendly mode (`passivePruning.enabled === false`), all active
- *   anchors remain rendered in place so historical prefixes stay byte-identical.
- * - In capacity-first mode (`passivePruning.enabled === true`), only the latest
- *   active anchor is rendered so old nudges do not accumulate.
- */
+export function evaluateContextPressure(
+  limits: PiDcpConfig["contextLimits"], state: DcpRuntimeState, usage: DcpContextUsage | undefined,
+  tracker: DcpNudgeTracker, assistantStepsSinceUser: number, modelKey?: string, validationOptions: ValidationOptions = {}
+): PressureEvaluation {
+  const emptyMetrics = computeIdSpaceMetrics(state, validationOptions);
+  const empty: PressureEvaluation = { level: "none", triggerKind: "none", rawTokens: usage?.tokens ?? 0,
+    effectiveTokensForMax: usage?.tokens ?? 0, contextWindow: usage?.contextWindow ?? 0,
+    usagePercent: usage?.percent ?? 0, resolvedMin: undefined, resolvedMax: undefined, metrics: emptyMetrics, gatedByLowYield: false };
+  if (!limits.enabled || !usage || usage.tokens == null || !Number.isFinite(usage.tokens)) return empty;
+  const { min, max } = resolveContextLimits(limits, usage, modelKey);
+  const rawTokens = usage.tokens;
+  const usagePercent = usage.percent ?? (usage.contextWindow > 0 ? rawTokens / usage.contextWindow * 100 : 0);
+  const metrics = computeIdSpaceMetrics(state, validationOptions);
+  tracker.syncWithState(usage, metrics.topBlockCount, min);
+  let effectiveTokensForMax = rawTokens;
+  if (limits.summaryBuffer && max !== undefined) effectiveTokensForMax = Math.max(0, rawTokens - estimateActiveSummaryTokens(state));
+  const gatedByLowYield = metrics.compressibleActiveChars < limits.minCompressibleChars && metrics.topBlockCount < 2;
+  const base: PressureEvaluation = { level: "none", triggerKind: "none", rawTokens, effectiveTokensForMax,
+    contextWindow: usage.contextWindow, usagePercent, resolvedMin: min, resolvedMax: max, metrics, gatedByLowYield };
+  if (gatedByLowYield) return base;
+  const critical = max !== undefined && effectiveTokensForMax >= max;
+  const soft = min !== undefined && rawTokens >= min;
+  if (critical) return { ...base, level: "critical", triggerKind: "critical" };
+  if (!soft) return base;
+  const baseline = tracker.getBaseline();
+  if (assistantStepsSinceUser >= limits.iterationNudgeThreshold && tracker.hasIterationAdvanced(assistantStepsSinceUser)) {
+    return { ...base, level: "soft", triggerKind: "iteration" };
+  }
+  if (!baseline) return { ...base, level: "soft", triggerKind: "soft" };
+  const deltaTokens = rawTokens - baseline.tokens;
+  const deltaPercent = usagePercent - baseline.percent;
+  const tokenStep = limits.nudgeStepTokens ?? 0;
+  const percentStep = limits.nudgeStepPercent ?? 0;
+  if ((tokenStep > 0 && deltaTokens >= tokenStep) || (percentStep > 0 && deltaPercent >= percentStep)) {
+    return { ...base, level: "soft", triggerKind: "soft" };
+  }
+  return base;
+}
+
 export function applyAnchoredNudges<T extends NudgeCandidateItem>(
-  items: T[],
-  state: DcpRuntimeState,
-  config: PiDcpConfig,
-  tracker: DcpNudgeTracker,
-  contextUsage: DcpContextUsage | undefined,
-  modelKey?: string
+  items: T[], state: DcpRuntimeState, config: PiDcpConfig, tracker: DcpNudgeTracker,
+  contextUsage: DcpContextUsage | undefined, modelKey?: string
 ): T[] {
-  if (!config.contextLimits.enabled || !contextUsage || items.length === 0) {
-    return items;
-  }
-
-  const activeEntryIds = new Set<string>();
-  const entryIdToIdx = new Map<string, number>();
-  for (let i = 0; i < items.length; i++) {
+  if (!config.contextLimits.enabled || !contextUsage || contextUsage.tokens == null || items.length === 0) return items;
+  let tailIdx = -1;
+  let assistantStepsSinceUser = 0;
+  let seenUser = false;
+  for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
-    if (item.kind === "active_message" && item.entryId) {
-      activeEntryIds.add(item.entryId);
-      entryIdToIdx.set(item.entryId, i);
-    }
+    if (item.kind !== "active_message") continue;
+    if (item.message.role === "user") { seenUser = true; break; }
+    if (item.message.role === "assistant") assistantStepsSinceUser++;
   }
-
-  tracker.pruneToActiveEntries(activeEntryIds);
-
-  const { overMinLimit, overMaxLimit } = evaluateContextThresholds(
-    config.contextLimits,
-    state,
-    contextUsage,
-    modelKey
-  );
-
-  if (overMinLimit) {
-    // Locate latest injectable (user or assistant) active message
-    let targetIdx = -1;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (
-        item.kind === "active_message" &&
-        item.entryId &&
-        (item.message.role === "user" || item.message.role === "assistant")
-      ) {
-        targetIdx = i;
-        break;
-      }
-    }
-
-    if (targetIdx !== -1) {
-      const targetItem = items[targetIdx];
-      const targetId = targetItem.entryId!;
-      let nudgeType: "contextLimit" | "turn" | "iteration" | undefined;
-
-      if (overMaxLimit) {
-        nudgeType = "contextLimit";
-      } else if (targetItem.message.role === "user") {
-        nudgeType = "turn";
-      } else {
-        let assistantSinceUser = 0;
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (items[i].message.role === "user") break;
-          if (items[i].message.role === "assistant") assistantSinceUser++;
-        }
-        if (assistantSinceUser >= config.contextLimits.iterationNudgeThreshold) {
-          nudgeType = "iteration";
-        }
-      }
-
-      if (nudgeType === "contextLimit") {
-        tracker.contextLimitAnchors.add(targetId);
-      } else if (nudgeType === "turn") {
-        addTurnPairAnchorIfAllowed(items, targetIdx, entryIdToIdx, tracker, config.contextLimits.nudgeFrequency);
-      } else if (nudgeType === "iteration") {
-        addSingleAnchorIfAllowed(
-          tracker.iterationAnchors,
-          targetId,
-          targetIdx,
-          entryIdToIdx,
-          config.contextLimits.nudgeFrequency
-        );
-      }
-    }
-  }
-
-  // Determine which anchored indices should receive nudge text
-  const candidateInjections: Array<{ idx: number; text: string }> = [];
-  for (let i = 0; i < items.length; i++) {
+  for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
-    if (item.kind !== "active_message" || !item.entryId) continue;
-    const role = item.message.role;
-    if (role !== "user" && role !== "assistant") continue;
-
-    let nudgeText: string | undefined;
-    if (tracker.contextLimitAnchors.has(item.entryId)) {
-      nudgeText = CONTEXT_LIMIT_NUDGE;
-    } else if (tracker.turnAnchors.has(item.entryId)) {
-      const force = config.contextLimits.nudgeForce;
-      if (force === "strong" && role !== "user") continue;
-      if (force === "soft" && role !== "assistant") continue;
-      nudgeText = TURN_NUDGE;
-    } else if (tracker.iterationAnchors.has(item.entryId)) {
-      nudgeText = ITERATION_NUDGE;
-    }
-
-    if (nudgeText && !hasExistingNudge(item.message)) {
-      candidateInjections.push({ idx: i, text: nudgeText });
+    if (item.kind === "active_message" && item.entryId &&
+      (item.message.role === "user" || item.message.role === "assistant")) { tailIdx = i; break; }
+  }
+  if (tailIdx < 0) return items;
+  const evaluation = evaluateContextPressure(config.contextLimits, state, contextUsage, tracker,
+    assistantStepsSinceUser, modelKey, { activeTurnStartSlotIdx: findActiveTurnStartSlotIdx(state) });
+  if (evaluation.triggerKind === "none") return items;
+  const tail = items[tailIdx];
+  let targetIdx = tailIdx;
+  if (evaluation.triggerKind === "soft" && config.contextLimits.nudgeForce === "soft" && tail.message.role === "user") {
+    for (let i = tailIdx - 1; i >= 0; i--) {
+      if (items[i].kind === "active_message" && items[i].message.role === "assistant") { targetIdx = i; break; }
     }
   }
-
-  if (candidateInjections.length === 0) return items;
-
-  // In capacity-first mode (passivePruning enabled), keep only the latest nudge
-  const toApply =
-    config.passivePruning.enabled && candidateInjections.length > 1
-      ? [candidateInjections[candidateInjections.length - 1]]
-      : candidateInjections;
-
+  const target = items[targetIdx];
+  if (hasExistingNudge(target.message)) return items;
+  const snapshot = renderIdSpaceSnapshot(state, { includePriority: true, activeTurnStartSlotIdx: findActiveTurnStartSlotIdx(state) });
+  const nudge = formatPressureNudge({ triggerKind: evaluation.triggerKind as Exclude<PressureTriggerKind, "none">,
+    rawTokens: evaluation.rawTokens, contextWindow: evaluation.contextWindow, usagePercent: evaluation.usagePercent, idSpaceSnapshot: snapshot });
+  tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantStepsSinceUser);
   const result = [...items];
-  for (const { idx, text } of toApply) {
-    const item = result[idx];
-    result[idx] = {
-      ...item,
-      message: appendNudgeToMessage(item.message as StandardAgentMessage, text),
-    };
-  }
-
+  result[targetIdx] = { ...target, message: appendNudgeToMessage(target.message as StandardAgentMessage, nudge) };
   return result;
-}
-
-function addSingleAnchorIfAllowed(
-  anchorSet: Set<string>,
-  targetId: string,
-  targetIdx: number,
-  entryIdToIdx: Map<string, number>,
-  frequency: number
-): void {
-  if (anchorSet.has(targetId)) return;
-  let closestDistance = Number.POSITIVE_INFINITY;
-  for (const existingId of anchorSet) {
-    const existingIdx = entryIdToIdx.get(existingId);
-    if (existingIdx !== undefined) {
-      closestDistance = Math.min(closestDistance, Math.abs(targetIdx - existingIdx));
-    }
-  }
-  if (closestDistance >= frequency) {
-    anchorSet.add(targetId);
-  }
-}
-
-/**
- * Anchors a turn nudge on both the triggering user turn and its nearest preceding
- * assistant message so `nudgeForce: "soft"` can render on the preceding assistant
- * while `nudgeForce: "strong"` renders on the user message.
- */
-function addTurnPairAnchorIfAllowed<T extends NudgeCandidateItem>(
-  items: T[],
-  userIdx: number,
-  entryIdToIdx: Map<string, number>,
-  tracker: DcpNudgeTracker,
-  frequency: number
-): void {
-  const userId = items[userIdx]?.entryId;
-  if (!userId || tracker.turnAnchors.has(userId)) return;
-
-  let assistantId: string | undefined;
-  for (let i = userIdx - 1; i >= 0; i--) {
-    if (items[i].kind === "active_message" && items[i].message.role === "assistant" && items[i].entryId) {
-      assistantId = items[i].entryId;
-      break;
-    }
-  }
-
-  let closestDistance = Number.POSITIVE_INFINITY;
-  for (const existingId of tracker.turnAnchors) {
-    const existingIdx = entryIdToIdx.get(existingId);
-    if (existingIdx === undefined) continue;
-    if (items[existingIdx]?.message.role !== "user") continue;
-    closestDistance = Math.min(closestDistance, Math.abs(userIdx - existingIdx));
-  }
-
-  if (closestDistance < frequency) return;
-
-  tracker.turnAnchors.add(userId);
-  if (assistantId) {
-    tracker.turnAnchors.add(assistantId);
-  }
 }
