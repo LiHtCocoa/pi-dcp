@@ -120,6 +120,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
   // Lifecycle 2: session_tree (/tree navigation and /undo)
   pi.on("session_tree", async (_event, ctx) => {
+    nudgeTracker.clear();
     rebuildAndRefresh(ctx);
   });
 
