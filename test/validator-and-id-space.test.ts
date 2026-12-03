@@ -8,6 +8,7 @@ import {
   formatCompressErrorResponse,
   generateValidPresets,
   renderIdSpaceSnapshot,
+  computeIdSpaceMetrics,
 } from "../src/id-space.ts";
 
 function makeEntry(id: string, message: Record<string, unknown>): SessionEntry {
@@ -204,6 +205,11 @@ describe("validator & id-space", () => {
     const ssot = renderIdSpaceSnapshot(state, opts);
     expect(ssot).toContain("Timeline: [b1] -> [b2] -> [m5..m11]");
     expect(ssot).toContain("- Latest user message: m9");
+    expect(ssot).toMatch(/Active uncompressed ranges: .*~[\\d.]+k chars/);
+    const metrics = computeIdSpaceMetrics(state, opts);
+    expect(metrics.topBlockCount).toBe(2);
+    expect(metrics.compressibleActiveCount).toBe(6);
+    expect(metrics.compressibleActiveChars).toBeGreaterThan(0);
 
     const errText = formatCompressErrorResponse(state, ['"m99" does not exist'], opts);
     expect(errText).toContain("--- Valid ID Space (SSOT) ---");
