@@ -27,7 +27,10 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
     modelMinLimits: {},
     modelMaxLimits: {},
     nudgeFrequency: 5,
-    iterationNudgeThreshold: 15,
+    nudgeStepPercent: 10,
+    nudgeStepTokens: 25_000,
+    minCompressibleChars: 4_000,
+    iterationNudgeThreshold: 12,
     nudgeForce: "soft",
     summaryBuffer: true,
   },
@@ -81,6 +84,11 @@ function asPositiveInt(val: unknown, fallback: number, min = 0): number {
     return Math.floor(val);
   }
   return fallback;
+}
+
+function asNullablePositiveNumber(val: unknown, fallback: number | null): number | null {
+  if (val === null || val === 0) return null;
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : fallback;
 }
 
 function asPercent(val: unknown, fallback: number): number {
@@ -189,7 +197,10 @@ function mergeConfigLayer(
       maxContextPercent: asPercent(cl.maxContextPercent, base.contextLimits.maxContextPercent),
       modelMinLimits: asModelLimitMap(cl.modelMinLimits, base.contextLimits.modelMinLimits),
       modelMaxLimits: asModelLimitMap(cl.modelMaxLimits, base.contextLimits.modelMaxLimits),
-      nudgeFrequency: asPositiveInt(cl.nudgeFrequency, base.contextLimits.nudgeFrequency, 1),
+      nudgeFrequency: asPositiveInt(cl.nudgeFrequency, base.contextLimits.nudgeFrequency ?? 5, 1),
+      nudgeStepPercent: asNullablePositiveNumber(cl.nudgeStepPercent, base.contextLimits.nudgeStepPercent),
+      nudgeStepTokens: asNullablePositiveNumber(cl.nudgeStepTokens, base.contextLimits.nudgeStepTokens),
+      minCompressibleChars: asPositiveInt(cl.minCompressibleChars, base.contextLimits.minCompressibleChars, 1),
       iterationNudgeThreshold: asPositiveInt(
         cl.iterationNudgeThreshold,
         base.contextLimits.iterationNudgeThreshold,
@@ -255,6 +266,12 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
     const projectLayer = readJsonObject(projectPath);
     if (projectLayer.warning) warnings.push(projectLayer.warning);
     config = mergeConfigLayer(config, projectLayer.value);
+  }
+
+  if (config.contextLimits.nudgeStepPercent == null && config.contextLimits.nudgeStepTokens == null) {
+    warnings.push("contextLimits.nudgeStepPercent and nudgeStepTokens cannot both be disabled; reset to defaults.");
+    config.contextLimits.nudgeStepPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepPercent;
+    config.contextLimits.nudgeStepTokens = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepTokens;
   }
 
   if (config.contextLimits.maxContextPercent <= config.contextLimits.minContextPercent) {
