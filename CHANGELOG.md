@@ -8,14 +8,19 @@
   `<dcp-system-reminder>` embeds `--- Valid ID Space (SSOT) ---`, so legal `mN` / `bK` boundaries are
   visible up front instead of being discovered by failing a `compress` call and retrying. Overhead
   stays at roughly `50 + 28k` tokens (k = top-level blocks), i.e. 0.2–0.6% of a 100k context.
-- `Active uncompressed ranges` also reports the character volume of the active region
-  (`m5..m10 (6 msgs, ~40.0k chars)`), via the new `computeIdSpaceMetrics()` and
-  `ActiveRange.totalChars`.
+- `Active uncompressed ranges` also reports the size of the active region in tokens
+  (`m5..m10 (6 msgs, ~10.0k tokens)`), via the new `computeIdSpaceMetrics()` and
+  `ActiveRange.totalChars`. `IdSpaceMetrics` gains `activeEstimatedTokens` and
+  `compressibleActiveTokens` (the value the gate compares).
 - `contextLimits.nudgeStepPercent` (default `10`) and `nudgeStepTokens` (default `25000`): a soft
   nudge re-fires only when usage actually grew since the last one, by either step (OR semantics).
-- `contextLimits.minCompressibleChars` (default `4000`): net-yield gate. A nudge requires at least
-  this many compressible characters in the safe prefix, or 2+ top-level blocks to merge, so empty
-  prompts are no longer emitted.
+- `contextLimits.minCompressibleTokens` (default `1000`): net-yield gate. A nudge requires at least
+  this many compressible tokens in the safe prefix, or 2+ top-level blocks to merge, so empty
+  prompts are no longer emitted. The legacy `minCompressibleChars` is still accepted and converted
+  on load via `estimateTokensFromChars()`, so existing config files keep their intent
+  (`4000` chars -> `1000` tokens) without edits.
+- `src/tokens.ts` (new, zero-dependency leaf module): `CHARS_PER_TOKEN_ESTIMATE`,
+  `estimateTokensFromChars()` and `formatTokenCount()`. Re-exported from the package root.
 - `formatPressureNudge()` and the `PressureLevel` / `PressureTriggerKind` / `PressurePromptContext`
   types.
 
@@ -31,12 +36,19 @@
   `passivePruning` no longer changes nudge rendering semantics.
 - `iterationNudgeThreshold` default lowered from `15` to `12`.
 - `session_tree` now clears the pressure tracker, so a branch switch cannot reuse a stale watermark.
+- **All reported volumes are now tokens, not characters.** The `compress` success header reads
+  `saved ~3.1k tokens`, the status bar reads `DCP: 2 blks (~3.1k tokens saved)`, and the pressure
+  snapshot reads `~10.0k tokens`. `compress` tool `details` keeps `estimatedSavedChars` and adds
+  `estimatedSavedTokens`. Conversions are done once per total, never summed per message, so
+  `Math.ceil` rounding cannot accumulate.
 - `DcpNudgeTracker` is now an incremental watermark (`tokens` / `percent` / `topBlockCount`) plus
   the last iteration step count. `evaluateContextPressure()` replaces
   `evaluateContextThresholds()` as the decision function; the latter is still exported.
 
 ### Deprecated
 
+- `contextLimits.minCompressibleChars` is superseded by `minCompressibleTokens`. It is still read
+  and converted on load, but only when `minCompressibleTokens` is absent.
 - `contextLimits.nudgeFrequency` is parsed but ignored. Cooldown is now token/per­centage-delta
   driven rather than measured in array distance, which had counted `toolResult` and synthetic block
   entries alike.
@@ -47,6 +59,12 @@
   `src/prompts.ts`, which is re-exported from the package root. Consumers importing them directly
   should switch to `formatPressureNudge({ triggerKind, rawTokens, contextWindow, usagePercent,
   idSpaceSnapshot })`. The `compress` tool contract and the persisted block schema are unchanged.
+
+### Unchanged (deliberately)
+
+- Persistence is untouched: `DcpBlockRecord.estimatedSavedChars` and
+  `BranchMessageNode.textLength` still store characters, so existing session JSONL files load
+  without any migration. Only display and gating convert.
 
 ### Fixed
 

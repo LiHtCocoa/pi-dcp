@@ -150,7 +150,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
     "modelMaxLimits": {},
     "nudgeStepPercent": 10,
     "nudgeStepTokens": 25000,
-    "minCompressibleChars": 4000,
+    "minCompressibleTokens": 1000,
     "iterationNudgeThreshold": 12,
     "nudgeForce": "soft",
     "summaryBuffer": true
@@ -177,7 +177,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 * **云端 API / 在意 prompt cache** —— 保持 `passivePruning.enabled: false`（默认），投影前缀字节稳定，缓存继续命中。
 * **本地模型 / 在意容量** —— 开启 `passivePruning`，接受缓存命中率下降。
 
-`ui.showStatusBar: false` 可关掉 `DCP: 2 blks (~12.4k chars saved)` 状态项。
+`ui.showStatusBar: false` 可关掉 `DCP: 2 blks (~3.1k tokens saved)` 状态项。
 
 ### 总开关
 
@@ -214,7 +214,7 @@ Timeline: [b1] -> [b2] -> [m5..m10]
 Top-level blocks:
 - b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
 - b2 (depth:0, 2 msgs, p:3): Fix recall enricher overflow
-Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
+Active uncompressed ranges: m5..m10 (6 msgs, ~10.0k tokens)
 - Latest user message: m10
 - Compressible before latest user msg: m5..m9
 </dcp-system-reminder>
@@ -222,6 +222,11 @@ Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
 
 只动尾部一条消息：快照不写进历史，所以更早的前缀保持字节稳定，prompt cache 不受影响。
 模型若回显提醒文本，`message_end` 会再剥一次。
+
+所有体量统一用 **token** 展示，按 4 字符/token 估算（`src/tokens.ts`）。持久化字段
+`DcpBlockRecord.estimatedSavedChars` 与 `BranchMessageNode.textLength` 仍然存字符数，
+因此已有会话文件 100% 兼容、无需迁移 schema；换算只发生在展示与门控时，且按总数换算一次，
+不按单条消息分别累加。
 
 阈值三级解析：按模型映射 → **全局绝对值与 `*ContextPercent` 取较小者**。取小值才能让百分比旋钮在
 小窗口上真正生效（128k 模型得到 min = 64k / max = 102.4k，而不是绝对默认的 100k / 200k）。
@@ -242,7 +247,7 @@ Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
 | `modelMaxLimits` | `{}` | 按模型覆写上限。 |
 | `nudgeStepPercent` | `10` | OR 条件 1：自上次提醒以来用量需净增的窗口百分点。`null` 或 `0` 关闭该分支。 |
 | `nudgeStepTokens` | `25000` | OR 条件 2：自上次提醒以来用量需净增的 token 数。`null` 或 `0` 关闭该分支。 |
-| `minCompressibleChars` | `4000` | 净收益门控：安全前缀内至少有这么多可压字符，或已有 2 个以上顶层块可合并，才发提醒。杜绝空转催促。 |
+| `minCompressibleTokens` | `1000` | 净收益门控：安全前缀内至少有这么多可压 token（按 4 字符/token 估算），或已有 2 个以上顶层块可合并，才发提醒。杜绝空转催促。旧字段 `minCompressibleChars` 仍被接受，加载时自动折算。 |
 | `iterationNudgeThreshold` | `12` | soft 区间内，连续多少个没有用户输入的 assistant 步后可发迭代提醒。 |
 | `nudgeFrequency` | `5` | **已废弃**，不再生效；仅保留以便旧配置文件继续加载。 |
 | `nudgeForce` | `"soft"` | `"soft"` 把轮次提醒挂在前面那条 assistant 消息上；`"strong"` 改挂到用户消息上。 |

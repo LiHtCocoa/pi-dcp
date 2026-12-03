@@ -234,9 +234,12 @@ describe("id-space metrics & char sizing", () => {
     expect(metrics.compressibleActiveChars).toBe(5_000 + 5 + 4);
     expect(metrics.compressibleActiveCount).toBe(3);
     expect(metrics.activeTotalChars).toBeGreaterThanOrEqual(metrics.compressibleActiveChars);
+    // Tokens are derived from the character totals, never accumulated per message
+    expect(metrics.activeEstimatedTokens).toBe(Math.ceil(metrics.activeTotalChars / 4));
+    expect(metrics.compressibleActiveTokens).toBe(Math.ceil(metrics.compressibleActiveChars / 4));
   });
 
-  it("counts top-level blocks and renders per-range char volume in the snapshot", () => {
+  it("counts top-level blocks and renders the active range volume in tokens", () => {
     const entries: SessionEntry[] = [
       makeEntry("e1", { role: "user", content: [{ type: "text", text: "a".repeat(4_000) }] }),
       makeEntry("e2", { role: "assistant", content: [{ type: "text", text: "b".repeat(2_000) }] }),
@@ -266,7 +269,7 @@ describe("id-space metrics & char sizing", () => {
     // Compact timeline stays byte-identical in shape
     expect(ssot).toContain("Timeline: [b1] -> [m2..m4]");
     // Active line gains a character estimate
-    expect(ssot).toMatch(/Active uncompressed ranges: m2\.\.m4 \(3 msgs, ~[0-9.]+k chars\)/);
+    expect(ssot).toMatch(/Active uncompressed ranges: m2\.\.m4 \(3 msgs, ~[0-9.]+k? tokens\)/);
     expect(ssot).toContain("- Latest user message: m3");
     expect(ssot).toContain("- Compressible before latest user msg: m2");
   });

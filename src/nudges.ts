@@ -5,6 +5,7 @@ import {
   type IdSpaceMetrics,
 } from "./id-space.ts";
 import { formatPressureNudge, type PressureLevel, type PressureTriggerKind } from "./prompts.ts";
+import { estimateTokensFromChars } from "./tokens.ts";
 import type {
   ContextLimitValue,
   DcpContextUsage,
@@ -98,7 +99,7 @@ export function resolveContextLimits(
 }
 
 /**
- * Estimates token footprint of active top-level compression summaries (~4 chars/token)
+ * Estimates token footprint of active top-level compression summaries (via `estimateTokensFromChars`)
  * so `summaryBuffer` can subtract them when checking the max threshold, preventing
  * cascading emergency-compression loops.
  */
@@ -110,7 +111,7 @@ export function estimateActiveSummaryTokens(state: DcpRuntimeState): number {
     if (!block) continue;
     chars += block.title.length + block.summary.length + 64;
   }
-  return Math.ceil(chars / 4);
+  return estimateTokensFromChars(chars);
 }
 
 export function evaluateContextThresholds(
@@ -309,7 +310,7 @@ export function evaluateContextPressure(
   // Net-yield gate: without compressible prefix content (and without 2+ blocks to merge)
   // any nudge would be busywork, even past the critical threshold.
   const hasYield =
-    metrics.compressibleActiveChars >= limits.minCompressibleChars ||
+    metrics.compressibleActiveTokens >= limits.minCompressibleTokens ||
     metrics.topBlockCount >= 2;
   if (!hasYield) {
     return { ...resolved, gatedByLowYield: true };

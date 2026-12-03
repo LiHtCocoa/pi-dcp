@@ -162,7 +162,7 @@ Defaults:
     "modelMaxLimits": {},
     "nudgeStepPercent": 10,
     "nudgeStepTokens": 25000,
-    "minCompressibleChars": 4000,
+    "minCompressibleTokens": 1000,
     "iterationNudgeThreshold": 12,
     "nudgeForce": "soft",
     "summaryBuffer": true
@@ -191,7 +191,7 @@ Two starting points:
   projected prefix stays byte-stable, so cache hits keep coming.
 * **Local model / capacity matters** — enable `passivePruning`. Expect lower cache hit rates.
 
-Set `ui.showStatusBar: false` to silence the `DCP: 2 blks (~12.4k chars saved)` status entry.
+Set `ui.showStatusBar: false` to silence the `DCP: 2 blks (~3.1k tokens saved)` status entry.
 
 ### Global switches
 
@@ -230,7 +230,7 @@ Timeline: [b1] -> [b2] -> [m5..m10]
 Top-level blocks:
 - b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
 - b2 (depth:0, 2 msgs, p:3): Fix recall enricher overflow
-Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
+Active uncompressed ranges: m5..m10 (6 msgs, ~10.0k tokens)
 - Latest user message: m10
 - Compressible before latest user msg: m5..m9
 </dcp-system-reminder>
@@ -239,6 +239,12 @@ Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
 Only the tail is ever touched: no snapshot is written into history, so every earlier prefix stays
 byte-identical and prompt caching keeps working. Echoed reminders are stripped again on
 `message_end`.
+
+All volumes are reported in **tokens**, estimated at 4 characters per token
+(`src/tokens.ts`). Persisted values — `DcpBlockRecord.estimatedSavedChars` and
+`BranchMessageNode.textLength` — keep storing characters, so existing session files stay
+100% compatible and no schema migration is needed; conversion happens only at display and
+gating time, once per total rather than per message.
 
 Thresholds resolve in three tiers: per-model map → **the tighter of** the global absolute limit and
 `*ContextPercent` of the window. Taking the smaller value keeps the percentage knobs effective on
@@ -261,7 +267,7 @@ Executing `compress`, or usage dropping back below the soft floor, resets that w
 | `modelMaxLimits` | `{}` | Per-model ceiling overrides. |
 | `nudgeStepPercent` | `10` | OR condition 1: percentage points of the window usage must grow by since the last nudge. `null` or `0` disables this branch. |
 | `nudgeStepTokens` | `25000` | OR condition 2: tokens usage must grow by since the last nudge. `null` or `0` disables this branch. |
-| `minCompressibleChars` | `4000` | Net-yield gate: a nudge needs at least this many compressible characters in the safe prefix, or 2+ top-level blocks to merge. Prevents busywork nudges. |
+| `minCompressibleTokens` | `1000` | Net-yield gate: a nudge needs at least this many compressible tokens (estimated at 4 chars/token) in the safe prefix, or 2+ top-level blocks to merge. Prevents busywork nudges. The legacy `minCompressibleChars` is still accepted and converted on load. |
 | `iterationNudgeThreshold` | `12` | Assistant steps without user input before an iteration nudge may fire inside the soft band. |
 | `nudgeFrequency` | `5` | **Deprecated**, ignored. Kept only so older config files still load. |
 | `nudgeForce` | `"soft"` | `"soft"` attaches the turn nudge to the preceding assistant message; `"strong"` attaches it to a user message. |
@@ -307,6 +313,7 @@ src/
   config.ts           # two-level config loading, merging, validation warnings
   tree-store.ts       # rebuild the block tree from getBranch(), assign mN/bK aliases
   validator.ts        # ID normalization and range validation
+  tokens.ts           # chars<->tokens estimate + `X.Xk` formatting (zero-dependency leaf)
   id-space.ts         # SSOT snapshot + guaranteed-valid retry presets
   projector.ts        # pure context projection (fold, prune, tag, nudge)
   nudges.ts           # threshold resolution, pressure evaluation, tail nudge injection
@@ -314,6 +321,7 @@ src/
   strip.ts            # remove echoed @mN@ markers and reminder tags
   recall-enricher.ts  # tool_result enrichment for session_search
 test/
+  tokens.test.ts                 # token estimation and formatting
   tree-store.test.ts             # alias assignment, branch rebuilds
   validator-and-id-space.test.ts # validation and preset generation
   projector.test.ts              # folding, purity, all three pruning rules

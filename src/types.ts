@@ -153,9 +153,16 @@ export interface PiDcpConfig {
     nudgeStepTokens: number | null;
     /**
      * Net-yield gate: a nudge only fires when the safe prefix holds at least this many
-     * compressible characters, or when there are >= 2 top-level blocks to merge.
+     * compressible tokens (estimated from `textLength`), or when there are >= 2 top-level
+     * blocks to merge.
      */
-    minCompressibleChars: number;
+    minCompressibleTokens: number;
+    /**
+     * Deprecated character-based form of `minCompressibleTokens`. Still accepted so older
+     * config files keep working: when `minCompressibleTokens` is absent it is converted with
+     * `estimateTokensFromChars()`.
+     */
+    minCompressibleChars?: number;
     iterationNudgeThreshold: number;
     nudgeForce: "soft" | "strong";
     summaryBuffer: boolean;

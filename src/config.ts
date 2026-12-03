@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { estimateTokensFromChars } from "./tokens.ts";
 import type { ContextLimitValue, PiDcpConfig } from "./types.ts";
 
 /** Tools always excluded from passive pruning to prevent recursive or destructive pruning. */
@@ -30,7 +31,7 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
     nudgeFrequency: 5,
     nudgeStepPercent: 10,
     nudgeStepTokens: 25_000,
-    minCompressibleChars: 4_000,
+    minCompressibleTokens: 1_000,
     iterationNudgeThreshold: 12,
     nudgeForce: "soft",
     summaryBuffer: true,
@@ -149,6 +150,25 @@ function asNudgeForce(val: unknown, fallback: "soft" | "strong"): "soft" | "stro
   return val === "soft" || val === "strong" ? val : fallback;
 }
 
+/**
+ * Resolves the net-yield gate in tokens. `minCompressibleTokens` wins; when it is absent, a
+ * legacy `minCompressibleChars` value is converted so older config files keep the same intent
+ * (4000 chars -> 1000 tokens).
+ */
+function resolveMinCompressibleTokens(
+  layer: Record<string, unknown>,
+  fallback: number
+): number {
+  if (layer.minCompressibleTokens !== undefined) {
+    return asPositiveInt(layer.minCompressibleTokens, fallback, 0);
+  }
+  if (typeof layer.minCompressibleChars === "number" && Number.isFinite(layer.minCompressibleChars)) {
+    if (layer.minCompressibleChars <= 0) return 0;
+    return estimateTokensFromChars(layer.minCompressibleChars);
+  }
+  return fallback;
+}
+
 function mergeConfigLayer(
   base: PiDcpConfig,
   override: Record<string, unknown> | null
@@ -214,11 +234,7 @@ function mergeConfigLayer(
         false
       ),
       nudgeStepTokens: asOptionalStep(cl.nudgeStepTokens, base.contextLimits.nudgeStepTokens, true),
-      minCompressibleChars: asPositiveInt(
-        cl.minCompressibleChars,
-        base.contextLimits.minCompressibleChars,
-        0
-      ),
+      minCompressibleTokens: resolveMinCompressibleTokens(cl, base.contextLimits.minCompressibleTokens),
       iterationNudgeThreshold: asPositiveInt(
         cl.iterationNudgeThreshold,
         base.contextLimits.iterationNudgeThreshold,

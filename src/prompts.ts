@@ -1,3 +1,5 @@
+import { formatTokenCount } from "./tokens.ts";
+
 /**
  * System prompt section injected via `before_agent_start` (`event.systemPromptOptions.sections.dcp`).
  * Establishes anti-echo rules and clear criteria for when to call `compress`.
@@ -36,12 +38,6 @@ export interface PressurePromptContext {
   usagePercent: number;
   /** Full `renderIdSpaceSnapshot(state, { includePriority: true })` output. */
   idSpaceSnapshot: string;
-}
-
-/** `79_400` -> `"79.4k"`, `128_000` -> `"128.0k"`, `640` -> `"640"`. */
-function formatTokenCount(tokens: number): string {
-  const safe = Math.max(0, Math.round(tokens));
-  return safe >= 1000 ? `${(safe / 1000).toFixed(1)}k` : `${safe}`;
 }
 
 function formatUsageLine(ctx: PressurePromptContext, suffix: string): string {

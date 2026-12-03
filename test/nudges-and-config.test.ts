@@ -473,7 +473,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const state = buildRuntimeStateFromBranch(entries, "e4");
     const limits: PiDcpConfig["contextLimits"] = {
       ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleChars: 100,
+      minCompressibleTokens: 25,
     };
     const usageNow = (tokens: number, percent: number) => ({
       tokens,
@@ -542,7 +542,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   it("gates on net yield: nothing compressible and <2 blocks stays silent, 2+ blocks may fire", () => {
     const tight: PiDcpConfig["contextLimits"] = {
       ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleChars: 4_000,
+      minCompressibleTokens: 1_000,
     };
     const hot = { tokens: 190_000, contextWindow: 200_000, percent: 95 };
 
@@ -568,6 +568,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       currentToolCallId: "tc_live",
     });
     expect(gated.metrics.compressibleActiveChars).toBe(0);
+    expect(gated.metrics.compressibleActiveTokens).toBe(0);
     expect(gated.metrics.topBlockCount).toBe(0);
     expect(gated.gatedByLowYield).toBe(true);
     expect(gated.triggerKind).toBe("none");
@@ -602,7 +603,8 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       const loaded = loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
       expect(loaded.config.contextLimits.nudgeStepPercent).toBe(10);
       expect(loaded.config.contextLimits.nudgeStepTokens).toBe(25_000);
-      expect(loaded.config.contextLimits.minCompressibleChars).toBe(1234);
+      // Legacy chars-only config is converted to the token primary: ceil(1234 / 4) = 309
+      expect(loaded.config.contextLimits.minCompressibleTokens).toBe(309);
       expect(loaded.warnings.some((w) => w.includes("both disabled"))).toBe(true);
 
       fs.writeFileSync(file, JSON.stringify({ contextLimits: { nudgeStepPercent: null, nudgeStepTokens: 5_000 } }));
@@ -626,7 +628,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const state = buildRuntimeStateFromBranch(entries, "e3");
     const limits: PiDcpConfig["contextLimits"] = {
       ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleChars: 100,
+      minCompressibleTokens: 25,
     };
 
     // `percent: null` forces the tracker to derive the percentage from tokens/window
@@ -679,7 +681,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const state = buildRuntimeStateFromBranch(entries, `e${msgs.length}`);
     const evaluation = evaluateContextPressure(
-      { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleChars: 100 },
+      { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleTokens: 25 },
       state,
       { tokens: 150_000, contextWindow: 200_000, percent: 75 },
       tracker,
@@ -694,7 +696,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const state = buildRuntimeStateFromBranch(entries, "e1");
     const limits: PiDcpConfig["contextLimits"] = {
       ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleChars: 4_000,
+      minCompressibleTokens: 1_000,
     };
 
     // Below min: nothing to report, and definitely not "gated"
@@ -742,6 +744,37 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     expect(tail.match(/<dcp-system-reminder>/g)).toHaveLength(1);
     // The watermark still advances, so the step gate is not stuck forever
     expect(tracker.getBaseline()?.tokens).toBe(120_000);
+  });
+
+  it("migrates a legacy minCompressibleChars config to the token gate", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-gate-migrate-"));
+    try {
+      const file = path.join(tmpDir, "cfg.json");
+      const load = () => loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
+
+      // Chars only -> converted (ceil(16_000 / 4) = 4000 tokens)
+      fs.writeFileSync(file, JSON.stringify({ contextLimits: { minCompressibleChars: 16_000 } }));
+      expect(load().config.contextLimits.minCompressibleTokens).toBe(4_000);
+
+      // Both present -> the token field wins outright, no conversion
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          contextLimits: { minCompressibleTokens: 250, minCompressibleChars: 16_000 },
+        })
+      );
+      expect(load().config.contextLimits.minCompressibleTokens).toBe(250);
+
+      // Neither present -> default
+      fs.writeFileSync(file, JSON.stringify({ contextLimits: {} }));
+      expect(load().config.contextLimits.minCompressibleTokens).toBe(1_000);
+
+      // Explicit 0 disables the gate through either spelling
+      fs.writeFileSync(file, JSON.stringify({ contextLimits: { minCompressibleChars: 0 } }));
+      expect(load().config.contextLimits.minCompressibleTokens).toBe(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("clears the tracker on session_tree so a branch switch cannot reuse the old watermark", async () => {

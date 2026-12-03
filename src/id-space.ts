@@ -1,4 +1,5 @@
 import type { DcpRuntimeState, HydratedDcpBlock, TimelineSlot } from "./types.ts";
+import { estimateTokensFromChars, formatTokenCount } from "./tokens.ts";
 import {
   findActiveTurnStartSlotIdx,
   validateCompressRange,
@@ -25,10 +26,14 @@ export interface IdSpaceMetrics {
   activeMessageCount: number;
   /** Sum of `textLength` across every active message. */
   activeTotalChars: number;
+  /** Token estimate of `activeTotalChars`. */
+  activeEstimatedTokens: number;
   /** Active messages inside the safe compressible prefix (before the active turn). */
   compressibleActiveCount: number;
   /** Character total of those safe-prefix active messages. */
   compressibleActiveChars: number;
+  /** Token estimate of `compressibleActiveChars` — what the net-yield gate compares against. */
+  compressibleActiveTokens: number;
 }
 
 export interface ActiveRange {
@@ -117,8 +122,10 @@ export function computeIdSpaceMetrics(
     topBlockCount,
     activeMessageCount,
     activeTotalChars,
+    activeEstimatedTokens: estimateTokensFromChars(activeTotalChars),
     compressibleActiveCount,
     compressibleActiveChars,
+    compressibleActiveTokens: estimateTokensFromChars(compressibleActiveChars),
   };
 }
 
@@ -385,7 +392,9 @@ export function renderIdSpaceSnapshot(
       .map((r) => (r.startAlias === r.endAlias ? r.startAlias : `${r.startAlias}..${r.endAlias}`))
       .join(", ");
     lines.push(
-      `Active uncompressed ranges: ${rangeStr} (${totalActive} msgs, ~${formatCharCount(totalChars)})`
+      `Active uncompressed ranges: ${rangeStr} (${totalActive} msgs, ~${formatTokenCount(
+        estimateTokensFromChars(totalChars)
+      )} tokens)`
     );
   }
 
@@ -417,13 +426,6 @@ export function renderIdSpaceSnapshot(
   return lines.join("\n");
 }
 
-function formatCharCount(chars: number): string {
-  if (chars >= 1000) {
-    return `${(chars / 1000).toFixed(1)}k chars`;
-  }
-  return `${chars} chars`;
-}
-
 export function formatCompressSuccessResponse(
   state: DcpRuntimeState,
   newBlock: HydratedDcpBlock,
@@ -431,11 +433,11 @@ export function formatCompressSuccessResponse(
   endAlias: string,
   options: ValidationOptions = {}
 ): string {
-  const savedLabel = formatCharCount(Math.max(0, newBlock.estimatedSavedChars));
+  const savedLabel = formatTokenCount(estimateTokensFromChars(newBlock.estimatedSavedChars));
   const rangeLabel = startAlias === endAlias ? startAlias : `${startAlias}..${endAlias}`;
   const header = `[DCP] Compressed (${rangeLabel}) -> new block #${newBlock.alias} (${JSON.stringify(
     newBlock.title
-  )}, depth: ${newBlock.depth}, ${newBlock.coveredMessageCount} msgs, saved ~${savedLabel}).`;
+  )}, depth: ${newBlock.depth}, ${newBlock.coveredMessageCount} msgs, saved ~${savedLabel} tokens).`;
 
   const ssot = renderIdSpaceSnapshot(state, { ...options, includePriority: true });
   return `${header}\n\n${ssot}`;

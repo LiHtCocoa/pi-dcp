@@ -19,6 +19,7 @@ import {
   isSessionSearchDetails,
 } from "./recall-enricher.ts";
 import { stripAssistantMessageEcho } from "./strip.ts";
+import { estimateTokensFromChars, formatTokenCount } from "./tokens.ts";
 import { DcpStateCache, getTopLevelBlocks } from "./tree-store.ts";
 import {
   DCP_CUSTOM_TYPE,
@@ -61,10 +62,14 @@ export const CompressParams = Type.Object({
 function formatStatusBar(state: DcpRuntimeState): string | undefined {
   const topBlocks = getTopLevelBlocks(state);
   if (topBlocks.length === 0) return undefined;
-  const totalSaved = topBlocks.reduce((sum, blk) => sum + Math.max(0, blk.estimatedSavedChars), 0);
-  const savedLabel =
-    totalSaved >= 1000 ? `${(totalSaved / 1000).toFixed(1)}k` : `${totalSaved}`;
-  return `DCP: ${topBlocks.length} blk${topBlocks.length > 1 ? "s" : ""} (~${savedLabel} chars saved)`;
+  // Sum characters first and convert the total once: per-block Math.ceil would accumulate
+  // rounding error across many blocks.
+  const totalSavedChars = topBlocks.reduce(
+    (sum, blk) => sum + Math.max(0, blk.estimatedSavedChars),
+    0
+  );
+  const savedLabel = formatTokenCount(estimateTokensFromChars(totalSavedChars));
+  return `DCP: ${topBlocks.length} blk${topBlocks.length > 1 ? "s" : ""} (~${savedLabel} tokens saved)`;
 }
 
 function updateStatusBar(ctx: ExtensionContext, state: DcpRuntimeState, config: PiDcpConfig): void {
@@ -302,12 +307,14 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
           depth: record.depth,
           coveredMessageCount: record.coveredMessageCount,
           estimatedSavedChars: record.estimatedSavedChars,
+          estimatedSavedTokens: estimateTokensFromChars(record.estimatedSavedChars),
         },
       };
     },
   });
 }
 
+export * from "./tokens.ts";
 export * from "./types.ts";
 export * from "./config.ts";
 export * from "./strip.ts";
