@@ -136,7 +136,11 @@ export interface PiDcpConfig {
     maxContextPercent: number;
     modelMinLimits: Record<string, ContextLimitValue>;
     modelMaxLimits: Record<string, ContextLimitValue>;
-    nudgeFrequency: number;
+    /** @deprecated Use nudgeStepPercent and/or nudgeStepTokens. */
+    nudgeFrequency?: number;
+    nudgeStepPercent: number | null;
+    nudgeStepTokens: number | null;
+    minCompressibleChars: number;
     iterationNudgeThreshold: number;
     nudgeForce: "soft" | "strong";
     summaryBuffer: boolean;
