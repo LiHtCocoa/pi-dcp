@@ -148,8 +148,10 @@ pi install git:github.com/LiHtCocoa/pi-dcp
     "maxContextPercent": 80,
     "modelMinLimits": {},
     "modelMaxLimits": {},
-    "nudgeFrequency": 5,
-    "iterationNudgeThreshold": 15,
+    "nudgeStepPercent": 10,
+    "nudgeStepTokens": 25000,
+    "minCompressibleChars": 4000,
+    "iterationNudgeThreshold": 12,
     "nudgeForce": "soft",
     "summaryBuffer": true
   },
@@ -198,12 +200,36 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 ### 上下文上限与提醒
 
-`compress` 也会被主动提示：用量越过阈值后，pi-dcp 往会话中已有的消息上追加
-`<dcp-system-reminder>` 提醒。提醒**锚定**在触发它的那条 entry 上，只注入一次，后续保持字节稳定
-（不抖 prompt cache），直到覆盖它的范围被压缩。模型若回显提醒文本，`message_end` 会再剥一次。
+`compress` 也会被主动提示，只有两档：**soft**（顺手就折叠）与 **critical**（立即制动）。
+用量越过 soft 阈值、且确实有东西可压时，pi-dcp 把 `<dcp-system-reminder>` 渲染到**当前的尾部消息**上。
+提醒始终内嵌完整的权威 ID 空间，模型一开始就能看到合法的 `mN`/`bK` 边界，不必先猜错再靠报错重试：
 
-min/max 两侧各自三级解析：按模型映射 → 全局上限 → 上下文窗口百分比。上限可写 token 数或
-百分比字符串（如 `"60%"`）。
+```
+<dcp-system-reminder>
+Context usage: 62% (79.4k / 128.0k tokens, soft compression threshold reached).
+If an earlier sub-task or exploration range is cleanly closed ... fold it with `compress` ...
+
+--- Valid ID Space (SSOT) ---
+Timeline: [b1] -> [b2] -> [m5..m10]
+Top-level blocks:
+- b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
+- b2 (depth:0, 2 msgs, p:3): Fix recall enricher overflow
+Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
+- Latest user message: m10
+- Compressible before latest user msg: m5..m9
+</dcp-system-reminder>
+```
+
+只动尾部一条消息：快照不写进历史，所以更早的前缀保持字节稳定，prompt cache 不受影响。
+模型若回显提醒文本，`message_end` 会再剥一次。
+
+阈值三级解析：按模型映射 → **全局绝对值与 `*ContextPercent` 取较小者**。取小值才能让百分比旋钮在
+小窗口上真正生效（128k 模型得到 min = 64k / max = 102.4k，而不是绝对默认的 100k / 200k）。
+上限可写 token 数或百分比字符串（如 `"60%"`）。
+
+在 soft 区间内，只有用量自上次提醒以来真的涨过才会再次触发：**窗口百分比涨够 `nudgeStepPercent`
+或涨够 `nudgeStepTokens` 个 token，二者满足其一即可（OR）**。因此单次大输出会立刻触发，而几乎不增长的
+闲聊会保持安静。执行 `compress` 或用量的回落至 soft 阈值以下都会重置该基准线。
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
@@ -214,20 +240,23 @@ min/max 两侧各自三级解析：按模型映射 → 全局上限 → 上下�
 | `maxContextPercent` | `80` | 上限的百分比兜底，必须大于 `minContextPercent`。 |
 | `modelMinLimits` | `{}` | 按模型覆写下限，如 `{"anthropic/claude-sonnet-4": 120000}`。 |
 | `modelMaxLimits` | `{}` | 按模型覆写上限。 |
-| `nudgeFrequency` | `5` | 相邻两次轮次提醒之间的最小距离（按 entry 计）。 |
-| `iterationNudgeThreshold` | `15` | 距上条用户消息累计多少个 assistant 轮后发迭代提醒。 |
+| `nudgeStepPercent` | `10` | OR 条件 1：自上次提醒以来用量需净增的窗口百分点。`null` 或 `0` 关闭该分支。 |
+| `nudgeStepTokens` | `25000` | OR 条件 2：自上次提醒以来用量需净增的 token 数。`null` 或 `0` 关闭该分支。 |
+| `minCompressibleChars` | `4000` | 净收益门控：安全前缀内至少有这么多可压字符，或已有 2 个以上顶层块可合并，才发提醒。杜绝空转催促。 |
+| `iterationNudgeThreshold` | `12` | soft 区间内，连续多少个没有用户输入的 assistant 步后可发迭代提醒。 |
+| `nudgeFrequency` | `5` | **已废弃**，不再生效；仅保留以便旧配置文件继续加载。 |
 | `nudgeForce` | `"soft"` | `"soft"` 把轮次提醒挂在前面那条 assistant 消息上；`"strong"` 改挂到用户消息上。 |
 | `summaryBuffer` | `true` | 比较上限前先扣除活跃摘要的估算体积，避免摘要本身触发连锁紧急提醒。 |
 | `prompts.injectSystemPrompt` | `true` | 注入 DCP 系统提示段（仅当 `compress` 是启用工具时）。内容为防回显约定与何时该压缩的判断标准。 |
 
-开启 `passivePruning` 的容量优先模式下只保留最新一条提醒；否则所有锚定提醒都保留到所在范围被压缩。
+若 `nudgeStepPercent` 与 `nudgeStepTokens` 同时被关闭，加载配置时会告警并回退到默认值——否则 soft 档只会触发一次就永远失灵。
 
 ## 使用的钩子
 
 | 钩子 | 用途 |
 | --- | --- |
 | `session_start` | 加载配置、报告校验告警、重建块树、刷新状态栏、清理过期临时文件 |
-| `session_tree` | `/tree` 或 `/undo` 后重建 |
+| `session_tree` | `/tree` 或 `/undo` 后重建，并丢弃过期的提醒基准线 |
 | `session_shutdown` | 释放缓存、提醒追踪器与状态项 |
 | `before_agent_start` | 添加或移除 DCP 系统提示段（`prompts.injectSystemPrompt`） |
 | `message_end` | 剔除 assistant 输出里回显的 `@mN@` 标记行与 `<dcp-system-reminder>` 标签 |

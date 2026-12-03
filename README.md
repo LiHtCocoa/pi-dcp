@@ -160,8 +160,10 @@ Defaults:
     "maxContextPercent": 80,
     "modelMinLimits": {},
     "modelMaxLimits": {},
-    "nudgeFrequency": 5,
-    "iterationNudgeThreshold": 15,
+    "nudgeStepPercent": 10,
+    "nudgeStepTokens": 25000,
+    "minCompressibleChars": 4000,
+    "iterationNudgeThreshold": 12,
     "nudgeForce": "soft",
     "summaryBuffer": true
   },
@@ -212,14 +214,41 @@ Set `ui.showStatusBar: false` to silence the `DCP: 2 blks (~12.4k chars saved)` 
 
 ### Context limits and nudges
 
-`compress` is also advertised proactively. Once usage crosses a threshold, pi-dcp appends a
-`<dcp-system-reminder>` nudge to a message that is already in the transcript. Nudges are
-**anchored** to the entry that triggered them, so each one is injected once and stays byte-stable
-(no prompt-cache churn) until the range containing it gets compressed. Echoed reminders are
-stripped again on `message_end`.
+`compress` is also advertised proactively. There are exactly two tiers: **soft** (fold now, if it
+is convenient) and **critical** (stop and compress). Once usage crosses the soft threshold and
+compressing would actually save something, pi-dcp renders a `<dcp-system-reminder>` onto the
+**current tail message**. That reminder always embeds the full authoritative ID space, so the model
+reads the legal `mN`/`bK` boundaries up front instead of guessing and retrying after an error:
 
-Each direction (min/max) resolves in three tiers: per-model map → global limit → percentage of the
-model's context window. A limit is either a token count or a percentage string (`"60%"`).
+```
+<dcp-system-reminder>
+Context usage: 62% (79.4k / 128.0k tokens, soft compression threshold reached).
+If an earlier sub-task or exploration range is cleanly closed ... fold it with `compress` ...
+
+--- Valid ID Space (SSOT) ---
+Timeline: [b1] -> [b2] -> [m5..m10]
+Top-level blocks:
+- b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
+- b2 (depth:0, 2 msgs, p:3): Fix recall enricher overflow
+Active uncompressed ranges: m5..m10 (6 msgs, ~40.0k chars)
+- Latest user message: m10
+- Compressible before latest user msg: m5..m9
+</dcp-system-reminder>
+```
+
+Only the tail is ever touched: no snapshot is written into history, so every earlier prefix stays
+byte-identical and prompt caching keeps working. Echoed reminders are stripped again on
+`message_end`.
+
+Thresholds resolve in three tiers: per-model map → **the tighter of** the global absolute limit and
+`*ContextPercent` of the window. Taking the smaller value keeps the percentage knobs effective on
+small windows (a 128k model gets min = 64k / max = 102.4k, not the 100k / 200k absolute defaults).
+A limit is either a token count or a percentage string (`"60%"`).
+
+Inside the soft band, a reminder re-fires only when usage has actually grown since the last one:
+**either** `nudgeStepPercent` of the window **or** `nudgeStepTokens` more tokens (OR). A single
+large tool output therefore triggers immediately, while a chat that barely grows stays quiet.
+Executing `compress`, or usage dropping back below the soft floor, resets that watermark.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -230,25 +259,28 @@ model's context window. A limit is either a token count or a percentage string (
 | `maxContextPercent` | `80` | Percentage fallback for the ceiling; must be greater than `minContextPercent`. |
 | `modelMinLimits` | `{}` | Per-model floor overrides, e.g. `{"anthropic/claude-sonnet-4": 120000}`. |
 | `modelMaxLimits` | `{}` | Per-model ceiling overrides. |
-| `nudgeFrequency` | `5` | Minimum distance, in entries, between repeated turn nudges. |
-| `iterationNudgeThreshold` | `15` | Assistant turns since the last user message before an iteration nudge fires. |
+| `nudgeStepPercent` | `10` | OR condition 1: percentage points of the window usage must grow by since the last nudge. `null` or `0` disables this branch. |
+| `nudgeStepTokens` | `25000` | OR condition 2: tokens usage must grow by since the last nudge. `null` or `0` disables this branch. |
+| `minCompressibleChars` | `4000` | Net-yield gate: a nudge needs at least this many compressible characters in the safe prefix, or 2+ top-level blocks to merge. Prevents busywork nudges. |
+| `iterationNudgeThreshold` | `12` | Assistant steps without user input before an iteration nudge may fire inside the soft band. |
+| `nudgeFrequency` | `5` | **Deprecated**, ignored. Kept only so older config files still load. |
 | `nudgeForce` | `"soft"` | `"soft"` attaches the turn nudge to the preceding assistant message; `"strong"` attaches it to a user message. |
 | `summaryBuffer` | `true` | Subtract the estimated size of active summaries from measured usage before the max check, so summaries do not trigger cascading emergency nudges. |
 | `prompts.injectSystemPrompt` | `true` | Inject the DCP system prompt section (only while `compress` is an active tool). It states the anti-echo rule and when compressing is worth it. |
 
-With `passivePruning` enabled (capacity-first mode) only the newest nudge is kept; otherwise every
-anchored nudge stays until its range is compressed.
+If both `nudgeStepPercent` and `nudgeStepTokens` are disabled, config loading warns and falls back
+to the defaults — otherwise the soft tier would fire once and never again.
 
 ## Hooks used
 
 | Hook | Purpose |
 | --- | --- |
 | `session_start` | Load config, report validation warnings, rebuild the block tree, refresh the status bar, clean expired temp files |
-| `session_tree` | Rebuild after `/tree` navigation or `/undo` |
+| `session_tree` | Rebuild after `/tree` navigation or `/undo`, and drop the stale nudge watermark |
 | `session_shutdown` | Drop cached state, the nudge tracker, and the status entry |
 | `before_agent_start` | Add or remove the DCP system prompt section (`prompts.injectSystemPrompt`) |
 | `message_end` | Strip echoed `@mN@` marker lines and `<dcp-system-reminder>` tags from assistant output |
-| `context` | The pure projection described above, plus anchored nudges |
+| `context` | The pure projection described above, plus the tail-anchored pressure nudge |
 | `tool_result` | Enrich `session_search` results (no-op when that extension is absent) |
 
 ## Validation rules in brief

@@ -17,17 +17,38 @@ export interface IdSpaceRenderOptions extends ValidationOptions {
   includePriority?: boolean;
 }
 
-interface ActiveRange {
+/** Lightweight, token-free sizing of the current ID space. */
+export interface IdSpaceMetrics {
+  /** Number of top-level (timeline) compression blocks. */
+  topBlockCount: number;
+  /** Number of uncompressed messages still rendered in the timeline. */
+  activeMessageCount: number;
+  /** Sum of `textLength` across every active message. */
+  activeTotalChars: number;
+  /** Active messages inside the safe compressible prefix (before the active turn). */
+  compressibleActiveCount: number;
+  /** Character total of those safe-prefix active messages. */
+  compressibleActiveChars: number;
+}
+
+export interface ActiveRange {
   startAlias: string;
   endAlias: string;
   count: number;
+  /** Sum of `textLength` over every message in this contiguous active run. */
+  totalChars: number;
 }
 
-function collapseActiveRanges(slots: TimelineSlot[]): ActiveRange[] {
+function rangeChars(state: DcpRuntimeState, slot: TimelineSlot): number {
+  return slot.kind === "message" ? (state.orderedMessages[slot.msgIdx]?.textLength ?? 0) : 0;
+}
+
+function collapseActiveRanges(slots: TimelineSlot[], state: DcpRuntimeState): ActiveRange[] {
   const ranges: ActiveRange[] = [];
   let runStart: TimelineSlot | null = null;
   let runEnd: TimelineSlot | null = null;
   let runCount = 0;
+  let runChars = 0;
 
   const flush = () => {
     if (runStart && runEnd) {
@@ -35,11 +56,13 @@ function collapseActiveRanges(slots: TimelineSlot[]): ActiveRange[] {
         startAlias: runStart.alias,
         endAlias: runEnd.alias,
         count: runCount,
+        totalChars: runChars,
       });
     }
     runStart = null;
     runEnd = null;
     runCount = 0;
+    runChars = 0;
   };
 
   for (const slot of slots) {
@@ -47,12 +70,56 @@ function collapseActiveRanges(slots: TimelineSlot[]): ActiveRange[] {
       if (!runStart) runStart = slot;
       runEnd = slot;
       runCount++;
+      runChars += rangeChars(state, slot);
     } else {
       flush();
     }
   }
   flush();
   return ranges;
+}
+
+/**
+ * Lightweight ID-space size metrics shared by the pressure gate and the snapshot renderer.
+ * Reuses `BranchMessageNode.textLength`, so no message body is re-scanned.
+ */
+export function computeIdSpaceMetrics(
+  state: DcpRuntimeState,
+  options: ValidationOptions = {}
+): IdSpaceMetrics {
+  const activeTurnStartSlotIdx =
+    options.activeTurnStartSlotIdx ??
+    findActiveTurnStartSlotIdx(state, options.currentToolCallId);
+
+  let topBlockCount = 0;
+  let activeMessageCount = 0;
+  let activeTotalChars = 0;
+  let compressibleActiveCount = 0;
+  let compressibleActiveChars = 0;
+
+  for (let slotIdx = 0; slotIdx < state.timelineSlots.length; slotIdx++) {
+    const slot = state.timelineSlots[slotIdx];
+    if (slot.kind === "block") {
+      topBlockCount++;
+      continue;
+    }
+    const chars = rangeChars(state, slot);
+    activeMessageCount++;
+    activeTotalChars += chars;
+    // Only the safe prefix (before the active turn) can be folded right now
+    if (slotIdx < activeTurnStartSlotIdx) {
+      compressibleActiveCount++;
+      compressibleActiveChars += chars;
+    }
+  }
+
+  return {
+    topBlockCount,
+    activeMessageCount,
+    activeTotalChars,
+    compressibleActiveCount,
+    compressibleActiveChars,
+  };
 }
 
 /**
@@ -308,15 +375,18 @@ export function renderIdSpaceSnapshot(
     }
   }
 
-  const activeRanges = collapseActiveRanges(state.timelineSlots);
+  const activeRanges = collapseActiveRanges(state.timelineSlots, state);
   if (activeRanges.length === 0) {
     lines.push("Active uncompressed ranges: (none)");
   } else {
     const totalActive = activeRanges.reduce((sum, r) => sum + r.count, 0);
+    const totalChars = activeRanges.reduce((sum, r) => sum + r.totalChars, 0);
     const rangeStr = activeRanges
       .map((r) => (r.startAlias === r.endAlias ? r.startAlias : `${r.startAlias}..${r.endAlias}`))
       .join(", ");
-    lines.push(`Active uncompressed ranges: ${rangeStr} (${totalActive} msgs)`);
+    lines.push(
+      `Active uncompressed ranges: ${rangeStr} (${totalActive} msgs, ~${formatCharCount(totalChars)})`
+    );
   }
 
   const latestUserSlotIdx = findLatestUserSlotIdx(state, activeTurnStartSlotIdx);

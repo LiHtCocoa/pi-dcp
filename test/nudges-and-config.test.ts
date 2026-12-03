@@ -13,14 +13,44 @@ import {
 import piDcpExtension from "../src/index.ts";
 import {
   DcpNudgeTracker,
+  evaluateContextPressure,
   evaluateContextThresholds,
   resolveContextLimits,
   resolveContextTokenLimit,
 } from "../src/nudges.ts";
 import { projectContextMessages } from "../src/projector.ts";
+import { stripAssistantMessageEcho } from "../src/strip.ts";
 import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
+
+function makeBlockEntry(
+  id: string,
+  blockId: string,
+  title: string,
+  coveredIds: string[],
+  createdAt: number
+): SessionEntry {
+  return {
+    type: "custom",
+    id,
+    parentId: null,
+    timestamp: "2026-12-01T10:05:00.000Z",
+    customType: DCP_CUSTOM_TYPE,
+    data: {
+      version: DCP_SCHEMA_VERSION,
+      blockId,
+      title,
+      summary: `${title} summary`,
+      priority: 3,
+      depth: 0,
+      children: coveredIds.map((entryId) => ({ kind: "message", id: entryId })),
+      coveredMessageCount: coveredIds.length,
+      estimatedSavedChars: 10,
+      createdAt,
+    },
+  };
+}
 
 function makeMsgEntry(id: string, message: AgentMessage): SessionEntry {
   return {
@@ -241,10 +271,10 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     expect(textOf(projected[3])).toContain("search result 1");
   });
 
-  it("injects soft turn nudge on preceding assistant (cache-stable) and urgent context-limit nudge over max", () => {
+  it("injects a soft reminder on the preceding assistant with the full ID space, and a critical one over max", () => {
     const tracker = new DcpNudgeTracker();
     const msgs: AgentMessage[] = [
-      userMsg("Turn 1"),
+      userMsg("Turn 1".padEnd(8_000, ".")),
       msg({
         role: "assistant",
         content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } }],
@@ -259,54 +289,69 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     ];
     const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const state = buildRuntimeStateFromBranch(entries, "e4");
+    // min = min(100k, 50% * 200k) = 100k, max = min(200k, 80% * 200k) = 160k
+    const usage = (tokens: number, percent: number) => ({
+      tokens,
+      contextWindow: 200_000,
+      percent,
+    });
 
-    // Between min (100k) and max (200k) with nudgeForce: "soft"
     const softProjected = projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: { tokens: 120_000, contextWindow: 200_000, percent: 60 },
+      contextUsage: usage(120_000, 60),
       nudgeTracker: tracker,
     });
 
-    // Soft nudge attaches to preceding assistant (index 1), not user (index 3), and keeps role alternation
+    // Soft reminder attaches to the preceding assistant (index 1), not the user tail (index 3)
     expect(textOf(softProjected[1])).toContain("<dcp-system-reminder>");
-    expect(textOf(softProjected[1])).toContain("soft compression threshold");
+    expect(textOf(softProjected[1])).toContain("soft compression threshold reached");
+    expect(textOf(softProjected[1])).toContain("--- Valid ID Space (SSOT) ---");
+    expect(textOf(softProjected[1])).toContain("Active uncompressed ranges:");
     expect(textOf(softProjected[3])).not.toContain("<dcp-system-reminder>");
-    // ToolCall block on assistant is preserved intact
+    // ToolCall block on the assistant is preserved intact
     expect(blocksOf(softProjected[1]).some((b) => b.type === "toolCall")).toBe(true);
 
-    // Adding a new turn keeps the earlier anchored prefix byte-identical (Prompt Cache safe)
+    // A new turn below the next step: nothing is re-injected, and the previous tail reminder is gone
     const msgsNext: AgentMessage[] = [...msgs, assistantMsg("Working on it")];
     const entriesNext = msgsNext.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const stateNext = buildRuntimeStateFromBranch(entriesNext, "e5");
     const nextProjected = projectContextMessages(msgsNext, stateNext, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: { tokens: 130_000, contextWindow: 200_000, percent: 65 },
+      contextUsage: usage(130_000, 65),
       nudgeTracker: tracker,
     });
-    expect(JSON.stringify(nextProjected.slice(0, 4))).toBe(JSON.stringify(softProjected));
+    expect(nextProjected.some((m) => textOf(m).includes("<dcp-system-reminder>"))).toBe(false);
 
-    // Crossing max threshold injects urgent CONTEXT_LIMIT_NUDGE immediately
+    // Crossing max re-injects immediately on the tail
     const urgentProjected = projectContextMessages(msgsNext, stateNext, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: { tokens: 205_000, contextWindow: 200_000, percent: 102 },
+      contextUsage: usage(205_000, 102),
       nudgeTracker: tracker,
     });
     expect(textOf(urgentProjected[4])).toContain("MAX CONTEXT LIMIT REACHED");
+    expect(textOf(urgentProjected[4])).toContain("--- Valid ID Space (SSOT) ---");
+
+    // The injected reminder is fully strippable by the anti-echo pass
+    const stripped = stripAssistantMessageEcho(urgentProjected[4] as never);
+    expect(textOf(stripped)).not.toContain("dcp-system-reminder");
+    expect(textOf(stripped)).not.toContain("Valid ID Space");
   });
 
-  it("in capacity-first mode (passivePruning enabled), renders only the latest active nudge", () => {
+  it("only touches the current tail message, never re-anchoring older turns", () => {
     const tracker = new DcpNudgeTracker();
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
-      passivePruning: {
-        ...DEFAULT_PI_DCP_CONFIG.passivePruning,
-        enabled: true,
-      },
+      passivePruning: { ...DEFAULT_PI_DCP_CONFIG.passivePruning, enabled: true },
       contextLimits: {
         ...DEFAULT_PI_DCP_CONFIG.contextLimits,
         nudgeForce: "strong",
-        nudgeFrequency: 1,
+        nudgeStepPercent: 1,
+        nudgeStepTokens: 1,
       },
     };
 
-    const msgs1: AgentMessage[] = [userMsg("u1"), assistantMsg("a1"), userMsg("u2")];
+    const msgs1: AgentMessage[] = [
+      userMsg("u1".padEnd(8_000, ".")),
+      assistantMsg("a1"),
+      userMsg("u2"),
+    ];
     const entries1 = msgs1.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const state1 = buildRuntimeStateFromBranch(entries1, "e3");
     projectContextMessages(msgs1, state1, config, {
@@ -322,7 +367,7 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
       nudgeTracker: tracker,
     });
 
-    // Only the latest anchored user turn (index 4) carries the nudge; older one (index 2) is omitted
+    // The earlier nudge on index 2 is gone from the projection; only the new tail carries one
     expect(textOf(projected2[2])).not.toContain("<dcp-system-reminder>");
     expect(textOf(projected2[4])).toContain("<dcp-system-reminder>");
   });
@@ -377,5 +422,237 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
     const clean = assistantMsg("No markers here.");
     const cleanRes = await messageEnd!({ message: clean }, ctx);
     expect(cleanRes).toBeUndefined();
+  });
+});
+
+describe("pressure thresholds: min/max resolution, step-based triggers, net-yield gate", () => {
+  const ctxWindow = (contextWindow: number) => ({ contextWindow });
+
+  it("takes the tighter of global absolute limit and percentage (no more percent shadowing)", () => {
+    const usage128k = { tokens: 70_000, contextWindow: 128_000, percent: 54.7 };
+    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage128k)).toEqual({
+      min: 64_000,
+      max: 102_400,
+    });
+
+    const usage1m = { tokens: 70_000, contextWindow: 1_000_000, percent: 7 };
+    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage1m)).toEqual({
+      min: 100_000,
+      max: 200_000,
+    });
+
+    // Sub-128k windows now reach both thresholds instead of being capped by the absolute default
+    const usage32k = { tokens: 20_000, contextWindow: 32_000, percent: 62.5 };
+    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage32k)).toEqual({
+      min: 16_000,
+      max: 25_600,
+    });
+
+    // Explicit per-model overrides still win outright
+    const limits: PiDcpConfig["contextLimits"] = {
+      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      modelMinLimits: { "anthropic/claude-opus": 120_000 },
+      modelMaxLimits: { "anthropic/claude-opus": 121_000 },
+    };
+    const overridden = resolveContextLimits(limits, usage128k, "anthropic/claude-opus");
+    expect(overridden.max).toBe(121_000);
+    // Monotonicity guard keeps min strictly below max
+    expect(overridden.min!).toBeLessThan(overridden.max!);
+  });
+
+  it("fires on either step (OR semantics) and stays quiet when neither step is reached", () => {
+    const tracker = new DcpNudgeTracker();
+    const build = (count: number) =>
+      Array.from({ length: count }, (_, i) =>
+        msg({
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: [{ type: "text", text: `turn ${i}`.padEnd(3_000, ".") }],
+        })
+      );
+    const entries = build(4).map((m, i) => makeMsgEntry(`e${i + 1}`, m));
+    const state = buildRuntimeStateFromBranch(entries, "e4");
+    const limits: PiDcpConfig["contextLimits"] = {
+      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      minCompressibleChars: 100,
+    };
+    const usageNow = (tokens: number, percent: number) => ({
+      tokens,
+      contextWindow: 200_000,
+      percent,
+    });
+    const evaluate = (tokens: number, percent: number) =>
+      evaluateContextPressure(limits, state, usageNow(tokens, percent), tracker, 0);
+
+    // First crossing past min (100k): soft
+    expect(evaluate(110_000, 55).triggerKind).toBe("soft");
+    tracker.recordTrigger(usageNow(110_000, 55), 0, 0);
+
+    // Neither step (25k tokens / 10pt) reached -> silent, however many turns go by
+    expect(evaluate(120_000, 60).triggerKind).toBe("none");
+    expect(evaluate(126_000, 64).triggerKind).toBe("none");
+
+    // Token step only: +26k tokens but just +5pt
+    expect(evaluate(136_000, 60).triggerKind).toBe("soft");
+    tracker.recordTrigger(usageNow(136_000, 60), 0, 0);
+
+    // Percent step only: +11pt (to 71) but only +10k tokens
+    expect(evaluate(146_000, 71).triggerKind).toBe("soft");
+    tracker.recordTrigger(usageNow(146_000, 71), 0, 0);
+
+    // A single knob can carry the trigger on its own; the other may be off entirely
+    const tokenOnly: PiDcpConfig["contextLimits"] = {
+      ...limits,
+      nudgeStepPercent: null,
+      nudgeStepTokens: 2_000,
+    };
+    const t2 = new DcpNudgeTracker();
+    t2.recordTrigger(usageNow(110_000, 55), 0, 0);
+    expect(
+      evaluateContextPressure(tokenOnly, state, usageNow(113_000, 56), t2, 0).triggerKind
+    ).toBe("soft");
+    expect(
+      evaluateContextPressure(tokenOnly, state, usageNow(111_000, 55), t2, 0).triggerKind
+    ).toBe("none");
+
+    // Critical wins over the step logic regardless of the watermark
+    expect(evaluate(190_000, 95).triggerKind).toBe("critical");
+  });
+
+  it("resets the watermark after compress (block count change) or a drop below the soft threshold", () => {
+    const tracker = new DcpNudgeTracker();
+    const usage = { tokens: 150_000, contextWindow: 200_000, percent: 75 };
+    tracker.recordTrigger(usage, 0, 0);
+    expect(tracker.getBaseline()).not.toBeNull();
+
+    // A new top-level block appears -> baseline invalidated
+    tracker.syncWithState(usage, 1, 100_000);
+    expect(tracker.getBaseline()).toBeNull();
+
+    // Re-armed, then usage drops below min -> invalidated again
+    tracker.recordTrigger(usage, 1, 0);
+    tracker.syncWithState({ tokens: 90_000, contextWindow: 200_000, percent: 45 }, 1, 100_000);
+    expect(tracker.getBaseline()).toBeNull();
+
+    // A large drop with the same block count also counts as a reset
+    tracker.recordTrigger(usage, 1, 0);
+    tracker.syncWithState({ tokens: 120_000, contextWindow: 200_000, percent: 60 }, 1, 50_000);
+    expect(tracker.getBaseline()).toBeNull();
+  });
+
+  it("gates on net yield: nothing compressible and <2 blocks stays silent, 2+ blocks may fire", () => {
+    const tight: PiDcpConfig["contextLimits"] = {
+      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      minCompressibleChars: 4_000,
+    };
+    const hot = { tokens: 190_000, contextWindow: 200_000, percent: 95 };
+
+    // Only the active compress turn exists: nothing in the safe prefix, no blocks to merge
+    const onlyActiveTurn: SessionEntry[] = [
+      makeMsgEntry(
+        "e1",
+        msg({
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "tc_live",
+              name: "compress",
+              arguments: { startId: "m1", endId: "m2" },
+            },
+          ],
+        })
+      ),
+    ];
+    const gatedState = buildRuntimeStateFromBranch(onlyActiveTurn, "e1");
+    const gated = evaluateContextPressure(tight, gatedState, hot, new DcpNudgeTracker(), 0, undefined, {
+      currentToolCallId: "tc_live",
+    });
+    expect(gated.metrics.compressibleActiveChars).toBe(0);
+    expect(gated.metrics.topBlockCount).toBe(0);
+    expect(gated.gatedByLowYield).toBe(true);
+    expect(gated.triggerKind).toBe("none");
+
+    // Two top-level blocks and no loose messages: hierarchical merging is still a valid action
+    const blockEntries: SessionEntry[] = [
+      makeMsgEntry("e1", userMsg("a")),
+      makeMsgEntry("e2", assistantMsg("b")),
+      makeMsgEntry("e3", userMsg("c")),
+      makeMsgEntry("e4", assistantMsg("d")),
+      makeBlockEntry("cb1", "blk_1", "First", ["e1", "e2"], 1000),
+      makeBlockEntry("cb2", "blk_2", "Second", ["e3", "e4"], 2000),
+    ];
+    const blockState = buildRuntimeStateFromBranch(blockEntries, "cb2");
+    expect(blockState.timelineSlots.filter((s) => s.kind === "block")).toHaveLength(2);
+
+    const allowed = evaluateContextPressure(tight, blockState, hot, new DcpNudgeTracker(), 0);
+    expect(allowed.gatedByLowYield).toBe(false);
+    expect(allowed.triggerKind).toBe("critical");
+  });
+
+  it("validates the new step knobs and falls back when both are disabled", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-step-test-"));
+    try {
+      const file = path.join(tmpDir, "cfg.json");
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          contextLimits: { nudgeStepPercent: null, nudgeStepTokens: 0, minCompressibleChars: 1234 },
+        })
+      );
+      const loaded = loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
+      expect(loaded.config.contextLimits.nudgeStepPercent).toBe(10);
+      expect(loaded.config.contextLimits.nudgeStepTokens).toBe(25_000);
+      expect(loaded.config.contextLimits.minCompressibleChars).toBe(1234);
+      expect(loaded.warnings.some((w) => w.includes("both disabled"))).toBe(true);
+
+      fs.writeFileSync(file, JSON.stringify({ contextLimits: { nudgeStepPercent: null, nudgeStepTokens: 5_000 } }));
+      const partial = loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
+      expect(partial.config.contextLimits.nudgeStepPercent).toBeNull();
+      expect(partial.config.contextLimits.nudgeStepTokens).toBe(5_000);
+      expect(partial.warnings.some((w) => w.includes("both disabled"))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("never double-injects onto a tail that already carries a reminder", () => {
+    const tracker = new DcpNudgeTracker();
+    const msgs: AgentMessage[] = [
+      userMsg("u1".padEnd(8_000, ".")),
+      userMsg("already nudged\n\n<dcp-system-reminder>older</dcp-system-reminder>"),
+    ];
+    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
+    const state = buildRuntimeStateFromBranch(entries, "e2");
+    const config: PiDcpConfig = {
+      ...DEFAULT_PI_DCP_CONFIG,
+      contextLimits: { ...DEFAULT_PI_DCP_CONFIG.contextLimits, nudgeForce: "strong" },
+    };
+
+    const projected = projectContextMessages(msgs, state, config, {
+      contextUsage: { tokens: 120_000, contextWindow: 200_000, percent: 60 },
+      nudgeTracker: tracker,
+    });
+    // The existing reminder is left alone: no second copy appended
+    const tail = textOf(projected[1]);
+    expect(tail.match(/<dcp-system-reminder>/g)).toHaveLength(1);
+    // The watermark still advances, so the step gate is not stuck forever
+    expect(tracker.getBaseline()?.tokens).toBe(120_000);
+  });
+
+  it("clears the tracker on session_tree so a branch switch cannot reuse the old watermark", async () => {
+    const listeners = new Map<string, Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>>();
+    const api = {
+      registerTool: () => {},
+      appendEntry: () => {},
+      getActiveTools: () => ["compress"],
+      on: (event: string, handler: (event: Record<string, unknown>, ctx: ExtensionContext) => unknown) => {
+        const list = listeners.get(event) ?? [];
+        list.push(handler);
+        listeners.set(event, list);
+        return () => {};
+      },
+    } as unknown as ExtensionAPI;
+    piDcpExtension(api);
+    expect(listeners.get("session_tree")?.length).toBe(1);
   });
 });

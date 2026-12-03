@@ -136,7 +136,26 @@ export interface PiDcpConfig {
     maxContextPercent: number;
     modelMinLimits: Record<string, ContextLimitValue>;
     modelMaxLimits: Record<string, ContextLimitValue>;
-    nudgeFrequency: number;
+    /**
+     * Deprecated: superseded by `nudgeStepPercent` / `nudgeStepTokens` (token-delta driven
+     * triggering). Kept only so older configs keep loading; no longer used for cooldown.
+     */
+    nudgeFrequency?: number;
+    /**
+     * OR condition 1: fire a soft nudge when context usage grows by this many percentage
+     * points of the context window since the last trigger. `null` or `<= 0` disables it.
+     */
+    nudgeStepPercent: number | null;
+    /**
+     * OR condition 2: fire a soft nudge when context usage grows by this many tokens since
+     * the last trigger. `null` or `<= 0` disables it.
+     */
+    nudgeStepTokens: number | null;
+    /**
+     * Net-yield gate: a nudge only fires when the safe prefix holds at least this many
+     * compressible characters, or when there are >= 2 top-level blocks to merge.
+     */
+    minCompressibleChars: number;
     iterationNudgeThreshold: number;
     nudgeForce: "soft" | "strong";
     summaryBuffer: boolean;

@@ -1,5 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { CONTEXT_LIMIT_NUDGE, ITERATION_NUDGE, TURN_NUDGE } from "./prompts.ts";
+import {
+  computeIdSpaceMetrics,
+  renderIdSpaceSnapshot,
+  type IdSpaceMetrics,
+} from "./id-space.ts";
+import { formatPressureNudge, type PressureLevel, type PressureTriggerKind } from "./prompts.ts";
 import type {
   ContextLimitValue,
   DcpContextUsage,
@@ -8,6 +13,9 @@ import type {
   PiDcpConfig,
   StandardAgentMessage,
 } from "./types.ts";
+import type { ValidationOptions } from "./validator.ts";
+
+export type { PressureLevel, PressureTriggerKind };
 
 export interface ResolvedContextLimits {
   min: number | undefined;
@@ -37,10 +45,13 @@ export function resolveContextTokenLimit(
 }
 
 /**
- * 3-tier context limit resolution:
- *   1. Per-model override (`modelMaxLimits` / `modelMinLimits[provider/modelId]`)
- *   2. Global absolute/percentage limit (`maxContextLimit` / `minContextLimit`)
- *   3. Percentage fallback (`maxContextPercent` / `minContextPercent` * contextWindow)
+ * Resolves the soft/critical token thresholds.
+ *
+ *   1. Per-model override (`modelMinLimits` / `modelMaxLimits[provider/modelId]`) wins outright.
+ *   2. Otherwise the tighter of the global absolute limit and `*ContextPercent` of the window.
+ *      Taking the smaller value is what keeps `minContextPercent` / `maxContextPercent` from
+ *      being permanently shadowed by the global absolute defaults.
+ *   3. A monotonicity guard keeps `min < max` even for hand-written per-model overrides.
  */
 export function resolveContextLimits(
   limits: PiDcpConfig["contextLimits"],
@@ -61,20 +72,29 @@ export function resolveContextLimits(
       const resolved = resolveContextTokenLimit(perModel[modelKey], contextWindow);
       if (resolved !== undefined) return resolved;
     }
-    if (globalLimit !== undefined) {
-      const resolved = resolveContextTokenLimit(globalLimit, contextWindow);
-      if (resolved !== undefined) return resolved;
-    }
-    if (contextWindow !== undefined && fallbackPercent > 0 && fallbackPercent <= 100) {
-      return Math.round((fallbackPercent / 100) * contextWindow);
-    }
-    return undefined;
+    const absVal = resolveContextTokenLimit(globalLimit, contextWindow);
+    const pctVal =
+      contextWindow !== undefined && fallbackPercent > 0 && fallbackPercent <= 100
+        ? Math.round((fallbackPercent / 100) * contextWindow)
+        : undefined;
+    if (absVal !== undefined && pctVal !== undefined) return Math.min(absVal, pctVal);
+    return absVal ?? pctVal;
   };
 
-  return {
-    min: resolveOne(limits.modelMinLimits, limits.minContextLimit, limits.minContextPercent),
-    max: resolveOne(limits.modelMaxLimits, limits.maxContextLimit, limits.maxContextPercent),
-  };
+  let min = resolveOne(limits.modelMinLimits, limits.minContextLimit, limits.minContextPercent);
+  const max = resolveOne(limits.modelMaxLimits, limits.maxContextLimit, limits.maxContextPercent);
+
+  if (min !== undefined && max !== undefined && min >= max) {
+    const minPercent = limits.minContextPercent;
+    const maxPercent = limits.maxContextPercent;
+    const corrected =
+      minPercent > 0 && maxPercent > 0
+        ? Math.round(max * (minPercent / maxPercent))
+        : Math.round(max * 0.5);
+    min = Math.max(1, Math.min(corrected, max - 1));
+  }
+
+  return { min, max };
 }
 
 /**
@@ -108,7 +128,7 @@ export function evaluateContextThresholds(
   const overMinLimit = min !== undefined ? rawTokens >= min : false;
 
   let effectiveTokensForMax = rawTokens;
-  if (limits.summaryBuffer && max !== undefined && rawTokens >= max) {
+  if (limits.summaryBuffer && max !== undefined) {
     const summaryTokens = estimateActiveSummaryTokens(state);
     if (summaryTokens > 0) {
       effectiveTokensForMax = Math.max(0, rawTokens - summaryTokens);
@@ -119,31 +139,201 @@ export function evaluateContextThresholds(
   return { overMinLimit, overMaxLimit };
 }
 
+/** Incremental-watermark baseline captured at the moment a nudge fires. */
+export interface NudgeBaseline {
+  tokens: number;
+  percent: number;
+  topBlockCount: number;
+}
+
+export interface PressureEvaluation {
+  level: PressureLevel;
+  triggerKind: PressureTriggerKind;
+  rawTokens: number;
+  effectiveTokensForMax: number;
+  contextWindow: number;
+  usagePercent: number;
+  resolvedMin: number | undefined;
+  resolvedMax: number | undefined;
+  metrics: IdSpaceMetrics;
+  /** True when a threshold was crossed but there is nothing worth compressing. */
+  gatedByLowYield: boolean;
+}
+
 /**
- * Session-scoped tracker for anchored nudges, keyed by Pi's immutable branch `entryId`.
- * Anchoring keeps injected nudges pinned to the message where they triggered so
- * prompt-cache prefixes remain byte-stable across subsequent turns until compressed.
+ * Session-scoped pressure tracker.
+ *
+ * It stores only the incremental watermark (tokens/percent/blocks at the last trigger) plus the
+ * step count of the last iteration nudge — never a rendered snapshot, never anything written to
+ * the session JSONL. That keeps every non-triggering turn byte-stable for prompt caching.
  */
 export class DcpNudgeTracker {
-  public readonly contextLimitAnchors = new Set<string>();
-  public readonly turnAnchors = new Set<string>();
-  public readonly iterationAnchors = new Set<string>();
+  private baseline: NudgeBaseline | null = null;
+  private lastIterationSteps: number | null = null;
 
-  clear(): void {
-    this.contextLimitAnchors.clear();
-    this.turnAnchors.clear();
-    this.iterationAnchors.clear();
+  getBaseline(): NudgeBaseline | null {
+    return this.baseline;
   }
 
-  pruneToActiveEntries(activeEntryIds: Set<string>): void {
-    for (const set of [this.contextLimitAnchors, this.turnAnchors, this.iterationAnchors]) {
-      for (const id of set) {
-        if (!activeEntryIds.has(id)) {
-          set.delete(id);
-        }
-      }
+  recordTrigger(
+    usage: DcpContextUsage,
+    topBlockCount: number,
+    assistantStepsSinceUser?: number
+  ): void {
+    if (usage.tokens == null) return;
+    this.baseline = {
+      tokens: usage.tokens,
+      percent: usage.percent ?? 0,
+      topBlockCount,
+    };
+    if (assistantStepsSinceUser !== undefined) {
+      this.lastIterationSteps = assistantStepsSinceUser;
     }
   }
+
+  /** Steps since the previous iteration nudge (null when none fired yet). */
+  getIterationSteps(): number | null {
+    return this.lastIterationSteps;
+  }
+
+  /**
+   * Resets the watermark when the underlying state changed shape:
+   * - `topBlockCount` differs (a `compress` created a block, or `/tree` switched branch)
+   * - usage dropped more than 10% below the baseline (built-in compaction or trim)
+   * - usage fell back below the soft threshold
+   */
+  syncWithState(
+    usage: DcpContextUsage,
+    topBlockCount: number,
+    resolvedMin: number | undefined
+  ): void {
+    const baseline = this.baseline;
+    if (!baseline || usage.tokens == null) return;
+
+    const dropped = usage.tokens < baseline.tokens * 0.9;
+    const belowMin = resolvedMin !== undefined && usage.tokens < resolvedMin;
+    if (baseline.topBlockCount !== topBlockCount || dropped || belowMin) {
+      this.clear();
+    }
+  }
+
+  clear(): void {
+    this.baseline = null;
+    this.lastIterationSteps = null;
+  }
+}
+
+function usagePercentOf(contextUsage: DcpContextUsage, rawTokens: number): number {
+  if (typeof contextUsage.percent === "number" && Number.isFinite(contextUsage.percent)) {
+    return contextUsage.percent;
+  }
+  const window = contextUsage.contextWindow;
+  if (!Number.isFinite(window) || window <= 0) return 0;
+  return (rawTokens / window) * 100;
+}
+
+/**
+ * Pure pressure evaluation: resolves thresholds, syncs the watermark, applies the net-yield gate
+ * and decides whether this turn should nag — without mutating anything except the tracker.
+ */
+export function evaluateContextPressure(
+  limits: PiDcpConfig["contextLimits"],
+  state: DcpRuntimeState,
+  contextUsage: DcpContextUsage | undefined,
+  tracker: DcpNudgeTracker,
+  assistantStepsSinceUser: number,
+  modelKey?: string,
+  validationOptions?: ValidationOptions
+): PressureEvaluation {
+  const metrics = computeIdSpaceMetrics(state, validationOptions);
+  const rawTokens = contextUsage?.tokens ?? 0;
+  const contextWindow = contextUsage?.contextWindow ?? 0;
+
+  const base: PressureEvaluation = {
+    level: "none",
+    triggerKind: "none",
+    rawTokens,
+    effectiveTokensForMax: rawTokens,
+    contextWindow,
+    usagePercent: contextUsage ? usagePercentOf(contextUsage, rawTokens) : 0,
+    resolvedMin: undefined,
+    resolvedMax: undefined,
+    metrics,
+    gatedByLowYield: false,
+  };
+
+  if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
+    return base;
+  }
+
+  const { min, max } = resolveContextLimits(limits, contextUsage, modelKey);
+  tracker.syncWithState(contextUsage, metrics.topBlockCount, min);
+
+  let effectiveTokensForMax = rawTokens;
+  if (limits.summaryBuffer && max !== undefined) {
+    const summaryTokens = estimateActiveSummaryTokens(state);
+    if (summaryTokens > 0) {
+      effectiveTokensForMax = Math.max(0, rawTokens - summaryTokens);
+    }
+  }
+
+  const overMinLimit = min !== undefined && rawTokens >= min;
+  const overMaxLimit = max !== undefined && effectiveTokensForMax >= max;
+
+  const resolved: PressureEvaluation = {
+    ...base,
+    effectiveTokensForMax,
+    resolvedMin: min,
+    resolvedMax: max,
+  };
+
+  // Net-yield gate: without compressible prefix content (and without 2+ blocks to merge)
+  // any nudge would be busywork, even past the critical threshold.
+  const hasYield =
+    metrics.compressibleActiveChars >= limits.minCompressibleChars ||
+    metrics.topBlockCount >= 2;
+  if (!hasYield) {
+    return { ...resolved, gatedByLowYield: true };
+  }
+
+  if (overMaxLimit) {
+    return { ...resolved, level: "critical", triggerKind: "critical" };
+  }
+
+  if (!overMinLimit) {
+    return resolved;
+  }
+
+  const stepPercent = typeof limits.nudgeStepPercent === "number" ? limits.nudgeStepPercent : 0;
+  const stepTokens = typeof limits.nudgeStepTokens === "number" ? limits.nudgeStepTokens : 0;
+  const percent = resolved.usagePercent;
+
+  const iterationDue =
+    assistantStepsSinceUser >= limits.iterationNudgeThreshold &&
+    (tracker.getIterationSteps() === null ||
+      assistantStepsSinceUser - (tracker.getIterationSteps() ?? 0) >= limits.iterationNudgeThreshold);
+
+  const baseline = tracker.getBaseline();
+  if (baseline === null) {
+    return {
+      ...resolved,
+      level: "soft",
+      triggerKind: iterationDue ? "iteration" : "soft",
+    };
+  }
+
+  const deltaTokens = rawTokens - baseline.tokens;
+  const deltaPercent = percent - baseline.percent;
+  const grewByStep =
+    (stepTokens > 0 && deltaTokens >= stepTokens) || (stepPercent > 0 && deltaPercent >= stepPercent);
+
+  if (grewByStep) {
+    return { ...resolved, level: "soft", triggerKind: "soft" };
+  }
+  if (iterationDue) {
+    return { ...resolved, level: "soft", triggerKind: "iteration" };
+  }
+  return resolved;
 }
 
 export interface NudgeCandidateItem {
@@ -152,7 +342,7 @@ export interface NudgeCandidateItem {
   message: AgentMessage;
 }
 
-function hasExistingNudge(message: AgentMessage): boolean {
+export function hasExistingNudge(message: AgentMessage): boolean {
   if (!("content" in message)) return false;
   const content = (message as StandardAgentMessage).content;
   if (typeof content === "string") {
@@ -213,14 +403,29 @@ export function appendNudgeToMessage(
   return { ...cloned, content: blocks } as StandardAgentMessage;
 }
 
+function isInjectableActive(item: NudgeCandidateItem): boolean {
+  if (item.kind !== "active_message" || !item.entryId) return false;
+  const role = item.message.role;
+  return role === "user" || role === "assistant";
+}
+
+function countAssistantStepsSinceUser(items: NudgeCandidateItem[]): number {
+  let steps = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind === "passthrough") continue;
+    if (item.message.role === "user") break;
+    if (item.message.role === "assistant" && item.kind === "active_message") steps++;
+  }
+  return steps;
+}
+
 /**
- * Evaluates current context usage, records any new anchor in `tracker`, and injects
- * nudge text into anchored active messages.
+ * Stage 4 of the projection pipeline: evaluate pressure, and when a nudge is due render a
+ * single reminder carrying the full authoritative ID space onto the current tail message.
  *
- * - In default cache-friendly mode (`passivePruning.enabled === false`), all active
- *   anchors remain rendered in place so historical prefixes stay byte-identical.
- * - In capacity-first mode (`passivePruning.enabled === true`), only the latest
- *   active anchor is rendered so old nudges do not accumulate.
+ * Only the tail is ever touched: earlier turns keep their exact bytes (prompt-cache friendly),
+ * and no snapshot is persisted into history.
  */
 export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   items: T[],
@@ -230,180 +435,80 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   contextUsage: DcpContextUsage | undefined,
   modelKey?: string
 ): T[] {
-  if (!config.contextLimits.enabled || !contextUsage || items.length === 0) {
+  const limits = config.contextLimits;
+  if (!limits.enabled || !contextUsage || items.length === 0) {
     return items;
   }
 
-  const activeEntryIds = new Set<string>();
-  const entryIdToIdx = new Map<string, number>();
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (item.kind === "active_message" && item.entryId) {
-      activeEntryIds.add(item.entryId);
-      entryIdToIdx.set(item.entryId, i);
-    }
-  }
-
-  tracker.pruneToActiveEntries(activeEntryIds);
-
-  const { overMinLimit, overMaxLimit } = evaluateContextThresholds(
-    config.contextLimits,
-    state,
-    contextUsage,
-    modelKey
-  );
-
-  if (overMinLimit) {
-    // Locate latest injectable (user or assistant) active message
-    let targetIdx = -1;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (
-        item.kind === "active_message" &&
-        item.entryId &&
-        (item.message.role === "user" || item.message.role === "assistant")
-      ) {
-        targetIdx = i;
-        break;
-      }
-    }
-
-    if (targetIdx !== -1) {
-      const targetItem = items[targetIdx];
-      const targetId = targetItem.entryId!;
-      let nudgeType: "contextLimit" | "turn" | "iteration" | undefined;
-
-      if (overMaxLimit) {
-        nudgeType = "contextLimit";
-      } else if (targetItem.message.role === "user") {
-        nudgeType = "turn";
-      } else {
-        let assistantSinceUser = 0;
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (items[i].message.role === "user") break;
-          if (items[i].message.role === "assistant") assistantSinceUser++;
-        }
-        if (assistantSinceUser >= config.contextLimits.iterationNudgeThreshold) {
-          nudgeType = "iteration";
-        }
-      }
-
-      if (nudgeType === "contextLimit") {
-        tracker.contextLimitAnchors.add(targetId);
-      } else if (nudgeType === "turn") {
-        addTurnPairAnchorIfAllowed(items, targetIdx, entryIdToIdx, tracker, config.contextLimits.nudgeFrequency);
-      } else if (nudgeType === "iteration") {
-        addSingleAnchorIfAllowed(
-          tracker.iterationAnchors,
-          targetId,
-          targetIdx,
-          entryIdToIdx,
-          config.contextLimits.nudgeFrequency
-        );
-      }
-    }
-  }
-
-  // Determine which anchored indices should receive nudge text
-  const candidateInjections: Array<{ idx: number; text: string }> = [];
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (item.kind !== "active_message" || !item.entryId) continue;
-    const role = item.message.role;
-    if (role !== "user" && role !== "assistant") continue;
-
-    let nudgeText: string | undefined;
-    if (tracker.contextLimitAnchors.has(item.entryId)) {
-      nudgeText = CONTEXT_LIMIT_NUDGE;
-    } else if (tracker.turnAnchors.has(item.entryId)) {
-      const force = config.contextLimits.nudgeForce;
-      if (force === "strong" && role !== "user") continue;
-      if (force === "soft" && role !== "assistant") continue;
-      nudgeText = TURN_NUDGE;
-    } else if (tracker.iterationAnchors.has(item.entryId)) {
-      nudgeText = ITERATION_NUDGE;
-    }
-
-    if (nudgeText && !hasExistingNudge(item.message)) {
-      candidateInjections.push({ idx: i, text: nudgeText });
-    }
-  }
-
-  if (candidateInjections.length === 0) return items;
-
-  // In capacity-first mode (passivePruning enabled), keep only the latest nudge
-  const toApply =
-    config.passivePruning.enabled && candidateInjections.length > 1
-      ? [candidateInjections[candidateInjections.length - 1]]
-      : candidateInjections;
-
-  const result = [...items];
-  for (const { idx, text } of toApply) {
-    const item = result[idx];
-    result[idx] = {
-      ...item,
-      message: appendNudgeToMessage(item.message as StandardAgentMessage, text),
-    };
-  }
-
-  return result;
-}
-
-function addSingleAnchorIfAllowed(
-  anchorSet: Set<string>,
-  targetId: string,
-  targetIdx: number,
-  entryIdToIdx: Map<string, number>,
-  frequency: number
-): void {
-  if (anchorSet.has(targetId)) return;
-  let closestDistance = Number.POSITIVE_INFINITY;
-  for (const existingId of anchorSet) {
-    const existingIdx = entryIdToIdx.get(existingId);
-    if (existingIdx !== undefined) {
-      closestDistance = Math.min(closestDistance, Math.abs(targetIdx - existingIdx));
-    }
-  }
-  if (closestDistance >= frequency) {
-    anchorSet.add(targetId);
-  }
-}
-
-/**
- * Anchors a turn nudge on both the triggering user turn and its nearest preceding
- * assistant message so `nudgeForce: "soft"` can render on the preceding assistant
- * while `nudgeForce: "strong"` renders on the user message.
- */
-function addTurnPairAnchorIfAllowed<T extends NudgeCandidateItem>(
-  items: T[],
-  userIdx: number,
-  entryIdToIdx: Map<string, number>,
-  tracker: DcpNudgeTracker,
-  frequency: number
-): void {
-  const userId = items[userIdx]?.entryId;
-  if (!userId || tracker.turnAnchors.has(userId)) return;
-
-  let assistantId: string | undefined;
-  for (let i = userIdx - 1; i >= 0; i--) {
-    if (items[i].kind === "active_message" && items[i].message.role === "assistant" && items[i].entryId) {
-      assistantId = items[i].entryId;
+  let tailIdx = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (isInjectableActive(items[i])) {
+      tailIdx = i;
       break;
     }
   }
+  if (tailIdx === -1) return items;
 
-  let closestDistance = Number.POSITIVE_INFINITY;
-  for (const existingId of tracker.turnAnchors) {
-    const existingIdx = entryIdToIdx.get(existingId);
-    if (existingIdx === undefined) continue;
-    if (items[existingIdx]?.message.role !== "user") continue;
-    closestDistance = Math.min(closestDistance, Math.abs(userIdx - existingIdx));
+  const evaluation = evaluateContextPressure(
+    limits,
+    state,
+    contextUsage,
+    tracker,
+    countAssistantStepsSinceUser(items),
+    modelKey
+  );
+  if (evaluation.triggerKind === "none") {
+    return items;
   }
 
-  if (closestDistance < frequency) return;
-
-  tracker.turnAnchors.add(userId);
-  if (assistantId) {
-    tracker.turnAnchors.add(assistantId);
+  // A message that already carries a reminder (e.g. re-projected on the next turn) must not
+  // receive a second one; recover the watermark instead so the next step gate still works.
+  const assistantSteps = countAssistantStepsSinceUser(items);
+  if (!items[tailIdx].entryId || hasExistingNudge(items[tailIdx].message)) {
+    tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
+    return items;
   }
+
+  // Injection target: critical always lands on the tail. For a soft nudge with `nudgeForce:
+  // "soft"` on a user tail, prefer the adjacent assistant message so the reminder reads as
+  // context-management metadata rather than user intent.
+  let targetIdx = tailIdx;
+  if (evaluation.triggerKind !== "critical" && limits.nudgeForce === "soft") {
+    if (items[tailIdx].message.role === "user") {
+      for (let i = tailIdx - 1; i >= 0; i--) {
+        const candidate = items[i];
+        if (candidate.kind !== "active_message") continue;
+        if (candidate.message.role === "assistant") {
+          targetIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  // The fallback assistant may already be reminded; never double-inject
+  if (hasExistingNudge(items[targetIdx].message)) {
+    tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
+    return items;
+  }
+
+  const nudgeText = formatPressureNudge({
+    triggerKind: evaluation.triggerKind,
+    rawTokens: evaluation.rawTokens,
+    contextWindow: evaluation.contextWindow,
+    usagePercent: evaluation.usagePercent,
+    idSpaceSnapshot: renderIdSpaceSnapshot(state, { includePriority: true }),
+  });
+
+  tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
+
+  const result = [...items];
+  result[targetIdx] = {
+    ...items[targetIdx],
+    message: appendNudgeToMessage(
+      items[targetIdx].message as StandardAgentMessage,
+      nudgeText
+    ),
+  } as T;
+  return result;
 }

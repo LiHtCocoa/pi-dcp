@@ -120,6 +120,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
   // Lifecycle 2: session_tree (/tree navigation and /undo)
   pi.on("session_tree", async (_event, ctx) => {
+    // Switching branch invalidates the previous branch's incremental watermark
+    nudgeTracker.clear();
     rebuildAndRefresh(ctx);
   });
 

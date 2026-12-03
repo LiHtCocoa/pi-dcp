@@ -4,6 +4,7 @@ import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type DcpBlockRecord } from "../src/types.ts";
 import { normalizeAlias, validateCompressRange } from "../src/validator.ts";
 import {
+  computeIdSpaceMetrics,
   formatCompactTimeline,
   formatCompressErrorResponse,
   generateValidPresets,
@@ -208,5 +209,65 @@ describe("validator & id-space", () => {
     const errText = formatCompressErrorResponse(state, ['"m99" does not exist'], opts);
     expect(errText).toContain("--- Valid ID Space (SSOT) ---");
     expect(errText).toContain("--- Ready-to-Use Valid Presets (pick one to retry) ---");
+  });
+});
+
+describe("id-space metrics & char sizing", () => {
+  it("computes safe-prefix compressible chars from textLength without rescanning content", () => {
+    const longText = "x".repeat(5_000);
+    const entries: SessionEntry[] = [
+      makeEntry("e1", { role: "user", content: [{ type: "text", text: longText }] }),
+      makeEntry("e2", { role: "assistant", content: [{ type: "text", text: "short" }] }),
+      makeEntry("e3", { role: "user", content: [{ type: "text", text: "tail" }] }),
+      // active compress turn -> everything from here on is protected
+      makeEntry("e4", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+      }),
+    ];
+    const state = buildRuntimeStateFromBranch(entries, "e4");
+    const metrics = computeIdSpaceMetrics(state, { currentToolCallId: "tc_cur" });
+
+    expect(metrics.topBlockCount).toBe(0);
+    expect(metrics.activeMessageCount).toBe(4);
+    // m1 (5000) + m2 (5) + m3 (4) are all messages; m4 carries only a toolCall name/args
+    expect(metrics.compressibleActiveChars).toBe(5_000 + 5 + 4);
+    expect(metrics.compressibleActiveCount).toBe(3);
+    expect(metrics.activeTotalChars).toBeGreaterThanOrEqual(metrics.compressibleActiveChars);
+  });
+
+  it("counts top-level blocks and renders per-range char volume in the snapshot", () => {
+    const entries: SessionEntry[] = [
+      makeEntry("e1", { role: "user", content: [{ type: "text", text: "a".repeat(4_000) }] }),
+      makeEntry("e2", { role: "assistant", content: [{ type: "text", text: "b".repeat(2_000) }] }),
+      makeEntry("e3", { role: "user", content: [{ type: "text", text: "c" }] }),
+      makeEntry("e4", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+      }),
+      makeBlock("cb1", {
+        version: DCP_SCHEMA_VERSION,
+        blockId: "blk_1",
+        title: "Part 1",
+        summary: "S1",
+        priority: 3,
+        depth: 0,
+        children: [{ kind: "message", id: "e1" }],
+        coveredMessageCount: 1,
+        estimatedSavedChars: 30,
+        createdAt: 1000,
+      }),
+    ];
+    const state = buildRuntimeStateFromBranch(entries, "cb1");
+    const metrics = computeIdSpaceMetrics(state, { currentToolCallId: "tc_cur" });
+    expect(metrics.topBlockCount).toBe(1);
+
+    const ssot = renderIdSpaceSnapshot(state, { currentToolCallId: "tc_cur" });
+    // Compact timeline stays byte-identical in shape
+    expect(ssot).toContain("Timeline: [b1] -> [m2..m4]");
+    // Active line gains a character estimate
+    expect(ssot).toMatch(/Active uncompressed ranges: m2\.\.m4 \(3 msgs, ~[0-9.]+k chars\)/);
+    expect(ssot).toContain("- Latest user message: m3");
+    expect(ssot).toContain("- Compressible before latest user msg: m2");
   });
 });

@@ -26,8 +26,12 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
     maxContextPercent: 80,
     modelMinLimits: {},
     modelMaxLimits: {},
+    /** Deprecated alias kept for backward compatibility; ignored by the pressure evaluator. */
     nudgeFrequency: 5,
-    iterationNudgeThreshold: 15,
+    nudgeStepPercent: 10,
+    nudgeStepTokens: 25_000,
+    minCompressibleChars: 4_000,
+    iterationNudgeThreshold: 12,
     nudgeForce: "soft",
     summaryBuffer: true,
   },
@@ -86,6 +90,20 @@ function asPositiveInt(val: unknown, fallback: number, min = 0): number {
 function asPercent(val: unknown, fallback: number): number {
   if (typeof val === "number" && Number.isFinite(val) && val > 0 && val <= 100) {
     return val;
+  }
+  return fallback;
+}
+
+/**
+ * Parses an incremental step knob: explicitly `null` or a non-positive number disables the
+ * branch, an absent/invalid value falls back to the default.
+ */
+function asOptionalStep(val: unknown, fallback: number | null, integral: boolean): number | null {
+  // `null` and non-positive numbers are explicit "off" switches
+  if (val === null) return null;
+  if (typeof val === "number" && Number.isFinite(val)) {
+    if (val <= 0) return null;
+    return integral ? Math.floor(val) : val;
   }
   return fallback;
 }
@@ -189,7 +207,18 @@ function mergeConfigLayer(
       maxContextPercent: asPercent(cl.maxContextPercent, base.contextLimits.maxContextPercent),
       modelMinLimits: asModelLimitMap(cl.modelMinLimits, base.contextLimits.modelMinLimits),
       modelMaxLimits: asModelLimitMap(cl.modelMaxLimits, base.contextLimits.modelMaxLimits),
-      nudgeFrequency: asPositiveInt(cl.nudgeFrequency, base.contextLimits.nudgeFrequency, 1),
+      nudgeFrequency: asPositiveInt(cl.nudgeFrequency, base.contextLimits.nudgeFrequency ?? 5, 1),
+      nudgeStepPercent: asOptionalStep(
+        cl.nudgeStepPercent,
+        base.contextLimits.nudgeStepPercent,
+        false
+      ),
+      nudgeStepTokens: asOptionalStep(cl.nudgeStepTokens, base.contextLimits.nudgeStepTokens, true),
+      minCompressibleChars: asPositiveInt(
+        cl.minCompressibleChars,
+        base.contextLimits.minCompressibleChars,
+        0
+      ),
       iterationNudgeThreshold: asPositiveInt(
         cl.iterationNudgeThreshold,
         base.contextLimits.iterationNudgeThreshold,
@@ -263,6 +292,20 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
     );
     config.contextLimits.maxContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.maxContextPercent;
     config.contextLimits.minContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.minContextPercent;
+  }
+
+  // A soft nudge can only re-trigger through a positive step; with both steps disabled it
+  // would fire once and never again, so fall back to the defaults instead.
+  const hasPercentStep =
+    typeof config.contextLimits.nudgeStepPercent === "number" && config.contextLimits.nudgeStepPercent > 0;
+  const hasTokenStep =
+    typeof config.contextLimits.nudgeStepTokens === "number" && config.contextLimits.nudgeStepTokens > 0;
+  if (!hasPercentStep && !hasTokenStep) {
+    warnings.push(
+      "contextLimits.nudgeStepPercent and nudgeStepTokens are both disabled; soft nudges would never re-trigger. Reset to defaults (10% / 25000 tokens)."
+    );
+    config.contextLimits.nudgeStepPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepPercent;
+    config.contextLimits.nudgeStepTokens = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepTokens;
   }
 
   return { config, warnings };
