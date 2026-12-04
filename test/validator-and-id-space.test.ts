@@ -33,6 +33,18 @@ function makeBlock(id: string, record: DcpBlockRecord): SessionEntry {
 }
 
 describe("validator & id-space", () => {
+  it("fails closed for a missing or completed host ID, including retry presets", () => {
+    const state = buildRuntimeStateFromBranch([
+      makeEntry("a", { role: "user", content: "history" }),
+      makeEntry("b", { role: "assistant", content: [{ type: "toolCall", name: "codemode", id: "p" }] }),
+      makeEntry("c", { role: "toolResult", toolName: "codemode", toolCallId: "p", content: [] }),
+    ], "c");
+    for (const currentToolCallId of ["p/1", "p", "missing"]) {
+      expect(validateCompressRange(state, "m1", "m1", { currentToolCallId }).ok).toBe(false);
+      expect(generateValidPresets(state, { currentToolCallId })).toEqual([]);
+    }
+  });
+
   it("normalizes multi-format IDs (@m0012@, #b1, m12:3)", () => {
     expect(normalizeAlias("@m0012@")).toBe("m12");
     expect(normalizeAlias("#b1")).toBe("b1");

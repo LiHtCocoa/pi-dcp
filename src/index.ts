@@ -88,6 +88,15 @@ function getModelKey(ctx: ExtensionContext): string | undefined {
 }
 
 export default function piDcpExtension(pi: ExtensionAPI): void {
+  // Only host-issued edges, never script arguments or slash-delimited ID guesses.
+  const transcriptCalls = new Map<string, string>();
+  pi.on("tool_call", (event) => {
+    if (event.parentToolCallId !== undefined) {
+      transcriptCalls.set(event.toolCallId, transcriptCalls.get(event.parentToolCallId) ?? event.parentToolCallId);
+    }
+  });
+  pi.on("tool_execution_end", (event) => { transcriptCalls.delete(event.toolCallId); });
+  pi.on("turn_end", () => { transcriptCalls.clear(); });
   const stateCache = new DcpStateCache();
   const nudgeTracker = new DcpNudgeTracker();
   let config: PiDcpConfig = loadPiDcpConfig();
@@ -225,7 +234,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       idempotentHint: false,
       openWorldHint: false,
     },
-    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(executionId, params, _signal, _onUpdate, ctx) {
+      const toolCallId = transcriptCalls.get(executionId) ?? executionId;
       const state = stateCache.getOrRebuild(ctx.sessionManager);
       const activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
 

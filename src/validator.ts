@@ -97,7 +97,7 @@ export function buildToolPairingIndex(state: DcpRuntimeState): ToolPairingIndex 
 /**
  * Finds the slot index in state.timelineSlots where the currently executing `compress` turn begins.
  * Any slot at index >= returned value is protected from self-compression (EC-06).
- * Returns state.timelineSlots.length if no active executing compress turn is detected.
+ * An unresolved explicit ID protects everything. Without an ID, idle projections protect no slots.
  */
 export function findActiveTurnStartSlotIdx(
   state: DcpRuntimeState,
@@ -108,19 +108,18 @@ export function findActiveTurnStartSlotIdx(
 
   let targetAssistantMsgIdx: number | undefined;
 
-  if (currentToolCallId) {
+  if (currentToolCallId !== undefined) {
+    // The executing call must belong to the live assistant batch. Sibling
+    // results may already follow it, but its own result must not exist yet.
     for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
-      const node = state.orderedMessages[i];
-      if (node.role === "assistant" && Array.isArray(node.message.content)) {
-        const found = node.message.content.some(
-          (b) => b && typeof b === "object" && b.type === "toolCall" && b.id === currentToolCallId
-        );
-        if (found) {
-          targetAssistantMsgIdx = node.index;
-          break;
-        }
-      }
+      const { message } = state.orderedMessages[i];
+      if (message.role === "toolResult" && message.toolCallId !== currentToolCallId) continue;
+      if (message.role === "assistant" && message.content.filter(
+        (b) => b.type === "toolCall" && b.id === currentToolCallId
+      ).length === 1) targetAssistantMsgIdx = i;
+      break;
     }
+    if (targetAssistantMsgIdx === undefined) return 0; // unresolved: no safe prefix
   } else {
     // Fallback: detect the latest assistant message with an unclosed `compress` toolCall
     const pairing = buildToolPairingIndex(state);
