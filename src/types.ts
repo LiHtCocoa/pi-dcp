@@ -201,11 +201,16 @@ export interface IncomingSessionSearchDetails {
   schema: "pi-session-search/v1";
   query: string;
   isRegex: boolean;
-  scope: "current_session" | "all_sessions";
+  scope: "current_session" | "other_sessions" | "all_sessions";
   totalMatches: number;
   hits: IncomingSearchHitMeta[];
   scannedFiles?: number;
+  indexedFiles?: number;
+  candidateFiles?: number;
+  totalHistoricalFiles?: number;
+  unindexedFiles?: number;
   truncatedByGuardrail?: boolean;
+  incomplete?: boolean;
 }
 
 export function isSessionSearchDetails(value: unknown): value is IncomingSessionSearchDetails {

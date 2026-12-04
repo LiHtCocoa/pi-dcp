@@ -266,4 +266,33 @@ describe("recall-enricher: ancestor chain, deduplication, spill-to-disk & cleanu
     expect(fs.existsSync(oldFile)).toBe(false);
     expect(fs.existsSync(spillFile)).toBe(true);
   });
+  it("preserves [Search incomplete] warning for other_sessions when indexing hits guardrail", () => {
+    const state = buildRuntimeStateFromBranch([], null);
+    const details: IncomingSessionSearchDetails = {
+      schema: "pi-session-search/v1",
+      query: "MissingBecauseCold",
+      isRegex: false,
+      scope: "other_sessions",
+      totalMatches: 0,
+      hits: [],
+      scannedFiles: 0,
+      indexedFiles: 2,
+      totalHistoricalFiles: 10,
+      unindexedFiles: 8,
+      truncatedByGuardrail: true,
+      incomplete: true,
+    };
+
+    const res = enrichSessionSearchResult(
+      details,
+      state,
+      { maxInlineChars: 20_000, overflowSnippetRadius: 1_500, tempFileRetentionDays: 7 },
+      { tempDir: makeTempDir() }
+    );
+
+    expect(res.enrichedText).toContain("[Search incomplete]");
+    expect(res.enrichedText).toContain("8 not yet indexed");
+    expect(res.enrichedText).not.toContain("No matching raw log entries found.");
+  });
+
 });

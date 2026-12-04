@@ -193,7 +193,25 @@ export function enrichSessionSearchResult(
   const overflowRadius = config.overflowSnippetRadius;
 
   const header = `[session_search + DCP Recall] query=${JSON.stringify(details.query)} scope=${details.scope} (${details.hits.length}/${details.totalMatches} hits)`;
+  const isCrossSession = details.scope !== "current_session";
+  const isIncomplete = Boolean(
+    details.incomplete || details.truncatedByGuardrail || (details.unindexedFiles ?? 0) > 0
+  );
   if (details.hits.length === 0) {
+    if (isCrossSession && isIncomplete) {
+      const indexed = details.indexedFiles ?? 0;
+      const total = details.totalHistoricalFiles ?? indexed;
+      const unindexed = details.unindexedFiles ?? 0;
+      return {
+        enrichedText: [
+          header,
+          `[Search incomplete] Indexed ${indexed}/${total} historical session(s) (${unindexed} not yet indexed).`,
+          "No matches found in the scanned subset — do not assume the item does not exist. Retry the same query to continue incremental indexing.",
+        ].join("\n"),
+        expandedBlockIds: [],
+        overflowFiles: [],
+      };
+    }
     return {
       enrichedText: `${header}\nNo matching raw log entries found.`,
       expandedBlockIds: [],
@@ -350,11 +368,12 @@ export function enrichSessionSearchResult(
     }
   }
 
-  if (details.scope === "all_sessions" && details.scannedFiles !== undefined) {
+  if (isCrossSession && details.scannedFiles !== undefined) {
+    const suffix = isIncomplete
+      ? ` (incomplete: ${details.unindexedFiles ?? 0} session(s) not yet indexed or stopped early by guardrail — retry to cover remaining history)`
+      : "";
     sections.push(
-      `[Cross-session scan] Scanned ${details.scannedFiles} historical session file(s)${
-        details.truncatedByGuardrail ? " (stopped early due to file/time guardrail)" : ""
-      }.`
+      `[Cross-session scan] Scanned ${details.scannedFiles} historical session file(s)${suffix}.`
     );
   }
 
