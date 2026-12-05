@@ -179,8 +179,8 @@ function asObject(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function mergePressure<T extends Partial<PressurePromptPolicy>>(base: T, value: unknown): T {
-  const result = { ...base };
+function parsePressure(value: unknown): Partial<PressurePromptPolicy> {
+  const result: Partial<PressurePromptPolicy> = {};
   const raw = asObject(value);
   for (const key of ["softAction", "iterationAction", "ceilingAction"] as const) {
     const action = raw[key];
@@ -203,8 +203,9 @@ function mergeModelRoles(base: Record<string, string>, value: unknown): Record<s
 
 function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown): Record<string, DcpRolePolicy> {
   const result: Record<string, DcpRolePolicy> = Object.assign(Object.create(null), base);
-  for (const [name, entry] of Object.entries(asObject(value))) {
-    if (!name.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+  for (const [rawName, entry] of Object.entries(asObject(value))) {
+    const name = rawName.trim();
+    if (!name || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const raw = asObject(entry);
     const previous = result[name];
     const limits = { ...previous?.contextLimits };
@@ -216,7 +217,7 @@ function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown): Record
     result[name] = {
       contextLimits: limits,
       prompts: {
-        pressure: mergePressure(previous?.prompts?.pressure ?? {}, asObject(raw.prompts).pressure),
+        pressure: { ...previous?.prompts?.pressure, ...parsePressure(asObject(raw.prompts).pressure) },
       },
     };
   }
@@ -331,7 +332,7 @@ function mergeConfigLayer(
     },
     prompts: {
       injectSystemPrompt: asBool(pr.injectSystemPrompt, base.prompts.injectSystemPrompt),
-      pressure: mergePressure(base.prompts.pressure, pr.pressure),
+      pressure: { ...base.prompts.pressure, ...parsePressure(pr.pressure) },
     },
     recall: {
       maxInlineChars: asPositiveInt(rc.maxInlineChars, base.recall.maxInlineChars, 500),
