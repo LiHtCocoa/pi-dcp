@@ -100,6 +100,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   const stateCache = new DcpStateCache();
   const nudgeTracker = new DcpNudgeTracker();
   let config: PiDcpConfig = loadPiDcpConfig();
+  let lastModelKey: string | undefined;
 
   const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
     stateCache.invalidate();
@@ -118,6 +119,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       projectTrusted: ctx.isProjectTrusted?.() ?? true,
     });
     config = loaded.config;
+    lastModelKey = getModelKey(ctx);
     nudgeTracker.clear();
 
     if (ctx.hasUI && loaded.warnings.length > 0) {
@@ -180,6 +182,11 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
   // Lifecycle 6: context — pure read-only projection before each LLM request
   pi.on("context", async (event, ctx) => {
+    const modelKey = getModelKey(ctx);
+    if (modelKey !== lastModelKey) {
+      nudgeTracker.clear();
+      lastModelKey = modelKey;
+    }
     if (!isEnabledForCtx(ctx)) return undefined;
 
     const state = stateCache.getOrRebuild(ctx.sessionManager);
@@ -192,7 +199,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
             percent: usage.percent,
           }
         : undefined,
-      modelKey: getModelKey(ctx),
+      modelKey,
       nudgeTracker,
     });
     return { messages: projected };

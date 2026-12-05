@@ -143,6 +143,8 @@ Defaults:
 {
   "enabled": true,
   "disabledModels": [],
+  "modelRoles": {},
+  "roles": {},
   "passivePruning": {
     "enabled": false,
     "deduplicateTools": true,
@@ -282,6 +284,36 @@ Executing `compress`, or usage dropping back below the soft floor, resets that w
 
 If both `nudgeStepPercent` and `nudgeStepTokens` are disabled, config loading warns and falls back
 to the defaults — otherwise the soft tier would fire once and never again.
+
+### Static model roles
+
+Assign exact `provider/modelId` keys to named roles. A role only customizes the existing lower and upper context thresholds and pressure action text. All other configuration and trigger behavior remain global.
+
+```json
+{
+  "modelRoles": {
+    "openai/gpt-5": "planner",
+    "anthropic/claude-sonnet-4": "worker"
+  },
+  "roles": {
+    "planner": {
+      "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 },
+      "prompts": { "pressure": {
+        "softAction": "Compress completed subtasks when convenient.",
+        "iterationAction": "Consolidate completed planning steps.",
+        "ceilingAction": "Compress completed work before continuing."
+      } }
+    },
+    "worker": {
+      "contextLimits": { "minContextLimit": 120000, "maxContextLimit": 180000 }
+    }
+  }
+}
+```
+
+There is no default role, command, flag, or environment-based role selection. Unmapped models use the global configuration, including existing per-model limit overrides. Role limits take precedence over the corresponding legacy model limit for that mapped model and accept the same token counts or percentage strings. Missing role fields inherit the existing global policy, including the three pressure actions (optionally configured at top-level `prompts.pressure`). Unknown roles warn at configuration load and fall back to global.
+
+Global and trusted project role definitions merge by field, and model assignments merge by key (project `null` removes an inherited assignment). The configuration is loaded at session start; selection is a static lookup by the current model.
 
 ## Hooks used
 

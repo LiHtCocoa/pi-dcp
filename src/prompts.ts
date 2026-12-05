@@ -1,4 +1,5 @@
 import { formatTokenCount } from "./tokens.ts";
+import type { PressurePromptPolicy } from "./types.ts";
 
 /**
  * System prompt section injected via `before_agent_start` (`event.systemPromptOptions.sections.dcp`).
@@ -32,12 +33,19 @@ export interface PressurePromptContext {
   assistantSteps?: number;
   /** Full snapshot including its heading line, rendered with the advisory heading. */
   idSpaceSnapshot: string;
+  pressure?: PressurePromptPolicy;
 }
 
 const SOFT_ACTION = "Consider folding completed ranges with `compress` using the IDs below.";
 
 const CEILING_ACTION =
   "Call `compress` to bring context back under budget before starting new work (finish an in-progress atomic step first if needed).";
+
+export const DEFAULT_PRESSURE_PROMPTS: PressurePromptPolicy = {
+  softAction: SOFT_ACTION,
+  iterationAction: SOFT_ACTION,
+  ceilingAction: CEILING_ACTION,
+};
 
 /**
  * Formats the `<dcp-system-reminder>` payload for a pressure nudge.
@@ -48,23 +56,24 @@ const CEILING_ACTION =
  */
 export function formatPressureNudge(ctx: PressurePromptContext): string {
   const budget = `${formatTokenCount(ctx.rawTokens)} / ${formatTokenCount(ctx.ceiling)} tokens`;
+  const pressure = ctx.pressure ?? DEFAULT_PRESSURE_PROMPTS;
   let header: string;
   let action: string;
 
   if (ctx.triggerKind === "critical") {
     header = `Context budget exceeded: ${budget} (configured ceiling).`;
-    action = CEILING_ACTION;
+    action = pressure.ceilingAction;
   } else if (ctx.triggerKind === "iteration") {
     header = `Context budget: ${budget} (${Math.max(
       0,
       Math.round(ctx.assistantSteps ?? 0)
     )} assistant turns since the last user message).`;
-    action = SOFT_ACTION;
+    action = pressure.iterationAction;
   } else {
     header = `Context budget: ${budget} (past ${formatTokenCount(
       ctx.softTarget
     )} soft target).`;
-    action = SOFT_ACTION;
+    action = pressure.softAction;
   }
 
   // The snapshot carries its own heading, supplied by the caller via

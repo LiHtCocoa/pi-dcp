@@ -34,6 +34,27 @@ export interface DcpContextUsage {
 /** Context limit expressed as an absolute positive token count or a percentage string like `"80%"`. */
 export type ContextLimitValue = number | string;
 
+/** Complete action text for the existing three pressure triggers. */
+export interface PressurePromptPolicy {
+  softAction: string;
+  iterationAction: string;
+  ceilingAction: string;
+}
+
+/** A named, static model policy; omitted fields inherit the global policy. */
+export interface DcpRolePolicy {
+  contextLimits?: {
+    minContextLimit?: ContextLimitValue;
+    maxContextLimit?: ContextLimitValue;
+    enabled?: boolean;
+    nudgeForce?: "soft" | "strong";
+    iterationNudgeThreshold?: number;
+  };
+  prompts?: {
+    pressure?: Partial<PressurePromptPolicy>;
+  };
+}
+
 export const DCP_CUSTOM_TYPE = "pi-dcp:block" as const;
 export const DCP_SCHEMA_VERSION = 1 as const;
 
@@ -119,6 +140,9 @@ export interface DcpRuntimeState {
 export interface PiDcpConfig {
   enabled: boolean;
   disabledModels: string[];
+  /** Exact provider/modelId -> role name. No default role or runtime selection. */
+  modelRoles: Record<string, string>;
+  roles: Record<string, DcpRolePolicy>;
   passivePruning: {
     enabled: boolean;
     deduplicateTools: boolean;
@@ -169,6 +193,7 @@ export interface PiDcpConfig {
   };
   prompts: {
     injectSystemPrompt: boolean;
+    pressure: PressurePromptPolicy;
   };
   recall: {
     maxInlineChars: number;

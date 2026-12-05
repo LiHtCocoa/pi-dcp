@@ -131,6 +131,8 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 {
   "enabled": true,
   "disabledModels": [],
+  "modelRoles": {},
+  "roles": {},
   "passivePruning": {
     "enabled": false,
     "deduplicateTools": true,
@@ -260,6 +262,36 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 | `prompts.injectSystemPrompt` | `true` | 注入 DCP 系统提示段（仅当 `compress` 是启用工具时）。内容为防回显约定与何时该压缩的判断标准。 |
 
 若 `nudgeStepPercent` 与 `nudgeStepTokens` 同时被关闭，加载配置时会告警并回退到默认值——否则 soft 档只会触发一次就永远失灵。
+
+### 静态模型角色
+
+通过精确的 `provider/modelId` 键将模型绑定到角色。角色只配置已有的上下文上下阈值和压力提醒文案，其他配置及触发机制沿用全局。
+
+```json
+{
+  "modelRoles": {
+    "openai/gpt-5": "planner",
+    "anthropic/claude-sonnet-4": "worker"
+  },
+  "roles": {
+    "planner": {
+      "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 },
+      "prompts": { "pressure": {
+        "softAction": "适时压缩已完成的子任务。",
+        "iterationAction": "归纳已完成的规划步骤。",
+        "ceilingAction": "继续前先压缩已完成的工作。"
+      } }
+    },
+    "worker": {
+      "contextLimits": { "minContextLimit": 120000, "maxContextLimit": 180000 }
+    }
+  }
+}
+```
+
+没有默认角色、运行时角色命令、CLI 参数或环境变量。未映射的模型直接使用全局配置（含原有的按模型阈值覆写）。已映射模型的角色阈值优先于对应的旧按模型阈值，支持相同的 token 数或百分比字符串。角色未填写的字段继承全局策略，包括三种提醒文案（也可在顶层 `prompts.pressure` 配置）。未知角色在加载配置时告警并回退全局。
+
+全局及可信项目的角色按字段合并，模型映射按键合并（项目级 `null` 可移除继承的绑定）。配置在会话启动时加载，角色只由当前模型静态查表决定。
 
 ## 使用的钩子
 

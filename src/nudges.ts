@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { resolveModelPolicy } from "./config.ts";
 import {
   computeIdSpaceMetrics,
   renderIdSpaceSnapshot,
@@ -451,7 +452,8 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   contextUsage: DcpContextUsage | undefined,
   modelKey?: string
 ): T[] {
-  const limits = config.contextLimits;
+  const policy = resolveModelPolicy(config, modelKey);
+  const limits = policy.contextLimits;
   if (!limits.enabled || !contextUsage || items.length === 0) {
     return items;
   }
@@ -514,6 +516,7 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
     softTarget: evaluation.resolvedMin ?? 0,
     ceiling: evaluation.resolvedMax ?? evaluation.contextWindow,
     assistantSteps,
+    pressure: policy.prompts.pressure,
     idSpaceSnapshot: renderIdSpaceSnapshot(state, {
       includePriority: true,
       heading: "--- Current ID Space ---",

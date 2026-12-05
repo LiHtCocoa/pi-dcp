@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { estimateTokensFromChars } from "./tokens.ts";
-import type { ContextLimitValue, PiDcpConfig } from "./types.ts";
+import { DEFAULT_PRESSURE_PROMPTS } from "./prompts.ts";
+import type { ContextLimitValue, DcpRolePolicy, PiDcpConfig, PressurePromptPolicy } from "./types.ts";
 
 /** Tools always excluded from passive pruning to prevent recursive or destructive pruning. */
 export const BASE_PROTECTED_TOOLS = ["compress"] as const;
@@ -10,6 +11,8 @@ export const BASE_PROTECTED_TOOLS = ["compress"] as const;
 export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   enabled: true,
   disabledModels: [],
+  modelRoles: {},
+  roles: {},
   passivePruning: {
     enabled: false,
     deduplicateTools: true,
@@ -38,6 +41,7 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   },
   prompts: {
     injectSystemPrompt: true,
+    pressure: { ...DEFAULT_PRESSURE_PROMPTS },
   },
   recall: {
     maxInlineChars: 20_000,
@@ -169,9 +173,107 @@ function resolveMinCompressibleTokens(
   return fallback;
 }
 
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function parsePressure(value: unknown): Partial<PressurePromptPolicy> {
+  const result: Partial<PressurePromptPolicy> = {};
+  const raw = asObject(value);
+  for (const key of ["softAction", "iterationAction", "ceilingAction"] as const) {
+    const action = raw[key];
+    if (typeof action === "string" && action.trim()) {
+      result[key] = action.trim();
+    }
+  }
+  return result;
+}
+
+function mergeModelRoles(base: Record<string, string>, value: unknown): Record<string, string> {
+  const result: Record<string, string> = Object.assign(Object.create(null), base);
+  for (const [key, role] of Object.entries(asObject(value))) {
+    if (!/^[^/\s]+\/\S+$/.test(key)) continue;
+    if (role === null) delete result[key];
+    else if (typeof role === "string" && role.trim()) result[key] = role.trim();
+  }
+  return result;
+}
+
+function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown, warnings: string[]): Record<string, DcpRolePolicy> {
+  const result: Record<string, DcpRolePolicy> = Object.assign(Object.create(null), base);
+  for (const [rawName, entry] of Object.entries(asObject(value))) {
+    const name = rawName.trim();
+    if (!name || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const raw = asObject(entry);
+    const previous = result[name];
+    const limits = { ...previous?.contextLimits };
+    const incoming = asObject(raw.contextLimits);
+    for (const key of ["minContextLimit", "maxContextLimit"] as const) {
+      const limit = incoming[key];
+      if (isValidContextLimit(limit)) {
+        limits[key] = typeof limit === "number" ? Math.floor(limit) : limit.trim();
+      } else if (Object.hasOwn(incoming, key)) {
+        warnings.push(`roles[${JSON.stringify(name)}].contextLimits.${key}: invalid context limit; keeping inherited value.`);
+      }
+    }
+    if (typeof incoming.enabled === "boolean") limits.enabled = incoming.enabled;
+    if (incoming.nudgeForce === "soft" || incoming.nudgeForce === "strong") {
+      limits.nudgeForce = incoming.nudgeForce;
+    }
+    if (typeof incoming.iterationNudgeThreshold === "number" &&
+        Number.isFinite(incoming.iterationNudgeThreshold) &&
+        incoming.iterationNudgeThreshold >= 1) {
+      limits.iterationNudgeThreshold = Math.floor(incoming.iterationNudgeThreshold);
+    }
+    result[name] = {
+      contextLimits: limits,
+      prompts: {
+        pressure: { ...previous?.prompts?.pressure, ...parsePressure(asObject(raw.prompts).pressure) },
+      },
+    };
+  }
+  return result;
+}
+
+/**
+ * Resolve the static pressure policy for a model. Only explicitly mapped models
+ * receive a role; unknown roles and unmapped models retain the base configuration.
+ * Role limits use the existing per-model threshold resolution path.
+ */
+export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDcpConfig {
+  if (!modelKey || !Object.hasOwn(config.modelRoles, modelKey)) return config;
+  const name = config.modelRoles[modelKey];
+  if (!Object.hasOwn(config.roles, name)) return config;
+  const role = config.roles[name];
+  const min = role.contextLimits?.minContextLimit;
+  const max = role.contextLimits?.maxContextLimit;
+  return {
+    ...config,
+    contextLimits: {
+      ...config.contextLimits,
+      enabled: role.contextLimits?.enabled ?? config.contextLimits.enabled,
+      nudgeForce: role.contextLimits?.nudgeForce ?? config.contextLimits.nudgeForce,
+      iterationNudgeThreshold: role.contextLimits?.iterationNudgeThreshold ?? config.contextLimits.iterationNudgeThreshold,
+      modelMinLimits: min === undefined ? config.contextLimits.modelMinLimits : {
+        ...config.contextLimits.modelMinLimits, [modelKey]: min,
+      },
+      modelMaxLimits: max === undefined ? config.contextLimits.modelMaxLimits : {
+        ...config.contextLimits.modelMaxLimits, [modelKey]: max,
+      },
+    },
+    prompts: {
+      ...config.prompts,
+      pressure: { ...config.prompts.pressure, ...role.prompts?.pressure },
+    },
+  };
+}
+
 function mergeConfigLayer(
   base: PiDcpConfig,
-  override: Record<string, unknown> | null
+  override: Record<string, unknown> | null,
+  warnings: string[]
 ): PiDcpConfig {
   if (!override) return base;
 
@@ -199,6 +301,8 @@ function mergeConfigLayer(
   return {
     enabled: asBool(override.enabled, base.enabled),
     disabledModels: asStringArray(override.disabledModels, base.disabledModels),
+    modelRoles: mergeModelRoles(base.modelRoles, override.modelRoles),
+    roles: mergeRoles(base.roles, override.roles, warnings),
     passivePruning: {
       enabled: asBool(pp.enabled, base.passivePruning.enabled),
       deduplicateTools: asBool(pp.deduplicateTools, base.passivePruning.deduplicateTools),
@@ -245,6 +349,7 @@ function mergeConfigLayer(
     },
     prompts: {
       injectSystemPrompt: asBool(pr.injectSystemPrompt, base.prompts.injectSystemPrompt),
+      pressure: { ...base.prompts.pressure, ...parsePressure(pr.pressure) },
     },
     recall: {
       maxInlineChars: asPositiveInt(rc.maxInlineChars, base.recall.maxInlineChars, 500),
@@ -294,12 +399,12 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
 
   const globalLayer = readJsonObject(globalPath);
   if (globalLayer.warning) warnings.push(globalLayer.warning);
-  let config = mergeConfigLayer(DEFAULT_PI_DCP_CONFIG, globalLayer.value);
+  let config = mergeConfigLayer(DEFAULT_PI_DCP_CONFIG, globalLayer.value, warnings);
 
   if (projectPath) {
     const projectLayer = readJsonObject(projectPath);
     if (projectLayer.warning) warnings.push(projectLayer.warning);
-    config = mergeConfigLayer(config, projectLayer.value);
+    config = mergeConfigLayer(config, projectLayer.value, warnings);
   }
 
   if (config.contextLimits.maxContextPercent <= config.contextLimits.minContextPercent) {
@@ -322,6 +427,12 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
     );
     config.contextLimits.nudgeStepPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepPercent;
     config.contextLimits.nudgeStepTokens = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepTokens;
+  }
+
+  for (const [modelKey, role] of Object.entries(config.modelRoles)) {
+    if (!Object.hasOwn(config.roles, role)) {
+      warnings.push(`modelRoles[${modelKey}] references unknown role "${role}"; using global configuration.`);
+    }
   }
 
   return { config, warnings };
