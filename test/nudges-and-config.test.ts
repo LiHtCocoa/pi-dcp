@@ -864,6 +864,76 @@ describe("static model role policies", () => {
     }
   });
 
+  it("passes through existing role nudge controls, preserving inherited values and global defaults", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-role-controls-"));
+    try {
+      const globalConfigPath = path.join(dir, "global.json");
+      const projectConfigPath = path.join(dir, "project.json");
+      fs.writeFileSync(globalConfigPath, JSON.stringify({
+        modelRoles: { "a/model": "worker", "b/model": "quiet" },
+        roles: {
+          worker: { contextLimits: { enabled: true, nudgeForce: "strong", iterationNudgeThreshold: 5 } },
+          quiet: { contextLimits: { enabled: false } },
+        },
+      }));
+      fs.writeFileSync(projectConfigPath, JSON.stringify({
+        roles: {
+          worker: { contextLimits: { enabled: "invalid", nudgeForce: "invalid", iterationNudgeThreshold: 3.9 } },
+          quiet: { contextLimits: { iterationNudgeThreshold: 0 } },
+        },
+      }));
+      const { config, warnings } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      expect(warnings).toEqual([]);
+      const worker = resolveModelPolicy(config, "a/model").contextLimits;
+      expect(worker).toMatchObject({ enabled: true, nudgeForce: "strong", iterationNudgeThreshold: 3 });
+      const quiet = resolveModelPolicy(config, "b/model").contextLimits;
+      expect(quiet).toMatchObject({ enabled: false, nudgeForce: "soft", iterationNudgeThreshold: 12 });
+      expect(resolveModelPolicy(config, "unmapped/model").contextLimits).toMatchObject({
+        enabled: true, nudgeForce: "soft", iterationNudgeThreshold: 12,
+      });
+      const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
+      const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
+      const contextUsage = { tokens: 250_000, contextWindow: 1_000_000, percent: 25 };
+      const projected = projectContextMessages(messages, state, config, {
+        contextUsage, modelKey: "b/model", nudgeTracker: new DcpNudgeTracker(),
+      });
+      expect(projected.map(textOf).join("\n")).not.toContain("<dcp-system-reminder>");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns for each explicitly invalid role threshold and keeps inherited values", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-role-threshold-warning-"));
+    try {
+      const globalConfigPath = path.join(dir, "global.json");
+      const projectConfigPath = path.join(dir, "project.json");
+      fs.writeFileSync(globalConfigPath, JSON.stringify({
+        modelRoles: { "a/model": "worker", "b/model": "reviewer" },
+        roles: {
+          worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: "70%" } },
+          reviewer: { contextLimits: { minContextLimit: -1 } },
+        },
+      }));
+      fs.writeFileSync(projectConfigPath, JSON.stringify({
+        roles: { worker: { contextLimits: { minContextLimit: null, maxContextLimit: "101%" } } },
+      }));
+      const { config, warnings } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      expect(warnings).toHaveLength(3);
+      expect(warnings[0]).toContain('roles["reviewer"].contextLimits.minContextLimit');
+      expect(warnings[1]).toContain('roles["worker"].contextLimits.minContextLimit');
+      expect(warnings[2]).toContain('roles["worker"].contextLimits.maxContextLimit');
+      const worker = resolveModelPolicy(config, "a/model").contextLimits;
+      expect(worker.modelMinLimits["a/model"]).toBe(60_000);
+      expect(worker.modelMaxLimits["a/model"]).toBe("70%");
+      const reviewer = resolveModelPolicy(config, "b/model").contextLimits;
+      expect(reviewer.minContextLimit).toBe(DEFAULT_PI_DCP_CONFIG.contextLimits.minContextLimit);
+      expect(reviewer.modelMinLimits["b/model"]).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("uses role thresholds and all three action texts without changing trigger semantics", () => {
     const pressure = { softAction: "role soft", iterationAction: "role iteration", ceilingAction: "role ceiling" };
     for (const [triggerKind, action] of [["soft", pressure.softAction], ["iteration", pressure.iterationAction], ["critical", pressure.ceilingAction]] as const) {

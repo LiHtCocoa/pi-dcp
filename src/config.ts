@@ -201,7 +201,7 @@ function mergeModelRoles(base: Record<string, string>, value: unknown): Record<s
   return result;
 }
 
-function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown): Record<string, DcpRolePolicy> {
+function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown, warnings: string[]): Record<string, DcpRolePolicy> {
   const result: Record<string, DcpRolePolicy> = Object.assign(Object.create(null), base);
   for (const [rawName, entry] of Object.entries(asObject(value))) {
     const name = rawName.trim();
@@ -212,7 +212,20 @@ function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown): Record
     const incoming = asObject(raw.contextLimits);
     for (const key of ["minContextLimit", "maxContextLimit"] as const) {
       const limit = incoming[key];
-      if (isValidContextLimit(limit)) limits[key] = typeof limit === "number" ? Math.floor(limit) : limit.trim();
+      if (isValidContextLimit(limit)) {
+        limits[key] = typeof limit === "number" ? Math.floor(limit) : limit.trim();
+      } else if (Object.hasOwn(incoming, key)) {
+        warnings.push(`roles[${JSON.stringify(name)}].contextLimits.${key}: invalid context limit; keeping inherited value.`);
+      }
+    }
+    if (typeof incoming.enabled === "boolean") limits.enabled = incoming.enabled;
+    if (incoming.nudgeForce === "soft" || incoming.nudgeForce === "strong") {
+      limits.nudgeForce = incoming.nudgeForce;
+    }
+    if (typeof incoming.iterationNudgeThreshold === "number" &&
+        Number.isFinite(incoming.iterationNudgeThreshold) &&
+        incoming.iterationNudgeThreshold >= 1) {
+      limits.iterationNudgeThreshold = Math.floor(incoming.iterationNudgeThreshold);
     }
     result[name] = {
       contextLimits: limits,
@@ -240,6 +253,9 @@ export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDc
     ...config,
     contextLimits: {
       ...config.contextLimits,
+      enabled: role.contextLimits?.enabled ?? config.contextLimits.enabled,
+      nudgeForce: role.contextLimits?.nudgeForce ?? config.contextLimits.nudgeForce,
+      iterationNudgeThreshold: role.contextLimits?.iterationNudgeThreshold ?? config.contextLimits.iterationNudgeThreshold,
       modelMinLimits: min === undefined ? config.contextLimits.modelMinLimits : {
         ...config.contextLimits.modelMinLimits, [modelKey]: min,
       },
@@ -256,7 +272,8 @@ export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDc
 
 function mergeConfigLayer(
   base: PiDcpConfig,
-  override: Record<string, unknown> | null
+  override: Record<string, unknown> | null,
+  warnings: string[]
 ): PiDcpConfig {
   if (!override) return base;
 
@@ -285,7 +302,7 @@ function mergeConfigLayer(
     enabled: asBool(override.enabled, base.enabled),
     disabledModels: asStringArray(override.disabledModels, base.disabledModels),
     modelRoles: mergeModelRoles(base.modelRoles, override.modelRoles),
-    roles: mergeRoles(base.roles, override.roles),
+    roles: mergeRoles(base.roles, override.roles, warnings),
     passivePruning: {
       enabled: asBool(pp.enabled, base.passivePruning.enabled),
       deduplicateTools: asBool(pp.deduplicateTools, base.passivePruning.deduplicateTools),
@@ -382,12 +399,12 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
 
   const globalLayer = readJsonObject(globalPath);
   if (globalLayer.warning) warnings.push(globalLayer.warning);
-  let config = mergeConfigLayer(DEFAULT_PI_DCP_CONFIG, globalLayer.value);
+  let config = mergeConfigLayer(DEFAULT_PI_DCP_CONFIG, globalLayer.value, warnings);
 
   if (projectPath) {
     const projectLayer = readJsonObject(projectPath);
     if (projectLayer.warning) warnings.push(projectLayer.warning);
-    config = mergeConfigLayer(config, projectLayer.value);
+    config = mergeConfigLayer(config, projectLayer.value, warnings);
   }
 
   if (config.contextLimits.maxContextPercent <= config.contextLimits.minContextPercent) {

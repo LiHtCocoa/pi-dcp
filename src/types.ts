@@ -46,6 +46,9 @@ export interface DcpRolePolicy {
   contextLimits?: {
     minContextLimit?: ContextLimitValue;
     maxContextLimit?: ContextLimitValue;
+    enabled?: boolean;
+    nudgeForce?: "soft" | "strong";
+    iterationNudgeThreshold?: number;
   };
   prompts?: {
     pressure?: Partial<PressurePromptPolicy>;
