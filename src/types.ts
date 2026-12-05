@@ -34,27 +34,22 @@ export interface DcpContextUsage {
 /** Context limit expressed as an absolute positive token count or a percentage string like `"80%"`. */
 export type ContextLimitValue = number | string;
 
-/** Controls which tiers of pressure nudges can fire for the active role. */
-export type NudgeMode = "full" | "ceiling-only" | "off";
-
-/** Optional per-role action-line overrides inside `<dcp-system-reminder>`. */
-export interface PressurePromptOverrides {
-  softAction?: string;
-  iterationAction?: string;
-  ceilingAction?: string;
+/** Complete action text for the existing three pressure triggers. */
+export interface PressurePromptPolicy {
+  softAction: string;
+  iterationAction: string;
+  ceilingAction: string;
 }
 
-/** Partial configuration overlay applied when a named role is active. */
-export interface DcpRoleOverride {
-  enabled?: boolean;
-  disabledModels?: string[];
-  contextLimits?: Partial<PiDcpConfig["contextLimits"]>;
-  prompts?: {
-    injectSystemPrompt?: boolean;
-    pressure?: PressurePromptOverrides;
+/** A named, static model policy; omitted fields inherit the global policy. */
+export interface DcpRolePolicy {
+  contextLimits?: {
+    minContextLimit?: ContextLimitValue;
+    maxContextLimit?: ContextLimitValue;
   };
-  /** Shorthand alias for `prompts.pressure`. */
-  pressurePrompt?: PressurePromptOverrides;
+  prompts?: {
+    pressure?: Partial<PressurePromptPolicy>;
+  };
 }
 
 export const DCP_CUSTOM_TYPE = "pi-dcp:block" as const;
@@ -142,12 +137,9 @@ export interface DcpRuntimeState {
 export interface PiDcpConfig {
   enabled: boolean;
   disabledModels: string[];
-  /** Optional default role profile name (overridden by CLI flag / env / runtime command). */
-  role?: string;
-  /** Exact provider/modelId to role profile mapping. */
+  /** Exact provider/modelId -> role name. No default role or runtime selection. */
   modelRoles: Record<string, string>;
-  /** Role-scoped partial overrides for thresholds and pressure prompt strategy. */
-  roles: Record<string, DcpRoleOverride>;
+  roles: Record<string, DcpRolePolicy>;
   passivePruning: {
     enabled: boolean;
     deduplicateTools: boolean;
@@ -159,7 +151,6 @@ export interface PiDcpConfig {
   };
   contextLimits: {
     enabled: boolean;
-    nudgeMode: NudgeMode;
     minContextLimit: ContextLimitValue;
     maxContextLimit: ContextLimitValue;
     minContextPercent: number;
@@ -199,7 +190,7 @@ export interface PiDcpConfig {
   };
   prompts: {
     injectSystemPrompt: boolean;
-    pressure: PressurePromptOverrides;
+    pressure: PressurePromptPolicy;
   };
   recall: {
     maxInlineChars: number;

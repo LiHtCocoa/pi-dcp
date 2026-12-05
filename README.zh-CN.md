@@ -144,7 +144,6 @@ pi install git:github.com/LiHtCocoa/pi-dcp
   },
   "contextLimits": {
     "enabled": true,
-    "nudgeMode": "full",
     "minContextLimit": 100000,
     "maxContextLimit": 200000,
     "minContextPercent": 50,
@@ -159,8 +158,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
     "summaryBuffer": true
   },
   "prompts": {
-    "injectSystemPrompt": true,
-    "pressure": {}
+    "injectSystemPrompt": true
   },
   "recall": {
     "maxInlineChars": 20000,
@@ -265,43 +263,35 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 若 `nudgeStepPercent` 与 `nudgeStepTokens` 同时被关闭，加载配置时会告警并回退到默认值——否则 soft 档只会触发一次就永远失灵。
 
-### 角色配置（role profiles）
+### 静态模型角色
 
-可为不同职责的 Agent 选择独立的上下文阈值及压力提醒策略。未选中角色时保留原有默认行为。
+通过精确的 `provider/modelId` 键将模型绑定到角色。角色只配置已有的上下文上下阈值和压力提醒文案，其他配置及触发机制沿用全局。
 
 ```json
 {
-  "role": "orchestrator",
   "modelRoles": {
-    "openai/gpt-5": "orchestrator",
-    "anthropic/claude-sonnet": "worker"
+    "openai/gpt-5": "planner",
+    "anthropic/claude-sonnet-4": "worker"
   },
   "roles": {
-    "orchestrator": {
-      "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 }
+    "planner": {
+      "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 },
+      "prompts": { "pressure": {
+        "softAction": "适时压缩已完成的子任务。",
+        "iterationAction": "归纳已完成的规划步骤。",
+        "ceilingAction": "继续前先压缩已完成的工作。"
+      } }
     },
     "worker": {
-      "contextLimits": {
-        "nudgeMode": "ceiling-only",
-        "nudgeStepPercent": null,
-        "nudgeStepTokens": null
-      },
-      "pressurePrompt": {
-        "ceilingAction": "先压缩已完成的工作，再继续执行。"
-      }
-    },
-    "silent": { "contextLimits": { "nudgeMode": "off" } }
+      "contextLimits": { "minContextLimit": 120000, "maxContextLimit": 180000 }
+    }
   }
 }
 ```
 
-选择优先级：会话命令 `/dcp-role <name>` > CLI `--dcp-role <name>` > 环境变量 `PI_DCP_ROLE` > `PI_ROLE` > `modelRoles[provider/modelId]` > 顶层 `role`。例如 `pi --dcp-role worker` 或 `PI_DCP_ROLE=worker pi`。不带参数的 `/dcp-role` 查看当前角色和可选角色；`/dcp-role reset` 或 `/dcp-role default` 清除会话覆盖，恢复正常优先级。未知角色会发出警告并使用顶层配置。状态栏显示当前角色 `DCP [role]`。
+没有默认角色、运行时角色命令、CLI 参数或环境变量。未映射的模型直接使用全局配置（含原有的按模型阈值覆写）。已映射模型的角色阈值优先于对应的旧按模型阈值，支持相同的 token 数或百分比字符串。角色未填写的字段继承全局策略，包括三种提醒文案（也可在顶层 `prompts.pressure` 配置）。未知角色在加载配置时告警并回退全局。
 
-`modelRoles` 使用精确的 `provider/modelId` 键映射角色名；全局及可信项目配置按键合并，项目可用 `null` 移除继承的映射。未映射模型使用默认角色（如有）。会话启动时读取当前模型，切换模型时重新选择角色并清空压力水位。CLI、环境变量和会话命令的显式角色覆盖优先于模型映射。
-
-全局及可信项目的同名角色按字段合并。角色可覆盖 `enabled`、`disabledModels`（替换列表）、`contextLimits`（模型阈值按模型键合并）、`prompts.injectSystemPrompt` 和 `prompts.pressure`。`pressurePrompt` 是 `prompts.pressure` 的简写，同一配置层中简写优先。可分别指定 `softAction`、`iterationAction`（缺省时继承 soft 文案）和 `ceilingAction`；预算与 ID 空间快照保持不变。顶层 `prompts.pressure` 提供默认文案。
-
-`contextLimits.nudgeMode` 默认 `full`（原行为）；`ceiling-only` 只保留触及 ceiling 的 critical 提醒及原有净收益门槛，不触发 soft 或 iteration 提醒；`off` 禁用所有压力提醒，但仍可手动调用 compress。非 full 模式允许两个步长同时关闭。切换角色会清空压力水位基线，会话覆盖不会继承到新会话。
+全局及可信项目的角色按字段合并，模型映射按键合并（项目级 `null` 可移除继承的绑定）。配置在会话启动时加载，角色只由当前模型静态查表决定。
 
 ## 使用的钩子
 

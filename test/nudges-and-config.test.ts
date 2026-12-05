@@ -9,8 +9,7 @@ import {
   DEFAULT_PI_DCP_CONFIG,
   isDcpEnabledForModel,
   loadPiDcpConfigWithWarnings,
-  resolveEffectiveConfig,
-  resolveRoleName,
+  resolveModelPolicy,
 } from "../src/config.ts";
 import piDcpExtension from "../src/index.ts";
 import {
@@ -22,7 +21,7 @@ import {
 } from "../src/nudges.ts";
 import { projectContextMessages } from "../src/projector.ts";
 import { stripAssistantMessageEcho } from "../src/strip.ts";
-import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
+import { DCP_SYSTEM_PROMPT, DEFAULT_PRESSURE_PROMPTS, formatPressureNudge } from "../src/prompts.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
 
@@ -805,259 +804,85 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   });
 });
 
-describe("role-based context thresholds & pressure prompt strategies", () => {
-  it("resolves role name with precedence runtime > flag > PI_DCP_ROLE > PI_ROLE > config", () => {
-    expect(
-      resolveRoleName({
-        runtimeRole: "reviewer",
-        flagRole: "worker",
-        env: { PI_DCP_ROLE: "orchestrator", PI_ROLE: "planner" },
-        configRole: "default-role",
-      })
-    ).toBe("reviewer");
-
-    expect(
-      resolveRoleName({
-        flagRole: "worker",
-        env: { PI_DCP_ROLE: "orchestrator", PI_ROLE: "planner" },
-        configRole: "default-role",
-      })
-    ).toBe("worker");
-
-    expect(
-      resolveRoleName({
-        env: { PI_DCP_ROLE: "orchestrator", PI_ROLE: "planner" },
-        configRole: "default-role",
-      })
-    ).toBe("orchestrator");
-
-    expect(
-      resolveRoleName({
-        env: { PI_ROLE: "planner" },
-        configRole: "default-role",
-      })
-    ).toBe("planner");
-
-    expect(resolveRoleName({ configRole: "default-role" })).toBe("default-role");
-    expect(resolveRoleName({})).toBeUndefined();
-  });
-
-  it("deep-merges roles across global/project files and shallow-merges model limits", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-roles-"));
-    try {
-      const globalPath = path.join(tmpDir, "global.json");
-      const projectPath = path.join(tmpDir, "project.json");
-
-      fs.writeFileSync(
-        globalPath,
-        JSON.stringify({
-          contextLimits: {
-            minContextLimit: 100_000,
-            maxContextLimit: 200_000,
-            modelMaxLimits: {
-              "openai/gpt-5": 180_000,
-              "anthropic/claude-sonnet": 220_000,
-            },
-          },
-          roles: {
-            orchestrator: {
-              contextLimits: {
-                minContextLimit: 80_000,
-                maxContextLimit: 150_000,
-                modelMaxLimits: { "anthropic/claude-sonnet": 160_000 },
-                nudgeForce: "strong",
-              },
-              pressurePrompt: {
-                softAction: "Orchestrator soft directive.",
-              },
-            },
-          },
-        })
-      );
-
-      fs.writeFileSync(
-        projectPath,
-        JSON.stringify({
-          role: "orchestrator",
-          roles: {
-            orchestrator: {
-              contextLimits: {
-                iterationNudgeThreshold: 6,
-              },
-              pressurePrompt: {
-                ceilingAction: "Orchestrator ceiling directive.",
-              },
-            },
-          },
-        })
-      );
-
-      const loaded = loadPiDcpConfigWithWarnings({
-        globalConfigPath: globalPath,
-        projectConfigPath: projectPath,
-        projectTrusted: true,
-      });
-      expect(loaded.warnings).toEqual([]);
-      expect(loaded.config.role).toBe("orchestrator");
-
-      const effective = resolveEffectiveConfig(loaded.config, loaded.config.role);
-      expect(effective.warnings).toEqual([]);
-      expect(effective.activeRole).toBe("orchestrator");
-      expect(effective.config.contextLimits.minContextLimit).toBe(80_000);
-      expect(effective.config.contextLimits.maxContextLimit).toBe(150_000);
-      expect(effective.config.contextLimits.iterationNudgeThreshold).toBe(6);
-      expect(effective.config.contextLimits.nudgeForce).toBe("strong");
-      // Global modelMaxLimits entry is preserved while role overrides the matching model
-      expect(effective.config.contextLimits.modelMaxLimits).toEqual({
-        "openai/gpt-5": 180_000,
-        "anthropic/claude-sonnet": 160_000,
-      });
-      expect(effective.config.prompts.pressure).toEqual({
-        softAction: "Orchestrator soft directive.",
-        ceilingAction: "Orchestrator ceiling directive.",
-      });
-
-      const unknown = resolveEffectiveConfig(loaded.config, "non-existent");
-      expect(unknown.activeRole).toBeUndefined();
-      expect(unknown.warnings).toHaveLength(1);
-      expect(unknown.warnings[0]).toContain("non-existent");
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it("enforces nudgeMode (ceiling-only / off) and injects role pressurePrompt overrides", () => {
-    const longText = "x".repeat(8_000);
-    const msgs: AgentMessage[] = [
-      userMsg(longText),
-      assistantMsg(longText),
-      userMsg("continue"),
-    ];
-    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries);
-
-    const base: PiDcpConfig = {
+describe("static model role policies", () => {
+  it("resolves complete policies only for explicitly mapped provider/model keys", () => {
+    const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
-      roles: {
-        worker: {
-          contextLimits: {
-            minContextLimit: 100_000,
-            maxContextLimit: 180_000,
-            nudgeMode: "ceiling-only",
-            nudgeStepPercent: null,
-            nudgeStepTokens: null,
-          },
-          pressurePrompt: {
-            ceilingAction: "Worker ceiling reached: compress finished steps now.",
-          },
-        },
-        silent: {
-          contextLimits: { nudgeMode: "off" },
-        },
+      modelRoles: { "a/model": "worker", "b/model": "worker", "a/unknown": "missing" },
+      roles: { worker: {
+        contextLimits: { minContextLimit: 60_000, maxContextLimit: "70%" },
+        prompts: { pressure: { softAction: "worker soft" } },
+      } },
+      contextLimits: { ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+        modelMinLimits: { "a/model": 90_000, "a/other": 80_000 },
       },
     };
-
-    const workerEff = resolveEffectiveConfig(base, "worker");
-    // Disabling both soft steps does not warn under ceiling-only mode
-    expect(workerEff.warnings).toEqual([]);
-
-    const tracker = new DcpNudgeTracker();
-    // Above soft target (120k >= 100k) but below ceiling (180k) -> suppressed in ceiling-only mode
-    const softEval = evaluateContextPressure(
-      workerEff.config.contextLimits,
-      state,
-      { tokens: 120_000, contextWindow: 1_000_000, percent: 12 },
-      tracker,
-      20
-    );
-    expect(softEval.triggerKind).toBe("none");
-
-    // Above ceiling (185k >= 180k) -> fires with custom worker ceilingAction
-    const projected = projectContextMessages(msgs, state, workerEff.config, {
-      contextUsage: { tokens: 185_000, contextWindow: 1_000_000, percent: 18.5 },
-      nudgeTracker: tracker,
-    });
-    const tailText = textOf(projected[projected.length - 1]);
-    expect(tailText).toContain("<dcp-system-reminder>");
-    expect(tailText).toContain("Worker ceiling reached: compress finished steps now.");
-
-    // nudgeMode: "off" suppresses even above ceiling
-    const silentEff = resolveEffectiveConfig(base, "silent");
-    const silentEval = evaluateContextPressure(
-      silentEff.config.contextLimits,
-      state,
-      { tokens: 250_000, contextWindow: 1_000_000, percent: 25 },
-      new DcpNudgeTracker(),
-      20
-    );
-    expect(silentEval.triggerKind).toBe("none");
+    const usage = { tokens: 100_000, contextWindow: 200_000, percent: 50 };
+    const worker = resolveModelPolicy(config, "a/model");
+    expect(resolveContextLimits(worker.contextLimits, usage, "a/model")).toEqual({ min: 60_000, max: 140_000 });
+    expect(worker.prompts.pressure).toEqual({ ...DEFAULT_PRESSURE_PROMPTS, softAction: "worker soft" });
+    expect(resolveModelPolicy(config, "b/model").prompts.pressure).toEqual(worker.prompts.pressure);
+    expect(resolveModelPolicy(config, "c/model")).toBe(config);
+    expect(resolveModelPolicy(config, "a/unknown")).toBe(config);
+    expect(resolveModelPolicy(config)).toBe(config);
+    expect(resolveContextLimits(config.contextLimits, usage, "a/other").min).toBe(80_000);
+    expect(config.contextLimits.modelMinLimits["a/model"]).toBe(90_000);
+    expect(resolveModelPolicy(config, "constructor")).toBe(config);
   });
 
-  it("selects model roles before the default and after explicit overrides", () => {
-    const modelRoles = { "provider/a": "worker", "provider/b": "reviewer" };
-    const opts = { modelKey: "provider/a", modelRoles, configRole: "fallback" };
-    expect(resolveRoleName(opts)).toBe("worker");
-    expect(resolveRoleName({ ...opts, modelKey: "provider/b" })).toBe("reviewer");
-    expect(resolveRoleName({ ...opts, modelKey: "provider/c" })).toBe("fallback");
-    expect(resolveRoleName({ ...opts, modelKey: undefined })).toBe("fallback");
-    expect(resolveRoleName({ ...opts, env: { PI_ROLE: "env" } })).toBe("env");
-    expect(resolveRoleName({ ...opts, flagRole: "flag" })).toBe("flag");
-    expect(resolveRoleName({ ...opts, runtimeRole: "runtime" })).toBe("runtime");
-  });
-
-  it("merges model role assignments by key, honors removals and project trust", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-model-roles-"));
+  it("merges global and trusted project policies without introducing a default role", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-model-policy-"));
     try {
-      const globalConfigPath = path.join(tmpDir, "global.json");
-      const projectConfigPath = path.join(tmpDir, "project.json");
+      const globalConfigPath = path.join(dir, "global.json");
+      const projectConfigPath = path.join(dir, "project.json");
       fs.writeFileSync(globalConfigPath, JSON.stringify({
-        modelRoles: { "provider/a": "worker", "provider/b": "worker", "provider/c": "reviewer" },
+        modelRoles: { "a/model": "worker", "b/model": "worker" },
+        prompts: { pressure: { iterationAction: "global iteration" } },
+        roles: { worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: 140_000 },
+          prompts: { pressure: { softAction: "global role soft" } } } },
       }));
       fs.writeFileSync(projectConfigPath, JSON.stringify({
-        modelRoles: { "provider/a": "reviewer", "provider/b": null, "provider/c": 42, "provider/d": "worker" },
+        role: "worker",
+        modelRoles: { "b/model": null, "c/model": "missing" },
+        roles: { worker: { contextLimits: { maxContextLimit: 150_000 },
+          prompts: { pressure: { softAction: "project role soft" } } } },
       }));
-      const { config } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
-      expect(config.modelRoles).toEqual({ "provider/a": "reviewer", "provider/c": "reviewer", "provider/d": "worker" });
+      const loaded = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      expect(loaded.warnings).toHaveLength(1);
+      expect(loaded.warnings[0]).toContain("c/model");
+      const policy = resolveModelPolicy(loaded.config, "a/model");
+      expect(policy.contextLimits.modelMinLimits["a/model"]).toBe(60_000);
+      expect(policy.contextLimits.modelMaxLimits["a/model"]).toBe(150_000);
+      expect(policy.prompts.pressure).toEqual({ ...DEFAULT_PRESSURE_PROMPTS,
+        softAction: "project role soft", iterationAction: "global iteration" });
+      expect(resolveModelPolicy(loaded.config, "b/model")).toBe(loaded.config);
+      expect(resolveModelPolicy(loaded.config, "unmapped/model")).toBe(loaded.config);
       const untrusted = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath, projectTrusted: false });
-      expect(untrusted.config.modelRoles).toEqual({ "provider/a": "worker", "provider/b": "worker", "provider/c": "reviewer" });
+      expect(resolveModelPolicy(untrusted.config, "b/model").prompts.pressure.softAction).toBe("global role soft");
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("normalizes pressure aliases per layer, ignores invalid role values, and resolves own role names only", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-role-alias-"));
-    try {
-      const globalConfigPath = path.join(tmpDir, "global.json");
-      const projectConfigPath = path.join(tmpDir, "project.json");
-      fs.writeFileSync(globalConfigPath, JSON.stringify({
-        contextLimits: { minCompressibleTokens: 9000 },
-        roles: {
-          worker: { pressurePrompt: { softAction: "global", ceilingAction: "ceiling" } },
-        },
-      }));
-      fs.writeFileSync(projectConfigPath, JSON.stringify({
-        roles: {
-          worker: {
-            prompts: { pressure: { softAction: "project" } },
-            contextLimits: { minCompressibleTokens: "invalid" },
-          },
-          ["__proto__"]: { enabled: false },
-        },
-      }));
-      const { config } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
-      const effective = resolveEffectiveConfig(config, "worker");
-      expect(effective.config.prompts.pressure).toEqual({ softAction: "project", ceilingAction: "ceiling" });
-      expect(effective.config.contextLimits.minCompressibleTokens).toBe(9000);
-      expect(resolveEffectiveConfig(config, "__proto__").config.enabled).toBe(false);
-      expect(resolveEffectiveConfig(config, "constructor").warnings).toHaveLength(1);
-      expect(resolveEffectiveConfig(DEFAULT_PI_DCP_CONFIG, "toString").activeRole).toBeUndefined();
-      const untrusted = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath, projectTrusted: false });
-      expect(resolveEffectiveConfig(untrusted.config, "worker").config.prompts.pressure.softAction).toBe("global");
-      expect(resolveEffectiveConfig(untrusted.config, "__proto__").warnings).toHaveLength(1);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+  it("uses role thresholds and all three action texts without changing trigger semantics", () => {
+    const pressure = { softAction: "role soft", iterationAction: "role iteration", ceilingAction: "role ceiling" };
+    for (const [triggerKind, action] of [["soft", pressure.softAction], ["iteration", pressure.iterationAction], ["critical", pressure.ceilingAction]] as const) {
+      expect(formatPressureNudge({ triggerKind, rawTokens: 120_000, softTarget: 60_000,
+        ceiling: 100_000, idSpaceSnapshot: "snapshot", pressure })).toContain(action);
     }
+    const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
+    const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
+    const config: PiDcpConfig = {
+      ...DEFAULT_PI_DCP_CONFIG,
+      modelRoles: { "a/model": "worker" },
+      roles: { worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: 100_000 },
+        prompts: { pressure } } },
+    };
+    const contextUsage = { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
+    const mapped = projectContextMessages(messages, state, config, { contextUsage, modelKey: "a/model", nudgeTracker: new DcpNudgeTracker() });
+    expect(textOf(mapped[mapped.length - 1])).toContain("role ceiling");
+    const unmapped = projectContextMessages(messages, state, config, { contextUsage, modelKey: "b/model", nudgeTracker: new DcpNudgeTracker() });
+    expect(unmapped.map(textOf).join("\n")).not.toContain("role ceiling");
+    expect(unmapped.map(textOf).join("\n")).toContain(DEFAULT_PRESSURE_PROMPTS.softAction);
   });
-
 });

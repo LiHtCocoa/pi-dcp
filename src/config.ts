@@ -2,13 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { estimateTokensFromChars } from "./tokens.ts";
-import type {
-  ContextLimitValue,
-  DcpRoleOverride,
-  NudgeMode,
-  PiDcpConfig,
-  PressurePromptOverrides,
-} from "./types.ts";
+import { DEFAULT_PRESSURE_PROMPTS } from "./prompts.ts";
+import type { ContextLimitValue, DcpRolePolicy, PiDcpConfig, PressurePromptPolicy } from "./types.ts";
 
 /** Tools always excluded from passive pruning to prevent recursive or destructive pruning. */
 export const BASE_PROTECTED_TOOLS = ["compress"] as const;
@@ -16,7 +11,6 @@ export const BASE_PROTECTED_TOOLS = ["compress"] as const;
 export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   enabled: true,
   disabledModels: [],
-  role: undefined,
   modelRoles: {},
   roles: {},
   passivePruning: {
@@ -30,7 +24,6 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   },
   contextLimits: {
     enabled: true,
-    nudgeMode: "full",
     minContextLimit: 100_000,
     maxContextLimit: 200_000,
     minContextPercent: 50,
@@ -48,7 +41,7 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   },
   prompts: {
     injectSystemPrompt: true,
-    pressure: {},
+    pressure: { ...DEFAULT_PRESSURE_PROMPTS },
   },
   recall: {
     maxInlineChars: 20_000,
@@ -161,210 +154,6 @@ function asNudgeForce(val: unknown, fallback: "soft" | "strong"): "soft" | "stro
   return val === "soft" || val === "strong" ? val : fallback;
 }
 
-function asNudgeMode(val: unknown, fallback: NudgeMode): NudgeMode {
-  return val === "full" || val === "ceiling-only" || val === "off" ? val : fallback;
-}
-
-function asNonEmptyString(val: unknown): string | undefined {
-  if (typeof val !== "string") return undefined;
-  const trimmed = val.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function asPressurePromptOverrides(
-  val: unknown,
-  base: PressurePromptOverrides = {}
-): PressurePromptOverrides {
-  const result: PressurePromptOverrides = { ...base };
-  if (!val || typeof val !== "object" || Array.isArray(val)) return result;
-  const obj = val as Record<string, unknown>;
-  const softAction = asNonEmptyString(obj.softAction);
-  const iterationAction = asNonEmptyString(obj.iterationAction);
-  const ceilingAction = asNonEmptyString(obj.ceilingAction);
-  if (softAction !== undefined) result.softAction = softAction;
-  if (iterationAction !== undefined) result.iterationAction = iterationAction;
-  if (ceilingAction !== undefined) result.ceilingAction = ceilingAction;
-  return result;
-}
-
-function parsePartialContextLimits(
-  raw: Record<string, unknown>,
-  base: Partial<PiDcpConfig["contextLimits"]> = {}
-): Partial<PiDcpConfig["contextLimits"]> {
-  const next: Partial<PiDcpConfig["contextLimits"]> = {
-    ...base,
-    ...(base.modelMinLimits ? { modelMinLimits: { ...base.modelMinLimits } } : {}),
-    ...(base.modelMaxLimits ? { modelMaxLimits: { ...base.modelMaxLimits } } : {}),
-  };
-
-  if (typeof raw.enabled === "boolean") next.enabled = raw.enabled;
-  if (raw.nudgeMode === "full" || raw.nudgeMode === "ceiling-only" || raw.nudgeMode === "off") {
-    next.nudgeMode = raw.nudgeMode;
-  }
-  if (isValidContextLimit(raw.minContextLimit)) {
-    next.minContextLimit =
-      typeof raw.minContextLimit === "number"
-        ? Math.floor(raw.minContextLimit)
-        : raw.minContextLimit.trim();
-  }
-  if (isValidContextLimit(raw.maxContextLimit)) {
-    next.maxContextLimit =
-      typeof raw.maxContextLimit === "number"
-        ? Math.floor(raw.maxContextLimit)
-        : raw.maxContextLimit.trim();
-  }
-  if (typeof raw.minContextPercent === "number" && Number.isFinite(raw.minContextPercent) && raw.minContextPercent > 0 && raw.minContextPercent <= 100) {
-    next.minContextPercent = raw.minContextPercent;
-  }
-  if (typeof raw.maxContextPercent === "number" && Number.isFinite(raw.maxContextPercent) && raw.maxContextPercent > 0 && raw.maxContextPercent <= 100) {
-    next.maxContextPercent = raw.maxContextPercent;
-  }
-  if (raw.modelMinLimits && typeof raw.modelMinLimits === "object" && !Array.isArray(raw.modelMinLimits)) {
-    next.modelMinLimits = asModelLimitMap(raw.modelMinLimits, next.modelMinLimits ?? {});
-  }
-  if (raw.modelMaxLimits && typeof raw.modelMaxLimits === "object" && !Array.isArray(raw.modelMaxLimits)) {
-    next.modelMaxLimits = asModelLimitMap(raw.modelMaxLimits, next.modelMaxLimits ?? {});
-  }
-  if (raw.nudgeStepPercent !== undefined) {
-    const parsed = asOptionalStep(raw.nudgeStepPercent, next.nudgeStepPercent ?? null, false);
-    if (raw.nudgeStepPercent === null || (typeof raw.nudgeStepPercent === "number" && Number.isFinite(raw.nudgeStepPercent))) {
-      next.nudgeStepPercent = parsed;
-    }
-  }
-  if (raw.nudgeStepTokens !== undefined) {
-    const parsed = asOptionalStep(raw.nudgeStepTokens, next.nudgeStepTokens ?? null, true);
-    if (raw.nudgeStepTokens === null || (typeof raw.nudgeStepTokens === "number" && Number.isFinite(raw.nudgeStepTokens))) {
-      next.nudgeStepTokens = parsed;
-    }
-  }
-  // Invalid role values inherit the effective base, not the built-in default.
-  if (raw.minCompressibleTokens !== undefined) {
-    if (typeof raw.minCompressibleTokens === "number" && Number.isFinite(raw.minCompressibleTokens) && raw.minCompressibleTokens >= 0) {
-      next.minCompressibleTokens = Math.floor(raw.minCompressibleTokens);
-    }
-  } else if (typeof raw.minCompressibleChars === "number" && Number.isFinite(raw.minCompressibleChars)) {
-    next.minCompressibleTokens = raw.minCompressibleChars <= 0 ? 0 : estimateTokensFromChars(raw.minCompressibleChars);
-  }
-  if (typeof raw.iterationNudgeThreshold === "number" && Number.isFinite(raw.iterationNudgeThreshold) && raw.iterationNudgeThreshold >= 1) {
-    next.iterationNudgeThreshold = Math.floor(raw.iterationNudgeThreshold);
-  }
-  if (raw.nudgeForce === "soft" || raw.nudgeForce === "strong") {
-    next.nudgeForce = raw.nudgeForce;
-  }
-  if (typeof raw.summaryBuffer === "boolean") {
-    next.summaryBuffer = raw.summaryBuffer;
-  }
-
-  return next;
-}
-
-function mergeRoleOverride(
-  base: DcpRoleOverride | undefined,
-  raw: Record<string, unknown>
-): DcpRoleOverride {
-  const next: DcpRoleOverride = {
-    ...(base ? { ...base } : {}),
-  };
-
-  if (typeof raw.enabled === "boolean") {
-    next.enabled = raw.enabled;
-  }
-  if (Array.isArray(raw.disabledModels)) {
-    next.disabledModels = asStringArray(raw.disabledModels, next.disabledModels ?? []);
-  }
-  if (raw.contextLimits && typeof raw.contextLimits === "object" && !Array.isArray(raw.contextLimits)) {
-    next.contextLimits = parsePartialContextLimits(
-      raw.contextLimits as Record<string, unknown>,
-      next.contextLimits
-    );
-  }
-
-  // Normalize both spellings at each layer: the project layer must win even
-  // when it uses a different spelling from the global layer.
-  let pressure: PressurePromptOverrides = {
-    ...(base?.prompts?.pressure ?? {}),
-    ...(base?.pressurePrompt ?? {}),
-  };
-  let injectSystemPrompt = base?.prompts?.injectSystemPrompt;
-  if (raw.prompts && typeof raw.prompts === "object" && !Array.isArray(raw.prompts)) {
-    const pr = raw.prompts as Record<string, unknown>;
-    if (typeof pr.injectSystemPrompt === "boolean") injectSystemPrompt = pr.injectSystemPrompt;
-    pressure = asPressurePromptOverrides(pr.pressure, pressure);
-  }
-  pressure = asPressurePromptOverrides(raw.pressurePrompt, pressure);
-  delete next.pressurePrompt;
-  if (injectSystemPrompt !== undefined || Object.keys(pressure).length > 0) {
-    next.prompts = {
-      ...(injectSystemPrompt !== undefined ? { injectSystemPrompt } : {}),
-      ...(Object.keys(pressure).length > 0 ? { pressure } : {}),
-    };
-  }
-
-  return next;
-}
-
-/** Merge exact model assignments; null explicitly removes an inherited mapping. */
-function asModelRolesMap(val: unknown, base: Record<string, string>): Record<string, string> {
-  const result: Record<string, string> = Object.assign(Object.create(null), base);
-  if (!val || typeof val !== "object" || Array.isArray(val)) return result;
-  for (const [key, entry] of Object.entries(val)) {
-    const modelKey = key.trim();
-    if (!/^[^/\s]+\/\S+$/.test(modelKey)) continue;
-    if (entry === null) {
-      delete result[modelKey];
-    } else {
-      const role = asNonEmptyString(entry);
-      if (role) result[modelKey] = role;
-    }
-  }
-  return result;
-}
-
-function asRolesMap(
-  val: unknown,
-  base: Record<string, DcpRoleOverride>
-): Record<string, DcpRoleOverride> {
-  const result: Record<string, DcpRoleOverride> = Object.create(null);
-  for (const [roleName, entry] of Object.entries(base)) {
-    result[roleName] = {
-      ...entry,
-      ...(entry.disabledModels ? { disabledModels: [...entry.disabledModels] } : {}),
-      ...(entry.contextLimits
-        ? {
-            contextLimits: {
-              ...entry.contextLimits,
-              ...(entry.contextLimits.modelMinLimits
-                ? { modelMinLimits: { ...entry.contextLimits.modelMinLimits } }
-                : {}),
-              ...(entry.contextLimits.modelMaxLimits
-                ? { modelMaxLimits: { ...entry.contextLimits.modelMaxLimits } }
-                : {}),
-            },
-          }
-        : {}),
-      ...(entry.prompts
-        ? {
-            prompts: {
-              ...entry.prompts,
-              ...(entry.prompts.pressure ? { pressure: { ...entry.prompts.pressure } } : {}),
-            },
-          }
-        : {}),
-      ...(entry.pressurePrompt ? { pressurePrompt: { ...entry.pressurePrompt } } : {}),
-    };
-  }
-
-  if (!val || typeof val !== "object" || Array.isArray(val)) return result;
-  for (const [rawName, entryVal] of Object.entries(val as Record<string, unknown>)) {
-    const roleName = rawName.trim();
-    if (!roleName || !entryVal || typeof entryVal !== "object" || Array.isArray(entryVal)) {
-      continue;
-    }
-    result[roleName] = mergeRoleOverride(result[roleName], entryVal as Record<string, unknown>);
-  }
-  return result;
-}
-
 /**
  * Resolves the net-yield gate in tokens. `minCompressibleTokens` wins; when it is absent, a
  * legacy `minCompressibleChars` value is converted so older config files keep the same intent
@@ -382,6 +171,86 @@ function resolveMinCompressibleTokens(
     return estimateTokensFromChars(layer.minCompressibleChars);
   }
   return fallback;
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function mergePressure<T extends Partial<PressurePromptPolicy>>(base: T, value: unknown): T {
+  const result = { ...base };
+  const raw = asObject(value);
+  for (const key of ["softAction", "iterationAction", "ceilingAction"] as const) {
+    const action = raw[key];
+    if (typeof action === "string" && action.trim()) {
+      result[key] = action.trim();
+    }
+  }
+  return result;
+}
+
+function mergeModelRoles(base: Record<string, string>, value: unknown): Record<string, string> {
+  const result: Record<string, string> = Object.assign(Object.create(null), base);
+  for (const [key, role] of Object.entries(asObject(value))) {
+    if (!/^[^/\s]+\/\S+$/.test(key)) continue;
+    if (role === null) delete result[key];
+    else if (typeof role === "string" && role.trim()) result[key] = role.trim();
+  }
+  return result;
+}
+
+function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown): Record<string, DcpRolePolicy> {
+  const result: Record<string, DcpRolePolicy> = Object.assign(Object.create(null), base);
+  for (const [name, entry] of Object.entries(asObject(value))) {
+    if (!name.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const raw = asObject(entry);
+    const previous = result[name];
+    const limits = { ...previous?.contextLimits };
+    const incoming = asObject(raw.contextLimits);
+    for (const key of ["minContextLimit", "maxContextLimit"] as const) {
+      const limit = incoming[key];
+      if (isValidContextLimit(limit)) limits[key] = typeof limit === "number" ? Math.floor(limit) : limit.trim();
+    }
+    result[name] = {
+      contextLimits: limits,
+      prompts: {
+        pressure: mergePressure(previous?.prompts?.pressure ?? {}, asObject(raw.prompts).pressure),
+      },
+    };
+  }
+  return result;
+}
+
+/**
+ * Resolve the static pressure policy for a model. Only explicitly mapped models
+ * receive a role; unknown roles and unmapped models retain the base configuration.
+ * Role limits use the existing per-model threshold resolution path.
+ */
+export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDcpConfig {
+  if (!modelKey || !Object.hasOwn(config.modelRoles, modelKey)) return config;
+  const name = config.modelRoles[modelKey];
+  if (!Object.hasOwn(config.roles, name)) return config;
+  const role = config.roles[name];
+  const min = role.contextLimits?.minContextLimit;
+  const max = role.contextLimits?.maxContextLimit;
+  return {
+    ...config,
+    contextLimits: {
+      ...config.contextLimits,
+      modelMinLimits: min === undefined ? config.contextLimits.modelMinLimits : {
+        ...config.contextLimits.modelMinLimits, [modelKey]: min,
+      },
+      modelMaxLimits: max === undefined ? config.contextLimits.modelMaxLimits : {
+        ...config.contextLimits.modelMaxLimits, [modelKey]: max,
+      },
+    },
+    prompts: {
+      ...config.prompts,
+      pressure: { ...config.prompts.pressure, ...role.prompts?.pressure },
+    },
+  };
 }
 
 function mergeConfigLayer(
@@ -411,17 +280,11 @@ function mergeConfigLayer(
       ? (override.ui as Record<string, unknown>)
       : {};
 
-  const nextRole =
-    override.role === null
-      ? undefined
-      : (asNonEmptyString(override.role) ?? base.role);
-
   return {
     enabled: asBool(override.enabled, base.enabled),
     disabledModels: asStringArray(override.disabledModels, base.disabledModels),
-    role: nextRole,
-    modelRoles: asModelRolesMap(override.modelRoles, base.modelRoles),
-    roles: asRolesMap(override.roles, base.roles),
+    modelRoles: mergeModelRoles(base.modelRoles, override.modelRoles),
+    roles: mergeRoles(base.roles, override.roles),
     passivePruning: {
       enabled: asBool(pp.enabled, base.passivePruning.enabled),
       deduplicateTools: asBool(pp.deduplicateTools, base.passivePruning.deduplicateTools),
@@ -444,7 +307,6 @@ function mergeConfigLayer(
     },
     contextLimits: {
       enabled: asBool(cl.enabled, base.contextLimits.enabled),
-      nudgeMode: asNudgeMode(cl.nudgeMode, base.contextLimits.nudgeMode),
       minContextLimit: asContextLimit(cl.minContextLimit, base.contextLimits.minContextLimit),
       maxContextLimit: asContextLimit(cl.maxContextLimit, base.contextLimits.maxContextLimit),
       minContextPercent: asPercent(cl.minContextPercent, base.contextLimits.minContextPercent),
@@ -469,7 +331,7 @@ function mergeConfigLayer(
     },
     prompts: {
       injectSystemPrompt: asBool(pr.injectSystemPrompt, base.prompts.injectSystemPrompt),
-      pressure: asPressurePromptOverrides(pr.pressure, base.prompts.pressure),
+      pressure: mergePressure(base.prompts.pressure, pr.pressure),
     },
     recall: {
       maxInlineChars: asPositiveInt(rc.maxInlineChars, base.recall.maxInlineChars, 500),
@@ -488,148 +350,6 @@ function mergeConfigLayer(
       showStatusBar: asBool(ui.showStatusBar, base.ui.showStatusBar),
     },
   };
-}
-
-function validateContextLimits(
-  limits: PiDcpConfig["contextLimits"],
-  prefix: string,
-  warnings: string[]
-): void {
-  if (limits.maxContextPercent <= limits.minContextPercent) {
-    warnings.push(
-      `${prefix}.maxContextPercent (${limits.maxContextPercent}) must be greater than minContextPercent (${limits.minContextPercent}); reset to defaults.`
-    );
-    limits.maxContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.maxContextPercent;
-    limits.minContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.minContextPercent;
-  }
-
-  // A soft nudge can only re-trigger through a positive step; with both steps disabled it
-  // would fire once and never again, so fall back to the defaults instead.
-  if (limits.nudgeMode === "full") {
-    const hasPercentStep =
-      typeof limits.nudgeStepPercent === "number" && limits.nudgeStepPercent > 0;
-    const hasTokenStep =
-      typeof limits.nudgeStepTokens === "number" && limits.nudgeStepTokens > 0;
-    if (!hasPercentStep && !hasTokenStep) {
-      warnings.push(
-        `${prefix}.nudgeStepPercent and nudgeStepTokens are both disabled; soft nudges would never re-trigger. Reset to defaults (10% / 25000 tokens).`
-      );
-      limits.nudgeStepPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepPercent;
-      limits.nudgeStepTokens = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepTokens;
-    }
-  }
-}
-
-export interface ResolveRoleOptions {
-  /** Highest priority: explicit runtime override (e.g. `/dcp-role <name>`). */
-  runtimeRole?: string;
-  /** CLI flag value from `pi.getFlag("dcp-role")`. */
-  flagRole?: unknown;
-  /** Environment variables (reads `PI_DCP_ROLE`, then `PI_ROLE`). */
-  env?: NodeJS.ProcessEnv;
-  /** Active model key, in provider/modelId form. */
-  modelKey?: string;
-  modelRoles?: Readonly<Record<string, string>>;
-  /** Default role from `pi-dcp.json`. */
-  configRole?: string;
-}
-
-/**
- * Resolves the active role name with precedence:
- *   runtimeRole > CLI flag (--dcp-role) > env (PI_DCP_ROLE > PI_ROLE) > modelRoles[modelKey] > config.role
- */
-export function resolveRoleName(options: ResolveRoleOptions = {}): string | undefined {
-  const modelRole = options.modelKey && options.modelRoles && Object.hasOwn(options.modelRoles, options.modelKey)
-    ? options.modelRoles[options.modelKey]
-    : undefined;
-  return (
-    asNonEmptyString(options.runtimeRole) ??
-    asNonEmptyString(options.flagRole) ??
-    asNonEmptyString(options.env?.PI_DCP_ROLE) ??
-    asNonEmptyString(options.env?.PI_ROLE) ??
-    asNonEmptyString(modelRole) ??
-    asNonEmptyString(options.configRole)
-  );
-}
-
-export interface EffectivePiDcpConfig {
-  config: PiDcpConfig;
-  activeRole?: string;
-  warnings: string[];
-}
-
-/**
- * Applies a named role overlay from `base.roles` onto `base` and validates the resulting
- * thresholds. Unknown role names emit a non-fatal warning and fall back to `base`.
- */
-export function resolveEffectiveConfig(
-  base: PiDcpConfig,
-  role?: string
-): EffectivePiDcpConfig {
-  const normalizedRole = asNonEmptyString(role);
-  if (!normalizedRole) {
-    return { config: base, activeRole: undefined, warnings: [] };
-  }
-
-  const overlay = Object.hasOwn(base.roles, normalizedRole) ? base.roles[normalizedRole] : undefined;
-  if (!overlay) {
-    return {
-      config: base,
-      activeRole: undefined,
-      warnings: [`Unknown role "${normalizedRole}"; falling back to default configuration.`],
-    };
-  }
-
-  const clOverlay = overlay.contextLimits;
-  const mergedContextLimits: PiDcpConfig["contextLimits"] = {
-    ...base.contextLimits,
-    ...(clOverlay?.enabled !== undefined ? { enabled: clOverlay.enabled } : {}),
-    ...(clOverlay?.nudgeMode !== undefined ? { nudgeMode: clOverlay.nudgeMode } : {}),
-    ...(clOverlay?.minContextLimit !== undefined ? { minContextLimit: clOverlay.minContextLimit } : {}),
-    ...(clOverlay?.maxContextLimit !== undefined ? { maxContextLimit: clOverlay.maxContextLimit } : {}),
-    ...(clOverlay?.minContextPercent !== undefined ? { minContextPercent: clOverlay.minContextPercent } : {}),
-    ...(clOverlay?.maxContextPercent !== undefined ? { maxContextPercent: clOverlay.maxContextPercent } : {}),
-    modelMinLimits: {
-      ...base.contextLimits.modelMinLimits,
-      ...(clOverlay?.modelMinLimits ?? {}),
-    },
-    modelMaxLimits: {
-      ...base.contextLimits.modelMaxLimits,
-      ...(clOverlay?.modelMaxLimits ?? {}),
-    },
-    ...(clOverlay?.nudgeStepPercent !== undefined ? { nudgeStepPercent: clOverlay.nudgeStepPercent } : {}),
-    ...(clOverlay?.nudgeStepTokens !== undefined ? { nudgeStepTokens: clOverlay.nudgeStepTokens } : {}),
-    ...(clOverlay?.minCompressibleTokens !== undefined
-      ? { minCompressibleTokens: clOverlay.minCompressibleTokens }
-      : {}),
-    ...(clOverlay?.iterationNudgeThreshold !== undefined
-      ? { iterationNudgeThreshold: clOverlay.iterationNudgeThreshold }
-      : {}),
-    ...(clOverlay?.nudgeForce !== undefined ? { nudgeForce: clOverlay.nudgeForce } : {}),
-    ...(clOverlay?.summaryBuffer !== undefined ? { summaryBuffer: clOverlay.summaryBuffer } : {}),
-  };
-
-  const mergedPressure: PressurePromptOverrides = {
-    ...base.prompts.pressure,
-    ...(overlay.prompts?.pressure ?? {}),
-    ...(overlay.pressurePrompt ?? {}),
-  };
-
-  const merged: PiDcpConfig = {
-    ...base,
-    enabled: overlay.enabled ?? base.enabled,
-    disabledModels: overlay.disabledModels ? [...overlay.disabledModels] : [...base.disabledModels],
-    contextLimits: mergedContextLimits,
-    prompts: {
-      injectSystemPrompt: overlay.prompts?.injectSystemPrompt ?? base.prompts.injectSystemPrompt,
-      pressure: mergedPressure,
-    },
-  };
-
-  const warnings: string[] = [];
-  validateContextLimits(merged.contextLimits, `roles.${normalizedRole}.contextLimits`, warnings);
-
-  return { config: merged, activeRole: normalizedRole, warnings };
 }
 
 export interface LoadConfigOptions {
@@ -669,7 +389,33 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
     config = mergeConfigLayer(config, projectLayer.value);
   }
 
-  validateContextLimits(config.contextLimits, "contextLimits", warnings);
+  if (config.contextLimits.maxContextPercent <= config.contextLimits.minContextPercent) {
+    warnings.push(
+      `contextLimits.maxContextPercent (${config.contextLimits.maxContextPercent}) must be greater than minContextPercent (${config.contextLimits.minContextPercent}); reset to defaults.`
+    );
+    config.contextLimits.maxContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.maxContextPercent;
+    config.contextLimits.minContextPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.minContextPercent;
+  }
+
+  // A soft nudge can only re-trigger through a positive step; with both steps disabled it
+  // would fire once and never again, so fall back to the defaults instead.
+  const hasPercentStep =
+    typeof config.contextLimits.nudgeStepPercent === "number" && config.contextLimits.nudgeStepPercent > 0;
+  const hasTokenStep =
+    typeof config.contextLimits.nudgeStepTokens === "number" && config.contextLimits.nudgeStepTokens > 0;
+  if (!hasPercentStep && !hasTokenStep) {
+    warnings.push(
+      "contextLimits.nudgeStepPercent and nudgeStepTokens are both disabled; soft nudges would never re-trigger. Reset to defaults (10% / 25000 tokens)."
+    );
+    config.contextLimits.nudgeStepPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepPercent;
+    config.contextLimits.nudgeStepTokens = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepTokens;
+  }
+
+  for (const [modelKey, role] of Object.entries(config.modelRoles)) {
+    if (!Object.hasOwn(config.roles, role)) {
+      warnings.push(`modelRoles[${modelKey}] references unknown role "${role}"; using global configuration.`);
+    }
+  }
 
   return { config, warnings };
 }

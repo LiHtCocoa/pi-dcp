@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { resolveModelPolicy } from "./config.ts";
 import {
   computeIdSpaceMetrics,
   renderIdSpaceSnapshot,
@@ -277,7 +278,7 @@ export function evaluateContextPressure(
     gatedByLowYield: false,
   };
 
-  if (!limits.enabled || limits.nudgeMode === "off" || !contextUsage || contextUsage.tokens == null) {
+  if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
     return base;
   }
 
@@ -318,10 +319,6 @@ export function evaluateContextPressure(
 
   if (overMaxLimit) {
     return { ...resolved, level: "critical", triggerKind: "critical" };
-  }
-
-  if (limits.nudgeMode === "ceiling-only") {
-    return resolved;
   }
 
   const stepPercent = typeof limits.nudgeStepPercent === "number" ? limits.nudgeStepPercent : 0;
@@ -455,8 +452,9 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   contextUsage: DcpContextUsage | undefined,
   modelKey?: string
 ): T[] {
-  const limits = config.contextLimits;
-  if (!limits.enabled || limits.nudgeMode === "off" || !contextUsage || items.length === 0) {
+  const policy = resolveModelPolicy(config, modelKey);
+  const limits = policy.contextLimits;
+  if (!limits.enabled || !contextUsage || items.length === 0) {
     return items;
   }
 
@@ -518,11 +516,11 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
     softTarget: evaluation.resolvedMin ?? 0,
     ceiling: evaluation.resolvedMax ?? evaluation.contextWindow,
     assistantSteps,
+    pressure: policy.prompts.pressure,
     idSpaceSnapshot: renderIdSpaceSnapshot(state, {
       includePriority: true,
       heading: "--- Current ID Space ---",
     }),
-    promptOverrides: config.prompts.pressure,
   });
 
   tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
