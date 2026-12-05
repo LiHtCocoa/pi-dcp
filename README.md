@@ -143,6 +143,7 @@ Defaults:
 {
   "enabled": true,
   "disabledModels": [],
+  "modelRoles": {},
   "roles": {},
   "passivePruning": {
     "enabled": false,
@@ -293,6 +294,10 @@ Use a role to select different context thresholds and pressure actions for diffe
 ```json
 {
   "role": "orchestrator",
+  "modelRoles": {
+    "openai/gpt-5": "orchestrator",
+    "anthropic/claude-sonnet": "worker"
+  },
   "roles": {
     "orchestrator": {
       "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 }
@@ -312,7 +317,9 @@ Use a role to select different context thresholds and pressure actions for diffe
 }
 ```
 
-Selection priority: session command `/dcp-role <name>` > CLI `--dcp-role <name>` > environment `PI_DCP_ROLE` > `PI_ROLE` > top-level `role`. For example, `pi --dcp-role worker` or `PI_DCP_ROLE=worker pi`. Run `/dcp-role` to inspect the selection and available roles; `/dcp-role reset` or `/dcp-role default` clears the session override and resumes normal precedence. An unknown role warns and uses the top-level configuration. A selected role is shown as `DCP [role]` in the status bar.
+Selection priority: session command `/dcp-role <name>` > CLI `--dcp-role <name>` > environment `PI_DCP_ROLE` > `PI_ROLE` > `modelRoles[provider/modelId]` > top-level `role`. For example, `pi --dcp-role worker` or `PI_DCP_ROLE=worker pi`. Run `/dcp-role` to inspect the selection and available roles; `/dcp-role reset` or `/dcp-role default` clears the session override and resumes normal precedence. An unknown role warns and uses the top-level configuration. A selected role is shown as `DCP [role]` in the status bar.
+
+`modelRoles` maps exact `provider/modelId` keys to role names. It merges by key across global and trusted project files; a project `null` removes an inherited assignment. Unmapped models use the default role (if any). The active model is read at session start, and switching models reselects the profile and clears the pressure watermark. Explicit CLI, environment, and session overrides take precedence over automatic model selection.
 
 Global and trusted project role definitions merge by field. A role overlays `enabled`, `disabledModels` (replacement list), `contextLimits` (model maps merge by model key), and `prompts.injectSystemPrompt` / `prompts.pressure`. `pressurePrompt` is shorthand for `prompts.pressure` and wins within the same layer. The three optional action strings are `softAction`, `iterationAction` (falls back to the soft action), and `ceilingAction`; the budget and ID-space snapshot remain intact. Top-level `prompts.pressure` supplies defaults.
 

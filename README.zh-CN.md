@@ -131,6 +131,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 {
   "enabled": true,
   "disabledModels": [],
+  "modelRoles": {},
   "roles": {},
   "passivePruning": {
     "enabled": false,
@@ -271,6 +272,10 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 ```json
 {
   "role": "orchestrator",
+  "modelRoles": {
+    "openai/gpt-5": "orchestrator",
+    "anthropic/claude-sonnet": "worker"
+  },
   "roles": {
     "orchestrator": {
       "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 }
@@ -290,7 +295,9 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 }
 ```
 
-选择优先级：会话命令 `/dcp-role <name>` > CLI `--dcp-role <name>` > 环境变量 `PI_DCP_ROLE` > `PI_ROLE` > 顶层 `role`。例如 `pi --dcp-role worker` 或 `PI_DCP_ROLE=worker pi`。不带参数的 `/dcp-role` 查看当前角色和可选角色；`/dcp-role reset` 或 `/dcp-role default` 清除会话覆盖，恢复正常优先级。未知角色会发出警告并使用顶层配置。状态栏显示当前角色 `DCP [role]`。
+选择优先级：会话命令 `/dcp-role <name>` > CLI `--dcp-role <name>` > 环境变量 `PI_DCP_ROLE` > `PI_ROLE` > `modelRoles[provider/modelId]` > 顶层 `role`。例如 `pi --dcp-role worker` 或 `PI_DCP_ROLE=worker pi`。不带参数的 `/dcp-role` 查看当前角色和可选角色；`/dcp-role reset` 或 `/dcp-role default` 清除会话覆盖，恢复正常优先级。未知角色会发出警告并使用顶层配置。状态栏显示当前角色 `DCP [role]`。
+
+`modelRoles` 使用精确的 `provider/modelId` 键映射角色名；全局及可信项目配置按键合并，项目可用 `null` 移除继承的映射。未映射模型使用默认角色（如有）。会话启动时读取当前模型，切换模型时重新选择角色并清空压力水位。CLI、环境变量和会话命令的显式角色覆盖优先于模型映射。
 
 全局及可信项目的同名角色按字段合并。角色可覆盖 `enabled`、`disabledModels`（替换列表）、`contextLimits`（模型阈值按模型键合并）、`prompts.injectSystemPrompt` 和 `prompts.pressure`。`pressurePrompt` 是 `prompts.pressure` 的简写，同一配置层中简写优先。可分别指定 `softAction`、`iterationAction`（缺省时继承 soft 文案）和 `ceilingAction`；预算与 ID 空间快照保持不变。顶层 `prompts.pressure` 提供默认文案。
 

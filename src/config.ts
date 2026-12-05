@@ -17,6 +17,7 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   enabled: true,
   disabledModels: [],
   role: undefined,
+  modelRoles: {},
   roles: {},
   passivePruning: {
     enabled: false,
@@ -302,6 +303,23 @@ function mergeRoleOverride(
   return next;
 }
 
+/** Merge exact model assignments; null explicitly removes an inherited mapping. */
+function asModelRolesMap(val: unknown, base: Record<string, string>): Record<string, string> {
+  const result: Record<string, string> = Object.assign(Object.create(null), base);
+  if (!val || typeof val !== "object" || Array.isArray(val)) return result;
+  for (const [key, entry] of Object.entries(val)) {
+    const modelKey = key.trim();
+    if (!/^[^/\s]+\/\S+$/.test(modelKey)) continue;
+    if (entry === null) {
+      delete result[modelKey];
+    } else {
+      const role = asNonEmptyString(entry);
+      if (role) result[modelKey] = role;
+    }
+  }
+  return result;
+}
+
 function asRolesMap(
   val: unknown,
   base: Record<string, DcpRoleOverride>
@@ -402,6 +420,7 @@ function mergeConfigLayer(
     enabled: asBool(override.enabled, base.enabled),
     disabledModels: asStringArray(override.disabledModels, base.disabledModels),
     role: nextRole,
+    modelRoles: asModelRolesMap(override.modelRoles, base.modelRoles),
     roles: asRolesMap(override.roles, base.roles),
     passivePruning: {
       enabled: asBool(pp.enabled, base.passivePruning.enabled),
@@ -508,20 +527,27 @@ export interface ResolveRoleOptions {
   flagRole?: unknown;
   /** Environment variables (reads `PI_DCP_ROLE`, then `PI_ROLE`). */
   env?: NodeJS.ProcessEnv;
+  /** Active model key, in provider/modelId form. */
+  modelKey?: string;
+  modelRoles?: Readonly<Record<string, string>>;
   /** Default role from `pi-dcp.json`. */
   configRole?: string;
 }
 
 /**
  * Resolves the active role name with precedence:
- *   runtimeRole > CLI flag (--dcp-role) > env (PI_DCP_ROLE > PI_ROLE) > config.role
+ *   runtimeRole > CLI flag (--dcp-role) > env (PI_DCP_ROLE > PI_ROLE) > modelRoles[modelKey] > config.role
  */
 export function resolveRoleName(options: ResolveRoleOptions = {}): string | undefined {
+  const modelRole = options.modelKey && options.modelRoles && Object.hasOwn(options.modelRoles, options.modelKey)
+    ? options.modelRoles[options.modelKey]
+    : undefined;
   return (
     asNonEmptyString(options.runtimeRole) ??
     asNonEmptyString(options.flagRole) ??
     asNonEmptyString(options.env?.PI_DCP_ROLE) ??
     asNonEmptyString(options.env?.PI_ROLE) ??
+    asNonEmptyString(modelRole) ??
     asNonEmptyString(options.configRole)
   );
 }

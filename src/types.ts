@@ -144,6 +144,8 @@ export interface PiDcpConfig {
   disabledModels: string[];
   /** Optional default role profile name (overridden by CLI flag / env / runtime command). */
   role?: string;
+  /** Exact provider/modelId to role profile mapping. */
+  modelRoles: Record<string, string>;
   /** Role-scoped partial overrides for thresholds and pressure prompt strategy. */
   roles: Record<string, DcpRoleOverride>;
   passivePruning: {

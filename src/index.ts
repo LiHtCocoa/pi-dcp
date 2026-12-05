@@ -124,11 +124,13 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     return state;
   };
 
-  const applyActiveRole = (): string[] => {
+  const applyActiveRole = (modelKey?: string): string[] => {
     const requestedRole = resolveRoleName({
       runtimeRole: runtimeRoleOverride,
       flagRole: pi.getFlag?.("dcp-role"),
       env: process.env,
+      modelKey,
+      modelRoles: baseConfig.modelRoles,
       configRole: baseConfig.role,
     });
     const effective = resolveEffectiveConfig(baseConfig, requestedRole);
@@ -162,7 +164,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       }
 
       nudgeTracker.clear();
-      const roleWarnings = applyActiveRole();
+      const roleWarnings = applyActiveRole(getModelKey(ctx));
       updateStatusBar(ctx, stateCache.getOrRebuild(ctx.sessionManager), config, activeRole);
 
       if (ctx.hasUI) {
@@ -183,7 +185,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     });
     baseConfig = loaded.config;
     runtimeRoleOverride = undefined;
-    const roleWarnings = applyActiveRole();
+    const roleWarnings = applyActiveRole(getModelKey(ctx));
     const allWarnings = [...loaded.warnings, ...roleWarnings];
     nudgeTracker.clear();
 
@@ -197,6 +199,17 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     rebuildAndRefresh(ctx);
     // Fire-and-forget async cleanup of expired recall overflow files
     void cleanupExpiredRecallFiles(config.recall.tempFileRetentionDays);
+  });
+
+  // Restored sessions are initialized above; interactive/programmatic model changes
+  // select the new role before the next projection and invalidate the old watermark.
+  pi.on("model_select", async (event, ctx) => {
+    const roleWarnings = applyActiveRole(`${event.model.provider}/${event.model.id}`);
+    nudgeTracker.clear();
+    updateStatusBar(ctx, stateCache.getOrRebuild(ctx.sessionManager), config, activeRole);
+    if (ctx.hasUI && roleWarnings.length > 0) {
+      ctx.ui.notify(`pi-dcp: ${roleWarnings[0]}`, "warning");
+    }
   });
 
   // Lifecycle 2: session_tree (/tree navigation and /undo)

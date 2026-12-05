@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
   ExtensionAPI,
@@ -128,6 +128,17 @@ class MockPiRuntime {
     }
   }
 
+  async selectModel(provider: string, id: string, emit = true): Promise<void> {
+    const previousModel = this.ctx.model;
+    const model = { provider, id };
+    Object.assign(this.ctx, { model });
+    if (emit) {
+      for (const h of this.listeners.get("model_select") ?? []) {
+        await h({ model, previousModel, source: "set" }, this.ctx);
+      }
+    }
+  }
+
   async emitSessionStart(): Promise<void> {
     for (const h of this.listeners.get("session_start") ?? []) {
       await h({ reason: "startup" }, this.ctx);
@@ -237,6 +248,40 @@ async function loadSessionSearchExtension(): Promise<(pi: ExtensionAPI) => void>
 }
 
 describe("end-to-end integration: pi-dcp standalone", () => {
+  it("applies model-mapped roles on session start and model selection", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-model-roles-"));
+    vi.stubEnv("PI_DCP_ROLE", undefined);
+    vi.stubEnv("PI_ROLE", undefined);
+    try {
+      fs.mkdirSync(path.join(tmpDir, ".pi"), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, ".pi", "pi-dcp.json"), JSON.stringify({
+        role: "fallback",
+        modelRoles: { "test/a": "worker", "test/b": "silent" },
+        roles: {
+          fallback: { enabled: true },
+          worker: { enabled: true, disabledModels: [], contextLimits: { nudgeMode: "ceiling-only" } },
+          silent: { enabled: false, contextLimits: { nudgeMode: "off" } },
+        },
+      }));
+      const runtime = new MockPiRuntime(tmpDir);
+      piDcpExtension(runtime.api);
+      await runtime.selectModel("test", "a", false);
+      await runtime.emitSessionStart();
+      expect(runtime.statusText).toContain("DCP [worker]");
+      runtime.appendMessage({ role: "user", content: [{ type: "text", text: "hello" }] } as unknown as AgentMessage);
+      expect(JSON.stringify(await runtime.runContextHook())).toContain("@m1@");
+      await runtime.selectModel("test", "b");
+      expect(runtime.statusText).toContain("DCP [silent]");
+      expect(JSON.stringify(await runtime.runContextHook())).not.toContain("@m1@");
+      await runtime.selectModel("test", "unmapped");
+      expect(runtime.statusText).toContain("DCP [fallback]");
+      expect(JSON.stringify(await runtime.runContextHook())).toContain("@m1@");
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("registers only `compress` and serves ID markers without any helper extension", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-standalone-"));
     try {

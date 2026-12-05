@@ -993,6 +993,38 @@ describe("role-based context thresholds & pressure prompt strategies", () => {
     expect(silentEval.triggerKind).toBe("none");
   });
 
+  it("selects model roles before the default and after explicit overrides", () => {
+    const modelRoles = { "provider/a": "worker", "provider/b": "reviewer" };
+    const opts = { modelKey: "provider/a", modelRoles, configRole: "fallback" };
+    expect(resolveRoleName(opts)).toBe("worker");
+    expect(resolveRoleName({ ...opts, modelKey: "provider/b" })).toBe("reviewer");
+    expect(resolveRoleName({ ...opts, modelKey: "provider/c" })).toBe("fallback");
+    expect(resolveRoleName({ ...opts, modelKey: undefined })).toBe("fallback");
+    expect(resolveRoleName({ ...opts, env: { PI_ROLE: "env" } })).toBe("env");
+    expect(resolveRoleName({ ...opts, flagRole: "flag" })).toBe("flag");
+    expect(resolveRoleName({ ...opts, runtimeRole: "runtime" })).toBe("runtime");
+  });
+
+  it("merges model role assignments by key, honors removals and project trust", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-model-roles-"));
+    try {
+      const globalConfigPath = path.join(tmpDir, "global.json");
+      const projectConfigPath = path.join(tmpDir, "project.json");
+      fs.writeFileSync(globalConfigPath, JSON.stringify({
+        modelRoles: { "provider/a": "worker", "provider/b": "worker", "provider/c": "reviewer" },
+      }));
+      fs.writeFileSync(projectConfigPath, JSON.stringify({
+        modelRoles: { "provider/a": "reviewer", "provider/b": null, "provider/c": 42, "provider/d": "worker" },
+      }));
+      const { config } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      expect(config.modelRoles).toEqual({ "provider/a": "reviewer", "provider/c": "reviewer", "provider/d": "worker" });
+      const untrusted = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath, projectTrusted: false });
+      expect(untrusted.config.modelRoles).toEqual({ "provider/a": "worker", "provider/b": "worker", "provider/c": "reviewer" });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("normalizes pressure aliases per layer, ignores invalid role values, and resolves own role names only", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-role-alias-"));
     try {
