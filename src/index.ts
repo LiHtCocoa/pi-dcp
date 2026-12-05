@@ -5,6 +5,8 @@ import {
   isDcpEnabledForModel,
   loadPiDcpConfig,
   loadPiDcpConfigWithWarnings,
+  resolveEffectiveConfig,
+  resolveRoleName,
 } from "./config.ts";
 import {
   formatCompressErrorResponse,
@@ -59,9 +61,9 @@ export const CompressParams = Type.Object({
   ),
 });
 
-function formatStatusBar(state: DcpRuntimeState): string | undefined {
+function formatStatusBar(state: DcpRuntimeState, activeRole?: string): string | undefined {
   const topBlocks = getTopLevelBlocks(state);
-  if (topBlocks.length === 0) return undefined;
+  if (topBlocks.length === 0) return activeRole ? `DCP [${activeRole}]: 0 blks` : undefined;
   // Sum characters first and convert the total once: per-block Math.ceil would accumulate
   // rounding error across many blocks.
   const totalSavedChars = topBlocks.reduce(
@@ -69,16 +71,22 @@ function formatStatusBar(state: DcpRuntimeState): string | undefined {
     0
   );
   const savedLabel = formatTokenCount(estimateTokensFromChars(totalSavedChars));
-  return `DCP: ${topBlocks.length} blk${topBlocks.length > 1 ? "s" : ""} (~${savedLabel} tokens saved)`;
+  const prefix = activeRole ? `DCP [${activeRole}]` : "DCP";
+  return `${prefix}: ${topBlocks.length} blk${topBlocks.length > 1 ? "s" : ""} (~${savedLabel} tokens saved)`;
 }
 
-function updateStatusBar(ctx: ExtensionContext, state: DcpRuntimeState, config: PiDcpConfig): void {
+function updateStatusBar(
+  ctx: ExtensionContext,
+  state: DcpRuntimeState,
+  config: PiDcpConfig,
+  activeRole?: string
+): void {
   if (!ctx.hasUI) return;
   if (!config.ui.showStatusBar) {
     ctx.ui.setStatus("pi-dcp", undefined);
     return;
   }
-  ctx.ui.setStatus("pi-dcp", formatStatusBar(state));
+  ctx.ui.setStatus("pi-dcp", formatStatusBar(state, activeRole));
 }
 
 function getModelKey(ctx: ExtensionContext): string | undefined {
@@ -97,19 +105,75 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   });
   pi.on("tool_execution_end", (event) => { transcriptCalls.delete(event.toolCallId); });
   pi.on("turn_end", () => { transcriptCalls.clear(); });
+  pi.registerFlag?.("dcp-role", {
+    type: "string",
+    description: "Select a pi-dcp role profile defined in pi-dcp.json",
+  });
+
   const stateCache = new DcpStateCache();
   const nudgeTracker = new DcpNudgeTracker();
-  let config: PiDcpConfig = loadPiDcpConfig();
+  let baseConfig: PiDcpConfig = loadPiDcpConfig();
+  let config: PiDcpConfig = baseConfig;
+  let activeRole: string | undefined;
+  let runtimeRoleOverride: string | undefined;
 
   const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
     stateCache.invalidate();
     const state = stateCache.getOrRebuild(ctx.sessionManager);
-    updateStatusBar(ctx, state, config);
+    updateStatusBar(ctx, state, config, activeRole);
     return state;
+  };
+
+  const applyActiveRole = (): string[] => {
+    const requestedRole = resolveRoleName({
+      runtimeRole: runtimeRoleOverride,
+      flagRole: pi.getFlag?.("dcp-role"),
+      env: process.env,
+      configRole: baseConfig.role,
+    });
+    const effective = resolveEffectiveConfig(baseConfig, requestedRole);
+    config = effective.config;
+    activeRole = effective.activeRole;
+    return effective.warnings;
   };
 
   const isEnabledForCtx = (ctx: ExtensionContext): boolean =>
     isDcpEnabledForModel(config, ctx.model?.provider, ctx.model?.id);
+
+  pi.registerCommand?.("dcp-role", {
+    description: "Inspect or switch the active pi-dcp role profile for this session",
+    handler: async (args, ctx) => {
+      const requested = args.trim();
+      const available = Object.keys(baseConfig.roles);
+
+      if (!requested) {
+        const currentLabel = activeRole ?? "default";
+        const listLabel = available.length > 0 ? available.join(", ") : "(none configured)";
+        if (ctx.hasUI) {
+          ctx.ui.notify(`pi-dcp role: ${currentLabel} | configured roles: ${listLabel}`, "info");
+        }
+        return;
+      }
+
+      if (requested === "default" || requested === "reset") {
+        runtimeRoleOverride = undefined;
+      } else {
+        runtimeRoleOverride = requested;
+      }
+
+      nudgeTracker.clear();
+      const roleWarnings = applyActiveRole();
+      updateStatusBar(ctx, stateCache.getOrRebuild(ctx.sessionManager), config, activeRole);
+
+      if (ctx.hasUI) {
+        if (roleWarnings.length > 0) {
+          ctx.ui.notify(`pi-dcp: ${roleWarnings[0]}`, "warning");
+        } else {
+          ctx.ui.notify(`pi-dcp role switched to: ${activeRole ?? "default"}`, "info");
+        }
+      }
+    },
+  });
 
   // Lifecycle 1: session_start (handles startup, reload, new, resume, and fork)
   pi.on("session_start", async (_event, ctx) => {
@@ -117,12 +181,15 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       cwd: ctx.cwd,
       projectTrusted: ctx.isProjectTrusted?.() ?? true,
     });
-    config = loaded.config;
+    baseConfig = loaded.config;
+    runtimeRoleOverride = undefined;
+    const roleWarnings = applyActiveRole();
+    const allWarnings = [...loaded.warnings, ...roleWarnings];
     nudgeTracker.clear();
 
-    if (ctx.hasUI && loaded.warnings.length > 0) {
+    if (ctx.hasUI && allWarnings.length > 0) {
       ctx.ui.notify(
-        `pi-dcp: ${loaded.warnings.length} configuration warning(s): ${loaded.warnings[0]}`,
+        `pi-dcp: ${allWarnings.length} configuration warning(s): ${allWarnings[0]}`,
         "warning"
       );
     }

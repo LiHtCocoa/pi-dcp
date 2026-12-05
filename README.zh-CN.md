@@ -131,6 +131,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 {
   "enabled": true,
   "disabledModels": [],
+  "roles": {},
   "passivePruning": {
     "enabled": false,
     "deduplicateTools": true,
@@ -142,6 +143,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
   },
   "contextLimits": {
     "enabled": true,
+    "nudgeMode": "full",
     "minContextLimit": 100000,
     "maxContextLimit": 200000,
     "minContextPercent": 50,
@@ -156,7 +158,8 @@ pi install git:github.com/LiHtCocoa/pi-dcp
     "summaryBuffer": true
   },
   "prompts": {
-    "injectSystemPrompt": true
+    "injectSystemPrompt": true,
+    "pressure": {}
   },
   "recall": {
     "maxInlineChars": 20000,
@@ -260,6 +263,38 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 | `prompts.injectSystemPrompt` | `true` | 注入 DCP 系统提示段（仅当 `compress` 是启用工具时）。内容为防回显约定与何时该压缩的判断标准。 |
 
 若 `nudgeStepPercent` 与 `nudgeStepTokens` 同时被关闭，加载配置时会告警并回退到默认值——否则 soft 档只会触发一次就永远失灵。
+
+### 角色配置（role profiles）
+
+可为不同职责的 Agent 选择独立的上下文阈值及压力提醒策略。未选中角色时保留原有默认行为。
+
+```json
+{
+  "role": "orchestrator",
+  "roles": {
+    "orchestrator": {
+      "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 }
+    },
+    "worker": {
+      "contextLimits": {
+        "nudgeMode": "ceiling-only",
+        "nudgeStepPercent": null,
+        "nudgeStepTokens": null
+      },
+      "pressurePrompt": {
+        "ceilingAction": "先压缩已完成的工作，再继续执行。"
+      }
+    },
+    "silent": { "contextLimits": { "nudgeMode": "off" } }
+  }
+}
+```
+
+选择优先级：会话命令 `/dcp-role <name>` > CLI `--dcp-role <name>` > 环境变量 `PI_DCP_ROLE` > `PI_ROLE` > 顶层 `role`。例如 `pi --dcp-role worker` 或 `PI_DCP_ROLE=worker pi`。不带参数的 `/dcp-role` 查看当前角色和可选角色；`/dcp-role reset` 或 `/dcp-role default` 清除会话覆盖，恢复正常优先级。未知角色会发出警告并使用顶层配置。状态栏显示当前角色 `DCP [role]`。
+
+全局及可信项目的同名角色按字段合并。角色可覆盖 `enabled`、`disabledModels`（替换列表）、`contextLimits`（模型阈值按模型键合并）、`prompts.injectSystemPrompt` 和 `prompts.pressure`。`pressurePrompt` 是 `prompts.pressure` 的简写，同一配置层中简写优先。可分别指定 `softAction`、`iterationAction`（缺省时继承 soft 文案）和 `ceilingAction`；预算与 ID 空间快照保持不变。顶层 `prompts.pressure` 提供默认文案。
+
+`contextLimits.nudgeMode` 默认 `full`（原行为）；`ceiling-only` 只保留触及 ceiling 的 critical 提醒及原有净收益门槛，不触发 soft 或 iteration 提醒；`off` 禁用所有压力提醒，但仍可手动调用 compress。非 full 模式允许两个步长同时关闭。切换角色会清空压力水位基线，会话覆盖不会继承到新会话。
 
 ## 使用的钩子
 

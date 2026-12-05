@@ -1,4 +1,5 @@
 import { formatTokenCount } from "./tokens.ts";
+import type { PressurePromptOverrides } from "./types.ts";
 
 /**
  * System prompt section injected via `before_agent_start` (`event.systemPromptOptions.sections.dcp`).
@@ -32,6 +33,8 @@ export interface PressurePromptContext {
   assistantSteps?: number;
   /** Full snapshot including its heading line, rendered with the advisory heading. */
   idSpaceSnapshot: string;
+  /** Optional role/config overrides for the action directive line. */
+  promptOverrides?: PressurePromptOverrides;
 }
 
 const SOFT_ACTION = "Consider folding completed ranges with `compress` using the IDs below.";
@@ -48,23 +51,24 @@ const CEILING_ACTION =
  */
 export function formatPressureNudge(ctx: PressurePromptContext): string {
   const budget = `${formatTokenCount(ctx.rawTokens)} / ${formatTokenCount(ctx.ceiling)} tokens`;
+  const overrides = ctx.promptOverrides;
   let header: string;
   let action: string;
 
   if (ctx.triggerKind === "critical") {
     header = `Context budget exceeded: ${budget} (configured ceiling).`;
-    action = CEILING_ACTION;
+    action = overrides?.ceilingAction ?? CEILING_ACTION;
   } else if (ctx.triggerKind === "iteration") {
     header = `Context budget: ${budget} (${Math.max(
       0,
       Math.round(ctx.assistantSteps ?? 0)
     )} assistant turns since the last user message).`;
-    action = SOFT_ACTION;
+    action = overrides?.iterationAction ?? overrides?.softAction ?? SOFT_ACTION;
   } else {
     header = `Context budget: ${budget} (past ${formatTokenCount(
       ctx.softTarget
     )} soft target).`;
-    action = SOFT_ACTION;
+    action = overrides?.softAction ?? SOFT_ACTION;
   }
 
   // The snapshot carries its own heading, supplied by the caller via

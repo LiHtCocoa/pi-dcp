@@ -277,7 +277,7 @@ export function evaluateContextPressure(
     gatedByLowYield: false,
   };
 
-  if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
+  if (!limits.enabled || limits.nudgeMode === "off" || !contextUsage || contextUsage.tokens == null) {
     return base;
   }
 
@@ -318,6 +318,10 @@ export function evaluateContextPressure(
 
   if (overMaxLimit) {
     return { ...resolved, level: "critical", triggerKind: "critical" };
+  }
+
+  if (limits.nudgeMode === "ceiling-only") {
+    return resolved;
   }
 
   const stepPercent = typeof limits.nudgeStepPercent === "number" ? limits.nudgeStepPercent : 0;
@@ -452,7 +456,7 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
   modelKey?: string
 ): T[] {
   const limits = config.contextLimits;
-  if (!limits.enabled || !contextUsage || items.length === 0) {
+  if (!limits.enabled || limits.nudgeMode === "off" || !contextUsage || items.length === 0) {
     return items;
   }
 
@@ -518,6 +522,7 @@ export function applyAnchoredNudges<T extends NudgeCandidateItem>(
       includePriority: true,
       heading: "--- Current ID Space ---",
     }),
+    promptOverrides: config.prompts.pressure,
   });
 
   tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);

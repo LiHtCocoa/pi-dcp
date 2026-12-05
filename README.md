@@ -143,6 +143,7 @@ Defaults:
 {
   "enabled": true,
   "disabledModels": [],
+  "roles": {},
   "passivePruning": {
     "enabled": false,
     "deduplicateTools": true,
@@ -154,6 +155,7 @@ Defaults:
   },
   "contextLimits": {
     "enabled": true,
+    "nudgeMode": "full",
     "minContextLimit": 100000,
     "maxContextLimit": 200000,
     "minContextPercent": 50,
@@ -168,7 +170,8 @@ Defaults:
     "summaryBuffer": true
   },
   "prompts": {
-    "injectSystemPrompt": true
+    "injectSystemPrompt": true,
+    "pressure": {}
   },
   "recall": {
     "maxInlineChars": 20000,
@@ -282,6 +285,38 @@ Executing `compress`, or usage dropping back below the soft floor, resets that w
 
 If both `nudgeStepPercent` and `nudgeStepTokens` are disabled, config loading warns and falls back
 to the defaults — otherwise the soft tier would fire once and never again.
+
+### Role profiles
+
+Use a role to select different context thresholds and pressure actions for different agent workloads. With no role selected, the defaults are unchanged.
+
+```json
+{
+  "role": "orchestrator",
+  "roles": {
+    "orchestrator": {
+      "contextLimits": { "minContextLimit": 80000, "maxContextLimit": 150000 }
+    },
+    "worker": {
+      "contextLimits": {
+        "nudgeMode": "ceiling-only",
+        "nudgeStepPercent": null,
+        "nudgeStepTokens": null
+      },
+      "pressurePrompt": {
+        "ceilingAction": "Compress completed work before continuing."
+      }
+    },
+    "silent": { "contextLimits": { "nudgeMode": "off" } }
+  }
+}
+```
+
+Selection priority: session command `/dcp-role <name>` > CLI `--dcp-role <name>` > environment `PI_DCP_ROLE` > `PI_ROLE` > top-level `role`. For example, `pi --dcp-role worker` or `PI_DCP_ROLE=worker pi`. Run `/dcp-role` to inspect the selection and available roles; `/dcp-role reset` or `/dcp-role default` clears the session override and resumes normal precedence. An unknown role warns and uses the top-level configuration. A selected role is shown as `DCP [role]` in the status bar.
+
+Global and trusted project role definitions merge by field. A role overlays `enabled`, `disabledModels` (replacement list), `contextLimits` (model maps merge by model key), and `prompts.injectSystemPrompt` / `prompts.pressure`. `pressurePrompt` is shorthand for `prompts.pressure` and wins within the same layer. The three optional action strings are `softAction`, `iterationAction` (falls back to the soft action), and `ceilingAction`; the budget and ID-space snapshot remain intact. Top-level `prompts.pressure` supplies defaults.
+
+`contextLimits.nudgeMode` defaults to `full` (existing behavior). `ceiling-only` suppresses soft and iteration nudges but retains the critical ceiling and net-yield gate; `off` suppresses all pressure nudges without disabling manual compression. Both incremental step settings may be disabled in either non-full mode. Switching roles clears the pressure watermark; the session override does not carry to a new session.
 
 ## Hooks used
 
