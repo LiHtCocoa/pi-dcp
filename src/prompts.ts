@@ -12,7 +12,8 @@ export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working
 
 - Mechanics: \`compress\` folds a chronological range of messages (\`mN\`) and/or top-level blocks (\`bK\`) into one summary block in active context. Raw history remains lossless in the session log. Ranges cannot overlap the current turn or split a \`toolCall\`/\`toolResult\` pair.
 - Summaries: A summary replaces its range in active context, so keep exact file paths, symbol names, decisions, open constraints, and user intent (quoting short directives verbatim).
-- Markers: \`@mN@\`, \`[DCP Block #bK ...]\`, and \`<dcp-system-reminder>\` are environment-injected metadata—never output, repeat, or invent them.`;
+- Markers: \`@mN@\`, \`[DCP Block #bK ...]\`, and \`<dcp-system-reminder>\` are environment-injected metadata—never output, repeat, or invent them.
+- Pressure reminders are snapshots from the time they were sent. Always follow the latest visible ID space and compression results over older reminders.`;
 
 /** Two-tier pressure level: a soft fold-now hint, or a ceiling stop-and-compress warning. */
 export type PressureLevel = "none" | "soft" | "critical";

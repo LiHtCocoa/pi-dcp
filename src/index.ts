@@ -10,8 +10,8 @@ import {
   formatCompressErrorResponse,
   formatCompressSuccessResponse,
 } from "./id-space.ts";
-import { DcpNudgeTracker } from "./nudges.ts";
-import { projectContextMessages } from "./projector.ts";
+import { commitNudgePressure, DcpNudgeTracker } from "./nudges.ts";
+import { deliverNudge, planContextProjection } from "./projector.ts";
 import { DCP_SYSTEM_PROMPT } from "./prompts.ts";
 import {
   cleanupExpiredRecallFiles,
@@ -23,6 +23,7 @@ import { estimateTokensFromChars, formatTokenCount } from "./tokens.ts";
 import { DcpStateCache, getTopLevelBlocks } from "./tree-store.ts";
 import {
   DCP_CUSTOM_TYPE,
+  DCP_NUDGE_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
   type DcpBlockRecord,
   type DcpChildRef,
@@ -180,8 +181,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     return undefined;
   });
 
-  // Lifecycle 6: context — pure read-only projection before each LLM request
-  pi.on("context", async (event, ctx) => {
+  // Run after legacy context transforms and pi-lens; keep system/tool patches in place.
+  pi.on("context_with_system", (event, ctx) => {
     const modelKey = getModelKey(ctx);
     if (modelKey !== lastModelKey) {
       nudgeTracker.clear();
@@ -191,18 +192,34 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
     const state = stateCache.getOrRebuild(ctx.sessionManager);
     const usage = ctx.getContextUsage?.();
-    const projected = projectContextMessages(event.messages, state, config, {
-      contextUsage: usage
-        ? {
-            tokens: usage.tokens,
-            contextWindow: usage.contextWindow,
-            percent: usage.percent,
-          }
-        : undefined,
+    // In-memory Pi sessions (`SessionManager.inMemory()`) still retain appended entries
+    // in the active branch for the session lifetime; only require an appendEntry sink.
+    const canAppend = typeof pi.appendEntry === "function";
+    const compat = ctx.model?.compat;
+    const plan = planContextProjection(event.messages, state, config, {
+      contextUsage: usage,
       modelKey,
       nudgeTracker,
+      createdAt: canAppend ? Date.now() : undefined,
+      requiresAssistantAfterToolResult:
+        compat && "requiresAssistantAfterToolResult" in compat && compat.requiresAssistantAfterToolResult === true,
     });
-    return { messages: projected };
+    if (!usage || !plan.pressure) return { messages: plan.messages };
+
+    if (plan.pendingNudge) {
+      // appendEntry is synchronous (throws on persistence failure). No await between
+      // reading the current branch, committing the event and delivering it.
+      try {
+        pi.appendEntry(DCP_NUDGE_CUSTOM_TYPE, plan.pendingNudge);
+      } catch {
+        return { messages: plan.messages };
+      }
+      stateCache.invalidate();
+      commitNudgePressure(nudgeTracker, usage, plan.pressure, true);
+      return { messages: deliverNudge(plan.messages, plan.messages.length - 1, plan.pendingNudge) };
+    }
+    commitNudgePressure(nudgeTracker, usage, plan.pressure, false);
+    return { messages: plan.messages };
   });
 
   // Lifecycle 7: tool_result — synchronous recall enrichment for pi-session-search

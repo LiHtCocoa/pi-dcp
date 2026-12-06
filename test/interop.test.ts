@@ -140,7 +140,7 @@ class MockPiRuntime {
       .filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message")
       .map((e) => structuredClone(e.message));
 
-    for (const h of this.listeners.get("context") ?? []) {
+    for (const h of this.listeners.get("context_with_system") ?? []) {
       const res = (await h({ messages }, this.ctx)) as { messages?: AgentMessage[] } | undefined;
       if (res && Array.isArray(res.messages)) {
         messages = res.messages;

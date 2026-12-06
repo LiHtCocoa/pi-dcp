@@ -57,6 +57,28 @@ export interface DcpRolePolicy {
 
 export const DCP_CUSTOM_TYPE = "pi-dcp:block" as const;
 export const DCP_SCHEMA_VERSION = 1 as const;
+export const DCP_NUDGE_CUSTOM_TYPE = "pi-dcp:nudge" as const;
+
+export interface DcpNudgeEventV1 {
+  version: 1;
+  eventId: string;
+  source: "pi-dcp";
+  kind: "context-pressure";
+  trigger: "soft" | "iteration" | "critical";
+  afterEntryId: string;
+  requestKey: string;
+  text: string;
+  createdAt: number;
+  deliveryStrategy: "user-event" | "tail-append";
+  observation?: {
+    tokens: number;
+    percent: number | null;
+    softLimit: number | null;
+    maxLimit: number | null;
+    topBlockCount: number;
+    assistantSteps: number;
+  };
+}
 
 export interface DcpChildRef {
   kind: "message" | "block";
@@ -115,6 +137,11 @@ export type TimelineSlot =
 export interface DcpRuntimeState {
   leafId: string | null;
   branchEntryCount: number;
+
+  nudgeEvents: DcpNudgeEventV1[];
+  nudgesByAfterEntryId: Map<string, DcpNudgeEventV1[]>;
+  /** Latest raw standard entry was omitted by a context edit (e.g. auto-retry). */
+  hasOmittedTail: boolean;
 
   // 1. Ordered standard messages and monotonic alias bidirectional maps
   orderedMessages: BranchMessageNode[];
@@ -188,6 +215,7 @@ export interface PiDcpConfig {
      */
     minCompressibleChars?: number;
     iterationNudgeThreshold: number;
+    /** Legacy config value; delivery no longer depends on it. */
     nudgeForce: "soft" | "strong";
     summaryBuffer: boolean;
   };

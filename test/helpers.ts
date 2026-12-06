@@ -14,15 +14,15 @@ export interface TestBlock {
  * (api/model/usage/stopReason for assistant, isError for toolResult), which is
  * irrelevant to context projection and pruning; fixtures stay minimal on purpose.
  */
-export function msg(fields: Record<string, unknown> & { role: "user" | "assistant" | "toolResult" }): AgentMessage {
-  return { timestamp: 0, ...fields } as unknown as AgentMessage;
+export function msg<R extends "user" | "assistant" | "toolResult">(fields: Record<string, unknown> & { role: R }): Extract<AgentMessage, { role: R }> {
+  return { timestamp: 0, ...fields } as unknown as Extract<AgentMessage, { role: R }>;
 }
 
-export function userMsg(text: string, timestamp = 0): AgentMessage {
+export function userMsg(text: string, timestamp = 0) {
   return msg({ role: "user", content: [{ type: "text", text }], timestamp });
 }
 
-export function assistantMsg(text: string, timestamp = 0): AgentMessage {
+export function assistantMsg(text: string, timestamp = 0) {
   return msg({ role: "assistant", content: [{ type: "text", text }], timestamp });
 }
 
@@ -32,7 +32,7 @@ export function toolResultMsg(options: {
   text: string;
   isError?: boolean;
   timestamp?: number;
-}): AgentMessage {
+}) {
   return msg({
     role: "toolResult",
     toolCallId: options.toolCallId,

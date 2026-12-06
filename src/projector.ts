@@ -1,9 +1,10 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { BASE_PROTECTED_TOOLS } from "./config.ts";
-import { applyAnchoredNudges, type DcpNudgeTracker } from "./nudges.ts";
+import { createNudgeEvent, evaluateNudgePressure, type DcpNudgeTracker, type NudgePressure } from "./nudges.ts";
 import { stripAssistantMessageEcho } from "./strip.ts";
 import {
   type DcpContextUsage,
+  type DcpNudgeEventV1,
   type DcpRuntimeState,
   type HydratedDcpBlock,
   type MessageContentBlock,
@@ -12,7 +13,6 @@ import {
   isStandardAgentMessage,
 } from "./types.ts";
 
-const STANDARD_ROLES = new Set(["user", "assistant", "toolResult"]);
 const PURGE_ERROR_ARG_THRESHOLD = 500;
 
 type TaggedMessage =
@@ -30,6 +30,35 @@ export interface ProjectContextOptions {
   contextUsage?: DcpContextUsage;
   modelKey?: string;
   nudgeTracker?: DcpNudgeTracker;
+  requiresAssistantAfterToolResult?: boolean;
+  /** Clock input supplied by the caller only for a new durable event. */
+  createdAt?: number;
+}
+
+export interface NudgeProjectionPlan {
+  /** Base projection including only previously persisted reminders. */
+  messages: AgentMessage[];
+  pendingNudge?: DcpNudgeEventV1;
+  pressure?: NudgePressure;
+}
+
+/** Apply a persisted event to its anchor in a projection, never to durable messages. */
+export function deliverNudge(
+  messages: AgentMessage[],
+  anchorIndex: number,
+  event: DcpNudgeEventV1
+): AgentMessage[] {
+  const anchor = messages[anchorIndex];
+  if (!isStandardAgentMessage(anchor)) return messages;
+  const result = messages.slice();
+  if (event.deliveryStrategy === "tail-append") {
+    result[anchorIndex] = appendTextToMessage(anchor, `\n\n${event.text}`);
+  } else {
+    result.splice(anchorIndex + 1, 0, {
+      role: "user", content: [{ type: "text", text: event.text }], timestamp: event.createdAt,
+    });
+  }
+  return result;
 }
 
 function deepCloneMessage<T>(message: T): T {
@@ -313,42 +342,58 @@ function applyPassivePruning(
   return result;
 }
 
-/**
- * Pure-function projection pipeline executed in Pi's `context` hook:
- *   Stage 1: Active tree folding + assistant echo stripping + adjacent role normalization
- *   Stage 2: Optional stateless passive pruning (active messages only, honoring protectedTools)
- *   Stage 3: Short alias marker injection (\n@mN@) on active messages
- *   Stage 4: Optional anchored context-limit / turn / iteration nudges
- *
- * Never mutates `inputMessages` or writes to disk.
- */
-export function projectContextMessages(
+/** Preserve provenance through earlier content-only extension transforms, e.g. pi-lens edits. */
+function matchesBranchNode(message: StandardAgentMessage, node: DcpRuntimeState["orderedMessages"][number]): boolean {
+  const original = node.message;
+  if (original.role !== message.role || original.timestamp !== message.timestamp) return false;
+  if (original.role === "toolResult" && message.role === "toolResult") {
+    return original.toolCallId === message.toolCallId;
+  }
+  if (original.role === "assistant" && message.role === "assistant") {
+    const ids = (m: typeof message) => Array.isArray(m.content)
+      ? m.content.flatMap((b) => b?.type === "toolCall" ? [b.id] : []) : [];
+    const expected = ids(original);
+    const actual = ids(message);
+    return expected.length === actual.length && expected.every((id, i) => actual[i] === id);
+  }
+  return true;
+}
+
+/** No halfway tool batch may be split by a standalone reminder. */
+function isSafeBoundary(messages: StandardAgentMessage[]): boolean {
+  const tail = messages.at(-1);
+  if (!tail) return false;
+  if (tail.role === "user") return true;
+  const resultIds = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === "toolResult") {
+      if (!message.toolCallId || resultIds.has(message.toolCallId)) return false;
+      resultIds.add(message.toolCallId);
+      continue;
+    }
+    if (message.role !== "assistant" || !Array.isArray(message.content)) return false;
+    if (message.stopReason === "error" || message.stopReason === "aborted") return false;
+    const callIds = message.content.flatMap((b) => b?.type === "toolCall" ? [b.id] : []);
+    return callIds.length === resultIds.size && callIds.every((id) => resultIds.delete(id));
+  }
+  return false;
+}
+
+/** Pure projection plus optional proposed write; no tracker mutation, clock read or I/O. */
+export function planContextProjection(
   inputMessages: AgentMessage[],
   state: DcpRuntimeState,
   config: PiDcpConfig,
   options: ProjectContextOptions = {}
-): AgentMessage[] {
-  if (!Array.isArray(inputMessages) || inputMessages.length === 0) {
-    return [];
+): NudgeProjectionPlan {
+  const standard = inputMessages.filter(isStandardAgentMessage);
+  if (standard.length !== state.orderedMessages.length ||
+      standard.some((message, i) => !matchesBranchNode(message, state.orderedMessages[i]))) {
+    // Another extension changed the layout. Never fold, tag or replay against a guessed ID.
+    return { messages: inputMessages };
   }
-
-  // Align standard messages in inputMessages with state.orderedMessages
-  const standardPositions: number[] = [];
-  for (let i = 0; i < inputMessages.length; i++) {
-    if (STANDARD_ROLES.has(inputMessages[i]?.role)) {
-      standardPositions.push(i);
-    }
-  }
-
-  // If built-in compaction trimmed earlier messages, align to the tail of state.orderedMessages
-  const offset = Math.max(0, state.orderedMessages.length - standardPositions.length);
-  const inputIdxToBranchNode = new Map<number, (typeof state.orderedMessages)[number]>();
-  for (let k = 0; k < standardPositions.length; k++) {
-    const branchIdx = offset + k;
-    if (branchIdx < state.orderedMessages.length) {
-      inputIdxToBranchNode.set(standardPositions[k], state.orderedMessages[branchIdx]);
-    }
-  }
+  let branchIndex = 0;
 
   // Stage 1: Active tree folding + assistant echo stripping
   const stage1: TaggedMessage[] = [];
@@ -356,7 +401,7 @@ export function projectContextMessages(
 
   for (let i = 0; i < inputMessages.length; i++) {
     const rawMsg = inputMessages[i];
-    const node = inputIdxToBranchNode.get(i);
+    const node = isStandardAgentMessage(rawMsg) ? state.orderedMessages[branchIndex++] : undefined;
     if (!node) {
       // Non-standard message (e.g., compactionSummary, branchSummary, custom): pass through cloned
       stage1.push({
@@ -442,18 +487,42 @@ export function projectContextMessages(
     return item;
   });
 
-  // Stage 4: Optional anchored nudges (when context usage and tracker are provided)
-  const stage4 =
-    options.nudgeTracker && options.contextUsage
-      ? applyAnchoredNudges(
-          stage3,
-          state,
-          config,
-          options.nudgeTracker,
-          options.contextUsage,
-          options.modelKey
-        )
-      : stage3;
+  // Replay only at surviving Stage 1 slots. Do this after pruning/tagging so event text
+  // is never pruned, normalized with a block/user, or tagged as a persistent message.
+  const messages: AgentMessage[] = [];
+  for (const item of stage3) {
+    let message = item.message;
+    const siblings: AgentMessage[] = [];
+    if (item.kind === "active_message") {
+      for (const event of state.nudgesByAfterEntryId.get(item.entryId) ?? []) {
+        const [anchor, sibling] = deliverNudge([message], 0, event);
+        message = anchor;
+        if (sibling) siblings.push(sibling);
+      }
+    }
+    messages.push(message, ...siblings);
+  }
 
-  return stage4.map((item) => item.message);
+  const { contextUsage, nudgeTracker, modelKey, createdAt } = options;
+  const tail = stage3.at(-1);
+  if (!contextUsage || !nudgeTracker || tail?.kind !== "active_message") return { messages };
+  const pressure = evaluateNudgePressure(state, config, nudgeTracker, contextUsage, modelKey);
+  if (
+    createdAt === undefined || state.nudgesByAfterEntryId.has(tail.entryId) ||
+    // Recovery omits the failed assistant/tool batch. Even if this reveals a different
+    // anchor, it is a retry of the preceding request, not a new delivery opportunity.
+    state.hasOmittedTail || !isSafeBoundary(standard)
+  ) return { messages, pressure };
+
+  const strategy = options.requiresAssistantAfterToolResult && tail.message.role === "toolResult"
+    ? "tail-append" : "user-event";
+  const pendingNudge = createNudgeEvent(tail.entryId, strategy, state, config, pressure, createdAt, modelKey);
+  return { messages, pressure, pendingNudge };
+}
+
+/** Read-only projection for callers that do not commit new reminders. */
+export function projectContextMessages(
+  inputMessages: AgentMessage[], state: DcpRuntimeState, config: PiDcpConfig
+): AgentMessage[] {
+  return planContextProjection(inputMessages, state, config).messages;
 }

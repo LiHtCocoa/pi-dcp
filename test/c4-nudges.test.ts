@@ -1,0 +1,266 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it } from "vitest";
+import piDcpExtension from "../src/index.ts";
+import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
+import { stripAssistantMessageEcho } from "../src/strip.ts";
+import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
+import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE, type DcpNudgeEventV1 } from "../src/types.ts";
+import { assistantMsg, msg, textOf, toolResultMsg, userMsg } from "./helpers.ts";
+
+type Hook = (event: { messages?: AgentMessage[] }, ctx: ExtensionContext) => { messages: AgentMessage[] } | undefined;
+const marker = "<dcp-system-reminder>";
+const reminders = (messages: AgentMessage[]) => messages.filter((m) => textOf(m).includes(marker));
+const system = (content: string): Extract<AgentMessage, { role: "system" }> => ({ role: "system", content, timestamp: 1 });
+const calls = (...ids: string[]) => msg({
+  role: "assistant", timestamp: 21,
+  content: ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: { path: id } })),
+});
+const result = (id: string) => toolResultMsg({ toolCallId: id, toolName: "read", text: `result ${id}`, timestamp: 22 });
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), "pi-dcp-c4-"));
+  let session = SessionManager.create(dir, dir);
+  let usage = 210_000;
+  let failing = false;
+  let compat = false;
+  let attempts = 0;
+  const hooks = new Map<string, Hook>();
+  piDcpExtension({
+    on: (name: string, hook: Hook) => hooks.set(name, hook),
+    registerTool: () => {},
+    appendEntry: (type: string, data: unknown) => {
+      attempts++;
+      if (failing) throw new Error("disk full");
+      session.appendCustomEntry(type, data);
+    },
+  } as unknown as ExtensionAPI);
+  const ctx = () => ({
+    sessionManager: session, getContextUsage: () => ({ tokens: usage, contextWindow: 250_000, percent: null }),
+    model: { provider: "test", id: "test", compat: { requiresAssistantAfterToolResult: compat } },
+  } as unknown as ExtensionContext);
+  const input = () => structuredClone(session.buildSessionProjection().messages);
+  return {
+    get session() { return session; }, set session(value) { session = value; },
+    set usage(value: number) { usage = value; }, set failing(value: boolean) { failing = value; },
+    set compat(value: boolean) { compat = value; }, get attempts() { return attempts; },
+    input, hooks,
+    hook: (messages = input()) => hooks.get("context_with_system")!({ messages }, ctx())!.messages,
+    tree: (id: string) => { session.branch(id); hooks.get("session_tree")!({}, ctx()); },
+    events: () => buildRuntimeStateFromBranch(session.getBranch()).nudgeEvents,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+type Fixture = ReturnType<typeof fixture>;
+function run(test: (f: Fixture) => void) {
+  const f = fixture();
+  try { test(f); } finally { f.cleanup(); }
+}
+function history(s: SessionManager) {
+  const head = s.appendMessage(system("head"));
+  const u1 = s.appendMessage(userMsg("Completed work. ".repeat(700), 10));
+  const a1 = s.appendMessage(assistantMsg("Done", 11));
+  const mid = s.appendMessage(system("mid: preserve prompt/tools"));
+  const u2 = s.appendMessage(userMsg("Continue", 20));
+  return { head, u1, a1, mid, u2 };
+}
+function fold(s: SessionManager, ids: string[]) {
+  s.appendCustomEntry(DCP_CUSTOM_TYPE, {
+    version: 1, blockId: "a-fold", title: "Done", summary: "Finished old work", priority: 3, depth: 0,
+    children: ids.map((id) => ({ kind: "message", id })), coveredMessageCount: ids.length,
+    estimatedSavedChars: 1000, createdAt: 100,
+  });
+}
+
+describe("context_with_system: durable pressure reminders", () => {
+  it("aligns interior omissions and latest replacements without reassigning raw aliases", () => run((f) => {
+    const { a1 } = history(f.session);
+    const failed = f.session.appendMessage(calls("bad"));
+    const failedResult = f.session.appendMessage(result("bad"));
+    f.session.appendMessage(assistantMsg("Recovered", 24));
+    f.session.appendMessage(userMsg("Next", 25));
+    f.session.appendContextEdit(failed, null);
+    f.session.appendContextEdit(failedResult, null);
+    f.session.appendContextEdit(a1, null);
+    f.session.appendContextEdit(a1, { content: "replacement" });
+    f.usage = 0;
+    const out = f.hook();
+    expect(out.map(textOf)).toEqual(["head", expect.stringMatching(/@m1@$/), "replacement\n@m2@",
+      "mid: preserve prompt/tools", "Continue\n@m3@", "Recovered\n@m6@", "Next\n@m7@"]);
+    expect(f.attempts).toBe(0);
+  }));
+
+  it("honors built-in compaction's retained range and discards events with trimmed anchors", () => run((f) => {
+    const { a1, u2 } = history(f.session);
+    f.hook();
+    const kept = f.session.appendMessage(userMsg("Kept", 30));
+    f.session.appendContextEdit(a1, null);
+    f.session.appendCompaction("native summary", kept, 210_000);
+    f.usage = 0;
+    const out = f.hook();
+    expect(out.map((m) => m.role)).toEqual(["system", "compactionSummary", "user"]);
+    expect(textOf(out.at(-1))).toBe("Kept\n@m4@");
+    expect(f.events()[0].afterEntryId).toBe(u2);
+    expect(reminders(out)).toEqual([]);
+  }));
+
+  it("preserves system/tool state, defers a partial batch, and appends after c1/c2/c3", () => run((f) => {
+    history(f.session);
+    expect(f.hooks.has("context")).toBe(false);
+    f.session.appendMessage(calls("c1", "c2", "c3"));
+    f.session.appendMessage(result("c1"));
+    expect(reminders(f.hook())).toEqual([]);
+    f.session.appendMessage(result("c2"));
+    const anchor = f.session.appendMessage(result("c3"));
+    const input = f.input();
+    const toolPatch = { name: "read", description: "Reads", parameters: { type: "object" } };
+    const patched = input.map((m) => m.role === "system" ? { ...m, toolsAdded: [toolPatch] } : m);
+    const out = f.hook(patched);
+    expect(out[0]).toEqual(patched[0]);
+    expect(out[3]).toEqual(patched[3]);
+    expect(out.slice(-5).map((m) => m.role)).toEqual(["assistant", "toolResult", "toolResult", "toolResult", "user"]);
+    const [event] = f.events();
+    expect(event).toMatchObject({ afterEntryId: anchor, deliveryStrategy: "user-event", trigger: "critical" });
+    expect(out.at(-1)).toEqual({ role: "user", content: [{ type: "text", text: event.text }], timestamp: event.createdAt });
+    const jsonl = readFileSync(f.session.getSessionFile()!, "utf8");
+    expect(jsonl.split("\n").filter((line) => line.includes(DCP_NUDGE_CUSTOM_TYPE))).toHaveLength(1);
+    expect(f.input()).toEqual(input);
+  }));
+
+  it("replays precisely across a quiet turn and repeated/omitted attempts without another write", () => run((f) => {
+    const { u2 } = history(f.session);
+    const sent = f.hook();
+    expect(f.hook()).toEqual(sent);
+    const failed = f.session.appendMessage(calls("failed"));
+    const bad = f.session.appendMessage(result("failed"));
+    f.session.appendContextEdit(failed, null);
+    f.session.appendContextEdit(bad, null);
+    expect(f.hook()).toEqual(sent);
+    expect(f.events().map((event) => event.afterEntryId)).toEqual([u2]);
+    const freshCall = f.session.appendMessage(calls("fresh"));
+    const freshResult = f.session.appendMessage(result("fresh"));
+    f.usage = 0;
+    const next = f.hook();
+    expect(JSON.stringify(next.slice(0, sent.length))).toBe(JSON.stringify(sent));
+    f.session.appendContextEdit(freshCall, null);
+    f.session.appendContextEdit(freshResult, null);
+    expect(f.attempts).toBe(1);
+  }));
+
+  it("does not write on a recovery boundary whose newly visible tail had no event", () => run((f) => {
+    history(f.session);
+    f.usage = 0;
+    expect(reminders(f.hook())).toEqual([]);
+    const failed = f.session.appendMessage(calls("failed"));
+    const bad = f.session.appendMessage(result("failed"));
+    f.session.appendContextEdit(failed, null);
+    f.session.appendContextEdit(bad, null);
+    f.usage = 210_000;
+    expect(reminders(f.hook())).toEqual([]);
+    expect(f.attempts).toBe(0);
+    f.session.appendMessage(userMsg("New boundary", 30));
+    expect(reminders(f.hook())).toHaveLength(1);
+  }));
+
+  it("reclaims a folded anchor without moving an event attached to a surviving message", () => run((f) => {
+    const { u1, a1, u2 } = history(f.session);
+    f.hook();
+    const a2 = f.session.appendMessage(assistantMsg("done again", 24));
+    f.session.appendMessage(userMsg("Third", 25));
+    f.hook();
+    const [old, live] = f.events();
+    f.usage = 0;
+    fold(f.session, [u1, a1, u2, a2]);
+    const out = f.hook();
+    expect(reminders(out).map(textOf)).toEqual([live.text]);
+    expect(textOf(out.at(-2))).toContain("Third\n@m5@");
+    expect(f.events()).toEqual([old, live]);
+    expect(f.attempts).toBe(2);
+  }));
+
+  it("resumes from disk and forks either side without leaking the event to its sibling", () => run((f) => {
+    const { u2 } = history(f.session);
+    const sent = f.hook();
+    const eventLeaf = f.session.getLeafId()!;
+    const file = f.session.getSessionFile()!;
+    f.usage = 0;
+    f.session = SessionManager.open(file, f.session.getSessionDir());
+    expect(f.hook()).toEqual(sent);
+    f.tree(u2);
+    const sibling = f.session.appendMessage(assistantMsg("other branch", 31));
+    expect(reminders(f.hook())).toEqual([]);
+    f.tree(eventLeaf);
+    expect(f.hook()).toEqual(sent);
+    f.session.createBranchedSession(eventLeaf);
+    expect(f.hook()).toEqual(sent);
+    const dir = f.session.getSessionDir();
+    f.session = SessionManager.open(file, dir);
+    f.session.createBranchedSession(sibling);
+    expect(reminders(f.hook())).toEqual([]);
+    expect(f.attempts).toBe(1);
+  }));
+
+  it("leaves the input unchanged on alignment failure and never emits before a successful append", () => run((f) => {
+    history(f.session);
+    const messages = f.input();
+    const shifted = [...messages.slice(0, 1), userMsg("foreign", 42), ...messages.slice(2)];
+    expect(f.hook(shifted)).toBe(shifted);
+    expect(f.hook(messages.slice(1, -1))).toEqual(messages.slice(1, -1));
+    expect(f.attempts).toBe(0);
+    f.failing = true;
+    f.usage = 120_000;
+    expect(reminders(f.hook())).toEqual([]);
+    expect(f.events()).toEqual([]);
+    f.failing = false;
+    expect(reminders(f.hook())).toHaveLength(1);
+    expect(f.attempts).toBe(2);
+  }));
+
+  it("validates event schema and keeps the first duplicate; never treats event entries as messages", () => run((f) => {
+    history(f.session);
+    const sent = f.hook();
+    const [event] = f.events();
+    const append = (data: Partial<DcpNudgeEventV1>) => f.session.appendCustomEntry(DCP_NUDGE_CUSTOM_TYPE, data);
+    append({ ...event, text: `${marker}other</dcp-system-reminder>` });
+    append({ ...event, requestKey: "bad-version", version: 2 as 1 });
+    append({ ...event, requestKey: "bad-body", text: "bad" });
+    append({ ...event, requestKey: "bad-observation", observation: { ...event.observation!, tokens: -1 } });
+    expect(f.events()).toEqual([event]);
+    expect(f.hook()).toEqual(sent);
+  }));
+
+  it("persists compatible post-tool tail-append and retains user-reminder anti-echo behavior", () => run((f) => {
+    history(f.session);
+    f.session.appendMessage(calls("c1"));
+    f.session.appendMessage(result("c1"));
+    f.compat = true;
+    const out = f.hook();
+    expect(out.at(-1)?.role).toBe("toolResult");
+    expect(reminders(out)).toEqual([out.at(-1)]);
+    const [event] = f.events();
+    expect(event.deliveryStrategy).toBe("tail-append");
+    f.compat = false;
+    expect(f.hook()).toEqual(out);
+    const standalone = userMsg(event.text);
+    expect(stripAssistantMessageEcho(standalone)).toBe(standalone);
+    expect(textOf(stripAssistantMessageEcho(assistantMsg(`Before
+${event.text}
+After`)))).toBe("Before\n\nAfter");
+    expect(DCP_SYSTEM_PROMPT).toContain("latest visible ID space");
+  }));
+
+  it("persists and replays reminders in SessionManager.inMemory() sessions", () => run((f) => {
+    f.session = SessionManager.inMemory();
+    history(f.session);
+    const first = f.hook();
+    expect(reminders(first)).toHaveLength(1);
+    expect(f.events()).toHaveLength(1);
+    f.usage = 0;
+    expect(f.hook()).toEqual(first);
+    expect(f.attempts).toBe(1);
+  }));
+});

@@ -2,10 +2,12 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   DCP_CUSTOM_TYPE,
+  DCP_NUDGE_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
   type BranchMessageNode,
   type DcpBlockRecord,
   type DcpChildRef,
+  type DcpNudgeEventV1,
   type DcpRuntimeState,
   type HydratedDcpBlock,
   type SessionReader,
@@ -13,8 +15,6 @@ import {
   type TimelineSlot,
   isStandardAgentMessage,
 } from "./types.ts";
-
-const STANDARD_ROLES = new Set(["user", "assistant", "toolResult"]);
 
 export function computeMessageTextLength(message: AgentMessage): number {
   if (!isStandardAgentMessage(message)) return 0;
@@ -67,12 +67,38 @@ function isValidBlockRecord(data: unknown): data is DcpBlockRecord {
   );
 }
 
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isValidNudgeEvent(data: unknown): data is DcpNudgeEventV1 {
+  if (!data || typeof data !== "object") return false;
+  const event = data as Record<string, unknown>;
+  if (
+    event.version !== 1 || event.source !== "pi-dcp" || event.kind !== "context-pressure" ||
+    (event.trigger !== "soft" && event.trigger !== "iteration" && event.trigger !== "critical") ||
+    (event.deliveryStrategy !== "user-event" && event.deliveryStrategy !== "tail-append") ||
+    ![event.eventId, event.afterEntryId, event.requestKey].every(
+      (value) => typeof value === "string" && value.trim().length > 0
+    ) || !isNonNegativeNumber(event.createdAt) ||
+    typeof event.text !== "string" || !event.text.startsWith("<dcp-system-reminder>") ||
+    !event.text.endsWith("</dcp-system-reminder>")
+  ) return false;
+
+  if (event.observation === undefined) return true;
+  if (!event.observation || typeof event.observation !== "object") return false;
+  const o = event.observation as Record<string, unknown>;
+  return isNonNegativeNumber(o.tokens) &&
+    [o.percent, o.softLimit, o.maxLimit].every((v) => v === null || isNonNegativeNumber(v)) &&
+    [o.topBlockCount, o.assistantSteps].every((v) => isNonNegativeNumber(v) && Number.isInteger(v));
+}
+
 /**
  * Deterministically rebuilds the full DcpRuntimeState from a linear branch entry array
  * (root -> active leaf).
  *
  * Key invariants:
- * - Monotonic m1, m2, ... numbering for all standard messages (covered messages keep their index).
+ * - Monotonic m1, m2, ... numbering by raw branch order (omitted messages leave gaps).
  * - Monotonic b1, b2, ... numbering for all pi-dcp:block entries (subsumed blocks keep their index).
  * - Never parses @mN@ markers from message text (anti-hallucination hard isolation).
  * - Cycle-safe recursion when resolving block -> leaf entry IDs and entry -> ancestor block chains.
@@ -90,40 +116,58 @@ export function buildRuntimeStateFromBranch(
   const blockAliasToId = new Map<string, string>();
   const parentBlockOf = new Map<string, string>();
 
+  const nudgeEvents: DcpNudgeEventV1[] = [];
+  const nudgesByAfterEntryId = new Map<string, DcpNudgeEventV1[]>();
+
+  // Match Pi 1.7 buildContextEntries/buildSessionProjection on the already selected branch.
+  // Only edits in the retained context participate and the last edit for each entry wins.
+  let compactionIdx = branchEntries.length - 1;
+  while (compactionIdx >= 0 && branchEntries[compactionIdx]?.type !== "compaction") compactionIdx--;
+  const compaction = branchEntries[compactionIdx];
+  const firstKeptIdx = compaction?.type === "compaction"
+    ? branchEntries.findIndex((entry, i) => i < compactionIdx && entry?.id === compaction.firstKeptEntryId)
+    : 0;
+  const visibleStart = firstKeptIdx === -1 ? compactionIdx + 1 : firstKeptIdx;
+  const edits = new Map<string, Extract<SessionEntry, { type: "context_edit" }>['replacement']>();
+  for (let i = visibleStart; i < branchEntries.length; i++) {
+    const entry = branchEntries[i];
+    if (entry?.type === "context_edit") edits.set(entry.targetId, entry.replacement);
+  }
+
   let msgCounter = 0;
   let blockCounter = 0;
-
-  // Pass 1: Assign monotonic mN and bK aliases strictly by branch order
-  for (const entry of branchEntries) {
+  let hasOmittedTail = false;
+  for (const [branchIdx, entry] of branchEntries.entries()) {
     if (!entry || typeof entry !== "object") continue;
-
-    if (entry.type === "message" && "message" in entry && entry.message) {
-      const msg = entry.message;
-      if (!isStandardAgentMessage(msg)) continue;
-      if (STANDARD_ROLES.has(msg.role)) {
-        msgCounter++;
-        const alias = `m${msgCounter}`;
-        const index = orderedMessages.length;
-        const entryId = String(entry.id);
-        orderedMessages.push({
-          entryId,
-          alias,
-          index,
-          role: msg.role as "user" | "assistant" | "toolResult",
-          timestamp: parseEntryTimestamp(entry, msg),
-          message: msg,
-          textLength: computeMessageTextLength(msg),
-        });
-        msgAliasToId.set(alias, entryId);
-        msgIdToAlias.set(entryId, alias);
-        msgIdToIndex.set(entryId, index);
-      }
-    } else if (
-      entry.type === "custom" &&
-      "customType" in entry &&
-      entry.customType === DCP_CUSTOM_TYPE &&
-      isValidBlockRecord(entry.data)
-    ) {
+    if (entry.type === "message" && isStandardAgentMessage(entry.message)) {
+      const raw = entry.message;
+      const alias = `m${++msgCounter}`;
+      if (branchIdx < visibleStart) continue;
+      const replacement = edits.get(entry.id);
+      hasOmittedTail = replacement === null;
+      if (hasOmittedTail) continue;
+      const content = replacement?.content ?? raw.content ?? [];
+      const message = { ...raw, content: raw.role !== "user" && typeof content === "string"
+        ? [{ type: "text", text: content }]
+        : content } as StandardAgentMessage;
+      const index = orderedMessages.length;
+      orderedMessages.push({
+        entryId: entry.id, alias, index, role: message.role,
+        timestamp: parseEntryTimestamp(entry, message), message,
+        textLength: computeMessageTextLength(message),
+      });
+      msgAliasToId.set(alias, entry.id);
+      msgIdToAlias.set(entry.id, alias);
+      msgIdToIndex.set(entry.id, index);
+    } else if (entry.type === "custom" && entry.customType === DCP_NUDGE_CUSTOM_TYPE) {
+      const event = entry.data;
+      if (!isValidNudgeEvent(event)) continue;
+      const atAnchor = nudgesByAfterEntryId.get(event.afterEntryId) ?? [];
+      if (atAnchor.some((prior) => prior.requestKey === event.requestKey)) continue;
+      atAnchor.push(event);
+      nudgesByAfterEntryId.set(event.afterEntryId, atAnchor);
+      nudgeEvents.push(event);
+    } else if (entry.type === "custom" && entry.customType === DCP_CUSTOM_TYPE && isValidBlockRecord(entry.data)) {
       const record = entry.data;
       if (blocksById.has(record.blockId)) {
         continue; // Deduplicate defensive guard
@@ -269,6 +313,9 @@ export function buildRuntimeStateFromBranch(
   return {
     leafId,
     branchEntryCount: branchEntries.length,
+    nudgeEvents,
+    nudgesByAfterEntryId,
+    hasOmittedTail,
     orderedMessages,
     msgAliasToId,
     msgIdToAlias,

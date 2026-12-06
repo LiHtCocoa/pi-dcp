@@ -1,4 +1,3 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { resolveModelPolicy } from "./config.ts";
 import {
   computeIdSpaceMetrics,
@@ -11,9 +10,8 @@ import type {
   ContextLimitValue,
   DcpContextUsage,
   DcpRuntimeState,
-  MessageContentBlock,
+  DcpNudgeEventV1,
   PiDcpConfig,
-  StandardAgentMessage,
 } from "./types.ts";
 import type { ValidationOptions } from "./validator.ts";
 
@@ -200,6 +198,14 @@ export class DcpNudgeTracker {
     return this.lastIterationSteps;
   }
 
+  /** Evaluate against a local copy; only the request hook commits the real watermark. */
+  fork(): DcpNudgeTracker {
+    const copy = new DcpNudgeTracker();
+    copy.baseline = this.baseline;
+    copy.lastIterationSteps = this.lastIterationSteps;
+    return copy;
+  }
+
   /**
    * Resets the watermark when the underlying state changed shape:
    * - `topBlockCount` differs (a `compress` created a block, or `/tree` switched branch)
@@ -249,8 +255,7 @@ function usagePercentOf(contextUsage: DcpContextUsage, rawTokens: number): numbe
 }
 
 /**
- * Pure pressure evaluation: resolves thresholds, syncs the watermark, applies the net-yield gate
- * and decides whether this turn should nag — without mutating anything except the tracker.
+ * Pure pressure evaluation: resolve thresholds and apply the gates against a local watermark.
  */
 export function evaluateContextPressure(
   limits: PiDcpConfig["contextLimits"],
@@ -278,12 +283,13 @@ export function evaluateContextPressure(
     gatedByLowYield: false,
   };
 
-  if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
+  if (!limits.enabled || !contextUsage || contextUsage.tokens == null || !Number.isFinite(rawTokens) || rawTokens < 0) {
     return base;
   }
 
   const { min, max } = resolveContextLimits(limits, contextUsage, modelKey);
-  tracker.syncWithState(contextUsage, metrics.topBlockCount, min, assistantStepsSinceUser);
+  const watermark = tracker.fork();
+  watermark.syncWithState(contextUsage, metrics.topBlockCount, min, assistantStepsSinceUser);
 
   let effectiveTokensForMax = rawTokens;
   if (limits.summaryBuffer && max !== undefined) {
@@ -325,12 +331,11 @@ export function evaluateContextPressure(
   const stepTokens = typeof limits.nudgeStepTokens === "number" ? limits.nudgeStepTokens : 0;
   const percent = resolved.usagePercent;
 
-  const iterationDue =
-    assistantStepsSinceUser >= limits.iterationNudgeThreshold &&
-    (tracker.getIterationSteps() === null ||
-      assistantStepsSinceUser - (tracker.getIterationSteps() ?? 0) >= limits.iterationNudgeThreshold);
+  const iterationSteps = watermark.getIterationSteps();
+  const iterationDue = assistantStepsSinceUser >= limits.iterationNudgeThreshold &&
+    (iterationSteps === null || assistantStepsSinceUser - iterationSteps >= limits.iterationNudgeThreshold);
 
-  const baseline = tracker.getBaseline();
+  const baseline = watermark.getBaseline();
   if (baseline === null) {
     return {
       ...resolved,
@@ -353,185 +358,81 @@ export function evaluateContextPressure(
   return resolved;
 }
 
-export interface NudgeCandidateItem {
-  kind: "synthetic_block" | "active_message" | "passthrough";
-  entryId?: string;
-  message: AgentMessage;
+export interface NudgePressure {
+  evaluation: PressureEvaluation;
+  assistantSteps: number;
 }
 
-export function hasExistingNudge(message: AgentMessage): boolean {
-  if (!("content" in message)) return false;
-  const content = (message as StandardAgentMessage).content;
-  if (typeof content === "string") {
-    return content.includes("<dcp-system-reminder>");
-  }
-  if (!Array.isArray(content)) return false;
-  return content.some(
-    (part) =>
-      part &&
-      typeof part === "object" &&
-      part.type === "text" &&
-      typeof (part as { text?: unknown }).text === "string" &&
-      (part as { text: string }).text.includes("<dcp-system-reminder>")
-  );
-}
-
-/**
- * Merges nudge text into an existing user or assistant message without creating a
- * standalone synthetic assistant message.
- * - If the message already has a `text` part, appends `\n\n<nudge>` to the last text part.
- * - If an assistant message contains only `toolCall` parts, inserts a text part
- *   immediately before the first `toolCall`.
- */
-export function appendNudgeToMessage(
-  message: StandardAgentMessage,
-  nudgeText: string
-): StandardAgentMessage {
-  const cloned = structuredClone(message);
-  const content = cloned.content;
-
-  if (typeof content === "string") {
-    return { ...cloned, content: `${content}\n\n${nudgeText}` } as StandardAgentMessage;
-  }
-
-  if (!Array.isArray(content)) {
-    return cloned;
-  }
-
-  const blocks = [...(content as MessageContentBlock[])];
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const blk = blocks[i];
-    if (blk && blk.type === "text" && typeof (blk as { text?: unknown }).text === "string") {
-      blocks[i] = {
-        ...blk,
-        text: `${(blk as { text: string }).text}\n\n${nudgeText}`,
-      } as MessageContentBlock;
-      return { ...cloned, content: blocks } as StandardAgentMessage;
-    }
-  }
-
-  const firstToolCallIdx = blocks.findIndex((blk) => blk && blk.type === "toolCall");
-  if (firstToolCallIdx !== -1) {
-    blocks.splice(firstToolCallIdx, 0, { type: "text", text: nudgeText });
-    return { ...cloned, content: blocks } as StandardAgentMessage;
-  }
-
-  blocks.push({ type: "text", text: nudgeText });
-  return { ...cloned, content: blocks } as StandardAgentMessage;
-}
-
-function isInjectableActive(item: NudgeCandidateItem): boolean {
-  if (item.kind !== "active_message" || !item.entryId) return false;
-  const role = item.message.role;
-  return role === "user" || role === "assistant";
-}
-
-function countAssistantStepsSinceUser(items: NudgeCandidateItem[]): number {
-  let steps = 0;
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (item.kind === "passthrough") continue;
-    if (item.message.role === "user") break;
-    if (item.message.role === "assistant" && item.kind === "active_message") steps++;
-  }
-  return steps;
-}
-
-/**
- * Stage 4 of the projection pipeline: evaluate pressure, and when a nudge is due render a
- * single reminder carrying the full authoritative ID space onto the current tail message.
- *
- * Only the tail is ever touched: earlier turns keep their exact bytes (prompt-cache friendly),
- * and no snapshot is persisted into history.
- */
-export function applyAnchoredNudges<T extends NudgeCandidateItem>(
-  items: T[],
+export function evaluateNudgePressure(
   state: DcpRuntimeState,
   config: PiDcpConfig,
   tracker: DcpNudgeTracker,
-  contextUsage: DcpContextUsage | undefined,
+  usage: DcpContextUsage,
   modelKey?: string
-): T[] {
+): NudgePressure {
+  let assistantSteps = 0;
+  for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
+    const { role } = state.orderedMessages[i];
+    if (role === "user") break;
+    if (role === "assistant") assistantSteps++;
+  }
   const policy = resolveModelPolicy(config, modelKey);
-  const limits = policy.contextLimits;
-  if (!limits.enabled || !contextUsage || items.length === 0) {
-    return items;
-  }
+  const evaluation = evaluateContextPressure(policy.contextLimits, state, usage, tracker, assistantSteps, modelKey);
+  return { evaluation, assistantSteps };
+}
 
-  let tailIdx = -1;
-  for (let i = items.length - 1; i >= 0; i--) {
-    if (isInjectableActive(items[i])) {
-      tailIdx = i;
-      break;
-    }
-  }
-  if (tailIdx === -1) return items;
-
-  const assistantSteps = countAssistantStepsSinceUser(items);
-  const evaluation = evaluateContextPressure(
-    limits,
-    state,
-    contextUsage,
-    tracker,
-    assistantSteps,
-    modelKey
-  );
-  if (evaluation.triggerKind === "none") {
-    return items;
-  }
-
-  // A message that already carries a reminder (e.g. re-projected on the next turn) must not
-  // receive a second one; recover the watermark instead so the next step gate still works.
-  if (!items[tailIdx].entryId || hasExistingNudge(items[tailIdx].message)) {
-    tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
-    return items;
-  }
-
-  // Injection target: critical always lands on the tail. For a soft nudge with `nudgeForce:
-  // "soft"` on a user tail, prefer the adjacent assistant message so the reminder reads as
-  // context-management metadata rather than user intent.
-  let targetIdx = tailIdx;
-  if (evaluation.triggerKind !== "critical" && limits.nudgeForce === "soft") {
-    if (items[tailIdx].message.role === "user") {
-      for (let i = tailIdx - 1; i >= 0; i--) {
-        const candidate = items[i];
-        if (candidate.kind !== "active_message") continue;
-        if (candidate.message.role === "assistant") {
-          targetIdx = i;
-          break;
-        }
-      }
-    }
-  }
-
-  // The fallback assistant may already be reminded; never double-inject
-  if (hasExistingNudge(items[targetIdx].message)) {
-    tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
-    return items;
-  }
-
-  const nudgeText = formatPressureNudge({
-    triggerKind: evaluation.triggerKind,
-    rawTokens: evaluation.rawTokens,
-    softTarget: evaluation.resolvedMin ?? 0,
-    ceiling: evaluation.resolvedMax ?? evaluation.contextWindow,
-    assistantSteps,
-    pressure: policy.prompts.pressure,
-    idSpaceSnapshot: renderIdSpaceSnapshot(state, {
-      includePriority: true,
-      heading: "--- Current ID Space ---",
+export function createNudgeEvent(
+  afterEntryId: string,
+  deliveryStrategy: DcpNudgeEventV1["deliveryStrategy"],
+  state: DcpRuntimeState,
+  config: PiDcpConfig,
+  { evaluation, assistantSteps }: NudgePressure,
+  createdAt: number,
+  modelKey?: string
+): DcpNudgeEventV1 | undefined {
+  const { triggerKind, rawTokens, resolvedMin, resolvedMax, contextWindow, usagePercent, metrics } = evaluation;
+  if (triggerKind === "none") return undefined;
+  const requestKey = `context-pressure:${afterEntryId}`;
+  return {
+    version: 1,
+    eventId: requestKey,
+    source: "pi-dcp",
+    kind: "context-pressure",
+    trigger: triggerKind,
+    afterEntryId,
+    requestKey,
+    createdAt,
+    deliveryStrategy,
+    observation: {
+      tokens: rawTokens,
+      percent: Number.isFinite(usagePercent) && usagePercent >= 0 ? usagePercent : null,
+      softLimit: resolvedMin ?? null,
+      maxLimit: resolvedMax ?? null,
+      topBlockCount: metrics.topBlockCount,
+      assistantSteps,
+    },
+    text: formatPressureNudge({
+      triggerKind,
+      rawTokens,
+      softTarget: resolvedMin ?? 0,
+      ceiling: resolvedMax ?? contextWindow,
+      assistantSteps,
+      pressure: resolveModelPolicy(config, modelKey).prompts.pressure,
+      idSpaceSnapshot: renderIdSpaceSnapshot(state, {
+        includePriority: true,
+        heading: "--- Current ID Space ---",
+      }),
     }),
-  });
+  };
+}
 
-  tracker.recordTrigger(contextUsage, evaluation.metrics.topBlockCount, assistantSteps);
-
-  const result = [...items];
-  result[targetIdx] = {
-    ...items[targetIdx],
-    message: appendNudgeToMessage(
-      items[targetIdx].message as StandardAgentMessage,
-      nudgeText
-    ),
-  } as T;
-  return result;
+/** Only call after the append has succeeded, or to sync resets on a non-triggering request. */
+export function commitNudgePressure(
+  tracker: DcpNudgeTracker,
+  usage: DcpContextUsage,
+  { evaluation, assistantSteps }: NudgePressure,
+  emitted: boolean
+): void {
+  tracker.syncWithState(usage, evaluation.metrics.topBlockCount, evaluation.resolvedMin, assistantSteps);
+  if (emitted) tracker.recordTrigger(usage, evaluation.metrics.topBlockCount, assistantSteps);
 }

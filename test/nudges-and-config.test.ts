@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { assistantMsg, blocksOf, msg, textOf, userMsg } from "./helpers.ts";
+import { assistantMsg, msg, textOf, userMsg } from "./helpers.ts";
 import {
   DEFAULT_PI_DCP_CONFIG,
   isDcpEnabledForModel,
@@ -19,8 +19,7 @@ import {
   resolveContextLimits,
   resolveContextTokenLimit,
 } from "../src/nudges.ts";
-import { projectContextMessages } from "../src/projector.ts";
-import { stripAssistantMessageEcho } from "../src/strip.ts";
+import { planContextProjection, projectContextMessages } from "../src/projector.ts";
 import { DCP_SYSTEM_PROMPT, DEFAULT_PRESSURE_PROMPTS, formatPressureNudge } from "../src/prompts.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
@@ -272,113 +271,22 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     expect(textOf(projected[3])).toContain("search result 1");
   });
 
-  it("injects a soft reminder on the preceding assistant with the full ID space, and a ceiling warning over max", () => {
+  it("plans an independent soft or critical reminder with the full ID space without touching the watermark", () => {
     const tracker = new DcpNudgeTracker();
-    const msgs: AgentMessage[] = [
-      userMsg("Turn 1".padEnd(8_000, ".")),
-      msg({
-        role: "assistant",
-        content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.ts" } }],
-      }),
-      msg({
-        role: "toolResult",
-        toolCallId: "tc1",
-        toolName: "read",
-        content: [{ type: "text", text: "file body" }],
-      }),
-      userMsg("Turn 2"),
-    ];
-    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries, "e4");
-    // min = min(100k, 50% * 200k) = 100k, max = min(200k, 80% * 200k) = 160k
-    const usage = (tokens: number, percent: number) => ({
-      tokens,
-      contextWindow: 200_000,
-      percent,
+    const msgs = [userMsg("Turn 1".padEnd(8_000, ".")), assistantMsg("Done"), userMsg("Turn 2")];
+    const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
+    const plan = (tokens: number) => planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
+      contextUsage: { tokens, contextWindow: 200_000, percent: tokens / 2_000 },
+      nudgeTracker: tracker, createdAt: 100,
     });
-
-    const softProjected = projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: usage(120_000, 60),
-      nudgeTracker: tracker,
-    });
-
-    // Soft reminder attaches to the preceding assistant (index 1), not the user tail (index 3).
-    // min = min(100k, 50% x 200k) = 100k, max = min(200k, 80% x 200k) = 160k
-    expect(textOf(softProjected[1])).toContain("<dcp-system-reminder>");
-    expect(textOf(softProjected[1])).toContain("Context budget: 120.0k / 160.0k tokens");
-    expect(textOf(softProjected[1])).toContain("(past 100.0k soft target)");
-    expect(textOf(softProjected[1])).toContain("Consider folding completed ranges");
-    expect(textOf(softProjected[1])).toContain("--- Current ID Space ---");
-    // The heading comes from the snapshot only; the formatter must not add a second copy
-    expect(textOf(softProjected[1]).match(/--- Current ID Space ---/g)).toHaveLength(1);
-    // The model window is never used as a denominator next to the configured budget
-    expect(textOf(softProjected[1])).not.toContain("200.0k tokens (past");
-    expect(textOf(softProjected[1])).toContain("Active uncompressed ranges:");
-    expect(textOf(softProjected[3])).not.toContain("<dcp-system-reminder>");
-    // ToolCall block on the assistant is preserved intact
-    expect(blocksOf(softProjected[1]).some((b) => b.type === "toolCall")).toBe(true);
-
-    // A new turn below the next step: nothing is re-injected, and the previous tail reminder is gone
-    const msgsNext: AgentMessage[] = [...msgs, assistantMsg("Working on it")];
-    const entriesNext = msgsNext.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const stateNext = buildRuntimeStateFromBranch(entriesNext, "e5");
-    const nextProjected = projectContextMessages(msgsNext, stateNext, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: usage(130_000, 65),
-      nudgeTracker: tracker,
-    });
-    expect(nextProjected.some((m) => textOf(m).includes("<dcp-system-reminder>"))).toBe(false);
-
-    // Crossing max re-injects immediately on the tail
-    const urgentProjected = projectContextMessages(msgsNext, stateNext, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: usage(205_000, 102),
-      nudgeTracker: tracker,
-    });
-    expect(textOf(urgentProjected[4])).toContain("Context budget exceeded: 205.0k / 160.0k tokens");
-    expect(textOf(urgentProjected[4])).toContain("(configured ceiling)");
-    expect(textOf(urgentProjected[4])).toContain("--- Current ID Space ---");
-
-    // The injected reminder is fully strippable by the anti-echo pass
-    const stripped = stripAssistantMessageEcho(urgentProjected[4] as never);
-    expect(textOf(stripped)).not.toContain("dcp-system-reminder");
-    expect(textOf(stripped)).not.toContain("Current ID Space");
-  });
-
-  it("only touches the current tail message, never re-anchoring older turns", () => {
-    const tracker = new DcpNudgeTracker();
-    const config: PiDcpConfig = {
-      ...DEFAULT_PI_DCP_CONFIG,
-      passivePruning: { ...DEFAULT_PI_DCP_CONFIG.passivePruning, enabled: true },
-      contextLimits: {
-        ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-        nudgeForce: "strong",
-        nudgeStepPercent: 1,
-        nudgeStepTokens: 1,
-      },
-    };
-
-    const msgs1: AgentMessage[] = [
-      userMsg("u1".padEnd(8_000, ".")),
-      assistantMsg("a1"),
-      userMsg("u2"),
-    ];
-    const entries1 = msgs1.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state1 = buildRuntimeStateFromBranch(entries1, "e3");
-    projectContextMessages(msgs1, state1, config, {
-      contextUsage: { tokens: 120_000, contextWindow: 200_000, percent: 60 },
-      nudgeTracker: tracker,
-    });
-
-    const msgs2: AgentMessage[] = [...msgs1, assistantMsg("a2"), userMsg("u3")];
-    const entries2 = msgs2.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state2 = buildRuntimeStateFromBranch(entries2, "e5");
-    const projected2 = projectContextMessages(msgs2, state2, config, {
-      contextUsage: { tokens: 130_000, contextWindow: 200_000, percent: 65 },
-      nudgeTracker: tracker,
-    });
-
-    // The earlier nudge on index 2 is gone from the projection; only the new tail carries one
-    expect(textOf(projected2[2])).not.toContain("<dcp-system-reminder>");
-    expect(textOf(projected2[4])).toContain("<dcp-system-reminder>");
+    const soft = plan(120_000);
+    expect(soft.pendingNudge).toMatchObject({ afterEntryId: "e3", trigger: "soft", deliveryStrategy: "user-event" });
+    expect(soft.pendingNudge?.text).toContain("Context budget: 120.0k / 160.0k tokens (past 100.0k soft target)");
+    expect(soft.pendingNudge?.text.match(/--- Current ID Space ---/g)).toHaveLength(1);
+    expect(soft.pendingNudge?.text).toContain("Active uncompressed ranges:");
+    expect(soft.messages).toEqual(projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG));
+    expect(tracker.getBaseline()).toBeNull();
+    expect(plan(205_000).pendingNudge?.text).toContain("Context budget exceeded: 205.0k / 160.0k tokens (configured ceiling)");
   });
 });
 
@@ -435,7 +343,6 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
 });
 
 describe("pressure thresholds: min/max resolution, step-based triggers, net-yield gate", () => {
-  const ctxWindow = (contextWindow: number) => ({ contextWindow });
 
   it("takes the tighter of global absolute limit and percentage (no more percent shadowing)", () => {
     const usage128k = { tokens: 70_000, contextWindow: 128_000, percent: 54.7 };
@@ -731,28 +638,16 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     expect(above.gatedByLowYield).toBe(true);
   });
 
-  it("never double-injects onto a tail that already carries a reminder", () => {
-    const tracker = new DcpNudgeTracker();
-    const msgs: AgentMessage[] = [
-      userMsg("u1".padEnd(8_000, ".")),
-      userMsg("already nudged\n\n<dcp-system-reminder>older</dcp-system-reminder>"),
-    ];
-    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries, "e2");
-    const config: PiDcpConfig = {
-      ...DEFAULT_PI_DCP_CONFIG,
-      contextLimits: { ...DEFAULT_PI_DCP_CONFIG.contextLimits, nudgeForce: "strong" },
-    };
-
-    const projected = projectContextMessages(msgs, state, config, {
+  it("treats user reminder-shaped text as text, not as a persisted event", () => {
+    const literal = "<dcp-system-reminder>user example</dcp-system-reminder>";
+    const msgs = [userMsg("u1".padEnd(8_000, ".")), assistantMsg("Done"), userMsg(literal)];
+    const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
+    const plan = planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
       contextUsage: { tokens: 120_000, contextWindow: 200_000, percent: 60 },
-      nudgeTracker: tracker,
+      nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
     });
-    // The existing reminder is left alone: no second copy appended
-    const tail = textOf(projected[1]);
-    expect(tail.match(/<dcp-system-reminder>/g)).toHaveLength(1);
-    // The watermark still advances, so the step gate is not stuck forever
-    expect(tracker.getBaseline()?.tokens).toBe(120_000);
+    expect(textOf(plan.messages[2])).toContain(literal);
+    expect(plan.pendingNudge?.afterEntryId).toBe("e3");
   });
 
   it("migrates a legacy minCompressibleChars config to the token gate", () => {
@@ -894,10 +789,10 @@ describe("static model role policies", () => {
       const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
       const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
       const contextUsage = { tokens: 250_000, contextWindow: 1_000_000, percent: 25 };
-      const projected = projectContextMessages(messages, state, config, {
-        contextUsage, modelKey: "b/model", nudgeTracker: new DcpNudgeTracker(),
+      const plan = planContextProjection(messages, state, config, {
+        contextUsage, modelKey: "b/model", nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
       });
-      expect(projected.map(textOf).join("\n")).not.toContain("<dcp-system-reminder>");
+      expect(plan.pendingNudge).toBeUndefined();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -949,10 +844,11 @@ describe("static model role policies", () => {
         prompts: { pressure } } },
     };
     const contextUsage = { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
-    const mapped = projectContextMessages(messages, state, config, { contextUsage, modelKey: "a/model", nudgeTracker: new DcpNudgeTracker() });
-    expect(textOf(mapped[mapped.length - 1])).toContain("role ceiling");
-    const unmapped = projectContextMessages(messages, state, config, { contextUsage, modelKey: "b/model", nudgeTracker: new DcpNudgeTracker() });
-    expect(unmapped.map(textOf).join("\n")).not.toContain("role ceiling");
-    expect(unmapped.map(textOf).join("\n")).toContain(DEFAULT_PRESSURE_PROMPTS.softAction);
+    const plan = (modelKey: string) => planContextProjection(messages, state, config, {
+      contextUsage, modelKey, nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+    });
+    expect(plan("a/model").pendingNudge?.text).toContain("role ceiling");
+    expect(plan("unmapped/model").pendingNudge?.text).not.toContain("role ceiling");
+    expect(plan("unmapped/model").pendingNudge?.text).toContain(DEFAULT_PRESSURE_PROMPTS.softAction);
   });
 });
