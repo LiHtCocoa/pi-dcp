@@ -342,21 +342,76 @@ function applyPassivePruning(
   return result;
 }
 
-/** Preserve provenance through earlier content-only extension transforms, e.g. pi-lens edits. */
-function matchesBranchNode(message: StandardAgentMessage, node: DcpRuntimeState["orderedMessages"][number]): boolean {
-  const original = node.message;
-  if (original.role !== message.role || original.timestamp !== message.timestamp) return false;
-  if (original.role === "toolResult" && message.role === "toolResult") {
-    return original.toolCallId === message.toolCallId;
+type BranchNode = DcpRuntimeState["orderedMessages"][number];
+
+/** Identity fields preserved by content-only transforms (e.g. pi-lens edits). */
+function messageIdentity(message: StandardAgentMessage): string {
+  const toolIds = message.role === "toolResult" ? [message.toolCallId]
+    : message.role === "assistant" && Array.isArray(message.content)
+      ? message.content.flatMap((b) => b?.type === "toolCall" ? [b.id] : [])
+      : [];
+  return JSON.stringify([message.role, message.timestamp, toolIds]);
+}
+
+function groupBy<T>(items: Iterable<T>, key: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const k = key(item);
+    const group = groups.get(k);
+    if (group) group.push(item);
+    else groups.set(k, [item]);
   }
-  if (original.role === "assistant" && message.role === "assistant") {
-    const ids = (m: typeof message) => Array.isArray(m.content)
-      ? m.content.flatMap((b) => b?.type === "toolCall" ? [b.id] : []) : [];
-    const expected = ids(original);
-    const actual = ids(message);
-    return expected.length === actual.length && expected.every((id, i) => actual[i] === id);
+  return groups;
+}
+
+/**
+ * Align the persisted standard messages as an ordered subsequence of the request.
+ * Other extensions may inject or convert messages (e.g. pi-bump's invisible Continue).
+ * Such messages have no DCP entry ID and must never be folded, tagged or nudged.
+ * Missing, reordered or ambiguous persisted identities still fail closed.
+ */
+function alignBranchMessages(
+  inputMessages: AgentMessage[],
+  nodes: BranchNode[]
+): Map<number, BranchNode> | undefined {
+  const candidates = inputMessages.flatMap((message, index) =>
+    isStandardAgentMessage(message) ? [{ message, index }] : []);
+  const byIdentity = groupBy(candidates, ({ message }) => messageIdentity(message));
+  const expected = groupBy(nodes, ({ message }) => messageIdentity(message));
+  const positions = new Map<string, number>();
+
+  for (const [identity, originals] of expected) {
+    const matches = byIdentity.get(identity);
+    if (!matches || matches.length < originals.length) return undefined;
+    if (originals.length === 1 && matches.length === 1) {
+      positions.set(originals[0].entryId, matches[0].index);
+      continue;
+    }
+
+    // Timestamp collisions are possible, especially with parallel tool results or
+    // injected user messages. Use exact content only to disambiguate collisions;
+    // the normal unique-identity path still permits content-only transforms.
+    const byContent = groupBy(matches, ({ message }) => canonicalJson(message.content));
+    const expectedContent = groupBy(originals, ({ message }) => canonicalJson(message.content));
+    for (const [content, group] of expectedContent) {
+      const matching = byContent.get(content);
+      // Extra identical candidates are indistinguishable from the durable message.
+      if (!matching || matching.length !== group.length) return undefined;
+      for (let i = 0; i < group.length; i++) {
+        positions.set(group[i].entryId, matching[i].index);
+      }
+    }
   }
-  return true;
+
+  const aligned = new Map<number, BranchNode>();
+  let previous = -1;
+  for (const node of nodes) {
+    const index = positions.get(node.entryId);
+    if (index === undefined || index <= previous) return undefined;
+    aligned.set(index, node);
+    previous = index;
+  }
+  return aligned;
 }
 
 /** No halfway tool batch may be split by a standalone reminder. */
@@ -388,12 +443,11 @@ export function planContextProjection(
   options: ProjectContextOptions = {}
 ): NudgeProjectionPlan {
   const standard = inputMessages.filter(isStandardAgentMessage);
-  if (standard.length !== state.orderedMessages.length ||
-      standard.some((message, i) => !matchesBranchNode(message, state.orderedMessages[i]))) {
-    // Another extension changed the layout. Never fold, tag or replay against a guessed ID.
+  const aligned = alignBranchMessages(inputMessages, state.orderedMessages);
+  if (!aligned) {
+    // Never fold, tag or replay against a guessed durable identity.
     return { messages: inputMessages };
   }
-  let branchIndex = 0;
 
   // Stage 1: Active tree folding + assistant echo stripping
   const stage1: TaggedMessage[] = [];
@@ -401,9 +455,9 @@ export function planContextProjection(
 
   for (let i = 0; i < inputMessages.length; i++) {
     const rawMsg = inputMessages[i];
-    const node = isStandardAgentMessage(rawMsg) ? state.orderedMessages[branchIndex++] : undefined;
+    const node = aligned.get(i);
     if (!node) {
-      // Non-standard message (e.g., compactionSummary, branchSummary, custom): pass through cloned
+      // Non-standard and unmatched injected messages: pass through without DCP IDs.
       stage1.push({
         kind: "passthrough",
         message: deepCloneMessage(rawMsg),
