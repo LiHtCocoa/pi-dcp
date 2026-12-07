@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import piDcpExtension from "../src/index.ts";
 import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
@@ -28,10 +28,13 @@ function fixture() {
   let failing = false;
   let compat = false;
   let attempts = 0;
+  let compressTool: ToolDefinition<Record<string, unknown>, Record<string, unknown>> | undefined;
   const hooks = new Map<string, Hook>();
   piDcpExtension({
     on: (name: string, hook: Hook) => hooks.set(name, hook),
-    registerTool: () => {},
+    registerTool: (definition: ToolDefinition<Record<string, unknown>, Record<string, unknown>>) => {
+      if (definition.name === "compress") compressTool = definition;
+    },
     appendEntry: (type: string, data: unknown) => {
       attempts++;
       if (failing) throw new Error("disk full");
@@ -48,6 +51,8 @@ function fixture() {
     set usage(value: number) { usage = value; }, set failing(value: boolean) { failing = value; },
     set compat(value: boolean) { compat = value; }, get attempts() { return attempts; },
     input, hooks,
+    compress: (callId: string, startId: string, endId: string) =>
+      compressTool!.execute(callId, { startId, endId, title: "Crossed Continue", summary: "Completed both steps", priority: 3 }, undefined, undefined, ctx() as ExtensionToolContext),
     hook: (messages = input()) => hooks.get("context_with_system")!({ messages }, ctx())!.messages,
     tree: (id: string) => { session.branch(id); hooks.get("session_tree")!({}, ctx()); },
     events: () => buildRuntimeStateFromBranch(session.getBranch()).nudgeEvents,
@@ -204,12 +209,149 @@ describe("context_with_system: durable pressure reminders", () => {
     expect(f.attempts).toBe(1);
   }));
 
-  it("leaves the input unchanged on alignment failure and never emits before a successful append", () => run((f) => {
+  it("preserves folds and durable reminders across pi-bump's historical Continue conversion", () => run((f) => {
+    const { u1, a1 } = history(f.session);
+    f.hook(); // Persist an event on m3 before continuing.
+    const [event] = f.events();
+    fold(f.session, [u1, a1]);
+    f.session.appendCustomMessageEntry("__invisible_continue", "", false, {});
+    const bump = (messages: AgentMessage[], timestamp: number): AgentMessage[] =>
+      messages.map((m) => m.role === "custom" && m.customType === "__invisible_continue"
+        ? userMsg("Continue", timestamp) : m);
+
+    const input = bump(f.input(), 100);
+    const before = structuredClone(input);
+    const projected = f.hook(input);
+    expect(input).toEqual(before);
+    expect(projected.map(textOf).join("\n")).toContain("[DCP Block #b1");
+    expect(projected.map(textOf).join("\n")).not.toContain("Completed work.");
+    expect(reminders(projected).map(textOf)).toEqual([event.text]);
+    expect(projected.at(-1)).toEqual(userMsg("Continue", 100));
+    expect(f.hook(bump(f.input(), 101)).at(-1)).toEqual(userMsg("Continue", 101));
+    expect(f.attempts).toBe(1); // Unmatched tail cannot anchor a durable event.
+
+    f.session.appendMessage(assistantMsg("Resumed", 102));
+    f.session.appendCustomMessageEntry("__invisible_continue", "", false, {});
+    f.session.appendMessage(assistantMsg("Resumed again", 103));
+    f.session.appendMessage(userMsg("Next", 104));
+    f.usage = 0;
+    const next = f.hook(bump(f.input(), 105));
+    expect(next.filter((m) => textOf(m) === "Continue")).toHaveLength(2);
+    expect(next.map(textOf)).toContain("Resumed\n@m4@");
+    expect(next.map(textOf)).toContain("Resumed again\n@m5@");
+    expect(textOf(next.at(-1))).toBe("Next\n@m6@");
+    expect(reminders(next).map(textOf)).toEqual([event.text]);
+  }));
+
+  it("folds inserted messages inside the inclusive range and preserves outside messages in order", () => run((f) => {
+    const { u1, a1 } = history(f.session);
+    fold(f.session, [u1, a1]);
+    f.usage = 0;
+    const messages = f.input();
+    const prefix = userMsg("foreign prefix", 42);
+    const inside = userMsg("foreign inside", 43);
+    const suffix = userMsg("foreign suffix", 44);
+    const shifted = [messages[0], prefix, messages[1], inside, ...messages.slice(2), suffix];
+    const out = f.hook(shifted);
+    expect(out.map(textOf)).toEqual([
+      "head", "foreign prefix", expect.stringContaining("[DCP Block #b1"),
+      "mid: preserve prompt/tools", "Continue\n@m3@", "foreign suffix",
+    ]);
+    expect(out.filter((m) => [42, 43, 44].includes(m.timestamp))).toEqual([prefix, suffix]);
+    expect(shifted).toContain(inside);
+    expect(f.attempts).toBe(0);
+  }));
+
+  it("compresses across a persisted invisible Continue with the real compress tool, including on resume", async () => {
+    const f = fixture();
+    try {
+      f.usage = 0;
+      f.session.appendMessage(system("head"));
+      f.session.appendMessage(userMsg("First task", 10));
+      f.session.appendMessage(assistantMsg("First result", 11));
+      f.session.appendCustomMessageEntry("__invisible_continue", "", false, {});
+      f.session.appendMessage(assistantMsg("Second result", 12));
+      f.session.appendCustomMessageEntry("__invisible_continue", "", false, {});
+      f.session.appendMessage(userMsg("Next task", 13));
+      const callId = "compress-cross";
+      f.session.appendMessage(msg({
+        role: "assistant", timestamp: 14,
+        content: [{ type: "toolCall", id: callId, name: "compress", arguments: { startId: "m1", endId: "m3" } }],
+      }));
+      const bump = (messages: AgentMessage[], timestamp: number): AgentMessage[] =>
+        messages.map((m) => m.role === "custom" && m.customType === "__invisible_continue"
+          ? userMsg("Continue", timestamp) : m);
+      const before = f.hook(bump(f.input(), 90));
+      expect(before.filter((m) => textOf(m) === "Continue")).toHaveLength(2);
+      const compressed = await f.compress(callId, "m1", "m3");
+      expect(compressed.isError).not.toBe(true);
+      expect(compressed.details).toMatchObject({ ok: true, alias: "b1", coveredMessageCount: 3 });
+      f.session.appendMessage(toolResultMsg({ toolCallId: callId, toolName: "compress", text: "compressed", timestamp: 15 }));
+
+      const check = (timestamp: number) => {
+        const input = bump(f.input(), timestamp);
+        const projected = f.hook(input);
+        expect(projected.map(textOf)).toEqual([
+          "head", expect.stringContaining("[DCP Block #b1"),
+          "Continue", "Next task\n@m4@", "@m5@", "compressed\n@m6@",
+        ]);
+        expect(projected[2]).toEqual(userMsg("Continue", timestamp));
+        expect(input.filter((m) => textOf(m) === "Continue")).toHaveLength(2);
+      };
+      check(91);
+      const file = f.session.getSessionFile()!;
+      f.session = SessionManager.open(file, f.session.getSessionDir());
+      check(92);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("preserves system/tool control messages inside a folded conversation interval", () => run((f) => {
+    const { u1, a1, u2 } = history(f.session);
+    fold(f.session, [u1, a1, u2]);
+    f.usage = 0;
+    const input = f.input();
+    const mid = input[3];
+    const projected = f.hook(input);
+    expect(projected.map(textOf)).toEqual([
+      "head", expect.stringContaining("[DCP Block #b1"), "mid: preserve prompt/tools",
+    ]);
+    expect(projected.at(-1)).toEqual(mid);
+  }));
+
+  it("disambiguates timestamp collisions by content and rejects indistinguishable duplicates", () => run((f) => {
+    history(f.session);
+    f.usage = 0;
+    const messages = f.input();
+    const foreign = userMsg("foreign at same timestamp", 20);
+    const shifted = [...messages.slice(0, -1), foreign, messages.at(-1)!];
+    const out = f.hook(shifted);
+    expect(out.at(-2)).toEqual(foreign);
+    expect(textOf(out.at(-1))).toBe("Continue\n@m3@");
+    const duplicate = [...messages, structuredClone(messages.at(-1)!)];
+    expect(f.hook(duplicate)).toBe(duplicate);
+    expect(f.attempts).toBe(0);
+  }));
+
+  it("retains content-only transforms on unique identities without tagging injected messages", () => run((f) => {
+    history(f.session);
+    f.usage = 0;
+    const messages = f.input();
+    const edited = userMsg("edited by earlier context hook", 20);
+    const input = [...messages.slice(0, -1), userMsg("Continue", 90), edited];
+    const out = f.hook(input);
+    expect(out.at(-2)).toEqual(userMsg("Continue", 90));
+    expect(textOf(out.at(-1))).toBe("edited by earlier context hook\n@m3@");
+  }));
+
+  it("leaves missing or reordered durable identities unchanged and never emits before a successful append", () => run((f) => {
     history(f.session);
     const messages = f.input();
-    const shifted = [...messages.slice(0, 1), userMsg("foreign", 42), ...messages.slice(2)];
-    expect(f.hook(shifted)).toBe(shifted);
-    expect(f.hook(messages.slice(1, -1))).toEqual(messages.slice(1, -1));
+    const missing = messages.slice(0, -1);
+    expect(f.hook(missing)).toBe(missing);
+    const reordered = [messages[0], messages[2], messages[1], ...messages.slice(3)];
+    expect(f.hook(reordered)).toBe(reordered);
     expect(f.attempts).toBe(0);
     f.failing = true;
     f.usage = 120_000;
