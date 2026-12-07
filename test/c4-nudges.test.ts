@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import piDcpExtension from "../src/index.ts";
 import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
@@ -28,10 +28,13 @@ function fixture() {
   let failing = false;
   let compat = false;
   let attempts = 0;
+  let compressTool: ToolDefinition<Record<string, unknown>, Record<string, unknown>> | undefined;
   const hooks = new Map<string, Hook>();
   piDcpExtension({
     on: (name: string, hook: Hook) => hooks.set(name, hook),
-    registerTool: () => {},
+    registerTool: (definition: ToolDefinition<Record<string, unknown>, Record<string, unknown>>) => {
+      if (definition.name === "compress") compressTool = definition;
+    },
     appendEntry: (type: string, data: unknown) => {
       attempts++;
       if (failing) throw new Error("disk full");
@@ -48,6 +51,8 @@ function fixture() {
     set usage(value: number) { usage = value; }, set failing(value: boolean) { failing = value; },
     set compat(value: boolean) { compat = value; }, get attempts() { return attempts; },
     input, hooks,
+    compress: (callId: string, startId: string, endId: string) =>
+      compressTool!.execute(callId, { startId, endId, title: "Crossed Continue", summary: "Completed both steps", priority: 3 }, undefined, undefined, ctx() as ExtensionToolContext),
     hook: (messages = input()) => hooks.get("context_with_system")!({ messages }, ctx())!.messages,
     tree: (id: string) => { session.branch(id); hooks.get("session_tree")!({}, ctx()); },
     events: () => buildRuntimeStateFromBranch(session.getBranch()).nudgeEvents,
@@ -238,7 +243,7 @@ describe("context_with_system: durable pressure reminders", () => {
     expect(reminders(next).map(textOf)).toEqual([event.text]);
   }));
 
-  it("passes through inserted messages without shifting IDs, even inside a folded range", () => run((f) => {
+  it("folds inserted messages inside the inclusive range and preserves outside messages in order", () => run((f) => {
     const { u1, a1 } = history(f.session);
     fold(f.session, [u1, a1]);
     f.usage = 0;
@@ -250,10 +255,69 @@ describe("context_with_system: durable pressure reminders", () => {
     const out = f.hook(shifted);
     expect(out.map(textOf)).toEqual([
       "head", "foreign prefix", expect.stringContaining("[DCP Block #b1"),
-      "foreign inside", "mid: preserve prompt/tools", "Continue\n@m3@", "foreign suffix",
+      "mid: preserve prompt/tools", "Continue\n@m3@", "foreign suffix",
     ]);
-    expect(out.filter((m) => [42, 43, 44].includes(m.timestamp))).toEqual([prefix, inside, suffix]);
+    expect(out.filter((m) => [42, 43, 44].includes(m.timestamp))).toEqual([prefix, suffix]);
+    expect(shifted).toContain(inside);
     expect(f.attempts).toBe(0);
+  }));
+
+  it("compresses across a persisted invisible Continue with the real compress tool, including on resume", async () => {
+    const f = fixture();
+    try {
+      f.usage = 0;
+      f.session.appendMessage(system("head"));
+      f.session.appendMessage(userMsg("First task", 10));
+      f.session.appendMessage(assistantMsg("First result", 11));
+      f.session.appendCustomMessageEntry("__invisible_continue", "", false, {});
+      f.session.appendMessage(assistantMsg("Second result", 12));
+      f.session.appendCustomMessageEntry("__invisible_continue", "", false, {});
+      f.session.appendMessage(userMsg("Next task", 13));
+      const callId = "compress-cross";
+      f.session.appendMessage(msg({
+        role: "assistant", timestamp: 14,
+        content: [{ type: "toolCall", id: callId, name: "compress", arguments: { startId: "m1", endId: "m3" } }],
+      }));
+      const bump = (messages: AgentMessage[], timestamp: number): AgentMessage[] =>
+        messages.map((m) => m.role === "custom" && m.customType === "__invisible_continue"
+          ? userMsg("Continue", timestamp) : m);
+      const before = f.hook(bump(f.input(), 90));
+      expect(before.filter((m) => textOf(m) === "Continue")).toHaveLength(2);
+      const compressed = await f.compress(callId, "m1", "m3");
+      expect(compressed.isError).not.toBe(true);
+      expect(compressed.details).toMatchObject({ ok: true, alias: "b1", coveredMessageCount: 3 });
+      f.session.appendMessage(toolResultMsg({ toolCallId: callId, toolName: "compress", text: "compressed", timestamp: 15 }));
+
+      const check = (timestamp: number) => {
+        const input = bump(f.input(), timestamp);
+        const projected = f.hook(input);
+        expect(projected.map(textOf)).toEqual([
+          "head", expect.stringContaining("[DCP Block #b1"),
+          "Continue", "Next task\n@m4@", "\n@m5@", "compressed\n@m6@",
+        ]);
+        expect(projected[2]).toEqual(userMsg("Continue", timestamp));
+        expect(input.filter((m) => textOf(m) === "Continue")).toHaveLength(2);
+      };
+      check(91);
+      const file = f.session.getSessionFile()!;
+      f.session = SessionManager.open(file, f.session.getSessionDir());
+      check(92);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("preserves system/tool control messages inside a folded conversation interval", () => run((f) => {
+    const { u1, a1, u2 } = history(f.session);
+    fold(f.session, [u1, a1, u2]);
+    f.usage = 0;
+    const input = f.input();
+    const mid = input[3];
+    const projected = f.hook(input);
+    expect(projected.map(textOf)).toEqual([
+      "head", expect.stringContaining("[DCP Block #b1"), "mid: preserve prompt/tools",
+    ]);
+    expect(projected.at(-1)).toEqual(mid);
   }));
 
   it("disambiguates timestamp collisions by content and rejects indistinguishable duplicates", () => run((f) => {
