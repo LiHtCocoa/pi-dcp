@@ -293,7 +293,7 @@ describe("context_with_system: durable pressure reminders", () => {
         const projected = f.hook(input);
         expect(projected.map(textOf)).toEqual([
           "head", expect.stringContaining("[DCP Block #b1"),
-          "Continue", "Next task\n@m4@", "\n@m5@", "compressed\n@m6@",
+          "Continue", "Next task\n@m4@", "@m5@", "compressed\n@m6@",
         ]);
         expect(projected[2]).toEqual(userMsg("Continue", timestamp));
         expect(input.filter((m) => textOf(m) === "Continue")).toHaveLength(2);
