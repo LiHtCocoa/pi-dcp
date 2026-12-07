@@ -270,6 +270,17 @@ describe("context_with_system: durable pressure reminders", () => {
     expect(f.attempts).toBe(0);
   }));
 
+  it("retains content-only transforms on unique identities without tagging injected messages", () => run((f) => {
+    history(f.session);
+    f.usage = 0;
+    const messages = f.input();
+    const edited = userMsg("edited by earlier context hook", 20);
+    const input = [...messages.slice(0, -1), userMsg("Continue", 90), edited];
+    const out = f.hook(input);
+    expect(out.at(-2)).toEqual(userMsg("Continue", 90));
+    expect(textOf(out.at(-1))).toBe("edited by earlier context hook\n@m3@");
+  }));
+
   it("leaves missing or reordered durable identities unchanged and never emits before a successful append", () => run((f) => {
     history(f.session);
     const messages = f.input();
