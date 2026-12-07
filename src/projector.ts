@@ -367,7 +367,8 @@ function groupBy<T>(items: Iterable<T>, key: (item: T) => string): Map<string, T
 /**
  * Align the persisted standard messages as an ordered subsequence of the request.
  * Other extensions may inject or convert messages (e.g. pi-bump's invisible Continue).
- * Such messages have no DCP entry ID and must never be folded, tagged or nudged.
+ * Such messages have no DCP entry ID: they can be covered by a block's interval,
+ * but never independently tagged or used as durable nudge anchors.
  * Missing, reordered or ambiguous persisted identities still fail closed.
  */
 function alignBranchMessages(
@@ -414,6 +415,42 @@ function alignBranchMessages(
   return aligned;
 }
 
+type FoldInterval = { block: HydratedDcpBlock; start: number; end: number };
+
+/**
+ * A persisted block owns an inclusive runtime interval, not just a set of
+ * matched messages. Its first/last surviving leaf entries anchor the interval;
+ * intervening injected conversation messages are covered without assigning IDs.
+ * Reject corrupt overlapping/non-contiguous ownership before removing anything.
+ */
+function resolveFoldIntervals(
+  aligned: Map<number, BranchNode>,
+  state: DcpRuntimeState
+): Map<number, FoldInterval> | undefined {
+  const intervals = new Map<string, FoldInterval>();
+  const ownerAt = new Map<number, string>();
+  for (const [index, node] of aligned) {
+    const block = state.entryToBlockChain.get(node.entryId)?.at(-1);
+    if (!block) continue;
+    ownerAt.set(index, block.blockId);
+    const range = intervals.get(block.blockId);
+    if (range) range.end = index;
+    else intervals.set(block.blockId, { block, start: index, end: index });
+  }
+
+  const byStart = new Map<number, FoldInterval>();
+  let previousEnd = -1;
+  for (const range of intervals.values()) {
+    if (range.start <= previousEnd) return undefined;
+    for (let i = range.start; i <= range.end; i++) {
+      if (aligned.has(i) && ownerAt.get(i) !== range.block.blockId) return undefined;
+    }
+    byStart.set(range.start, range);
+    previousEnd = range.end;
+  }
+  return byStart;
+}
+
 /** No halfway tool batch may be split by a standalone reminder. */
 function isSafeBoundary(messages: StandardAgentMessage[]): boolean {
   const tail = messages.at(-1);
@@ -449,39 +486,42 @@ export function planContextProjection(
     return { messages: inputMessages };
   }
 
-  // Stage 1: Active tree folding + assistant echo stripping
+  const intervals = resolveFoldIntervals(aligned, state);
+  if (!intervals) return { messages: inputMessages };
+
+  // Stage 1: Fold inclusive runtime intervals in place, preserving order outside them.
   const stage1: TaggedMessage[] = [];
-  const emittedTopBlocks = new Set<string>();
+  let coveredThrough = -1;
 
   for (let i = 0; i < inputMessages.length; i++) {
     const rawMsg = inputMessages[i];
-    const node = aligned.get(i);
-    if (!node) {
-      // Non-standard and unmatched injected messages: pass through without DCP IDs.
-      stage1.push({
-        kind: "passthrough",
-        message: deepCloneMessage(rawMsg),
-      });
+    if (i <= coveredThrough) {
+      // System messages carry Pi's prompt/tool configuration, not conversational
+      // history. Preserve control-plane updates in their original traversal order.
+      if (rawMsg.role === "system") {
+        stage1.push({ kind: "passthrough", message: deepCloneMessage(rawMsg) });
+      }
       continue;
     }
 
-    const chain = state.entryToBlockChain.get(node.entryId);
-    if (chain && chain.length > 0) {
-      const topBlock = chain[chain.length - 1];
-      if (!emittedTopBlocks.has(topBlock.blockId)) {
-        emittedTopBlocks.add(topBlock.blockId);
-        stage1.push({
-          kind: "synthetic_block",
-          alias: topBlock.alias,
-          message: {
-            role: "user",
-            content: buildBlockPlaceholderText(topBlock),
-            timestamp: topBlock.createdAt,
-          },
-        });
-      }
-      // Original message covered by topBlock is folded out of the projected context
-    } else if (isStandardAgentMessage(rawMsg)) {
+    const interval = intervals.get(i);
+    if (interval) {
+      const { block, end } = interval;
+      stage1.push({
+        kind: "synthetic_block",
+        alias: block.alias,
+        message: {
+          role: "user",
+          content: buildBlockPlaceholderText(block),
+          timestamp: block.createdAt,
+        },
+      });
+      coveredThrough = end;
+      continue;
+    }
+
+    const node = aligned.get(i);
+    if (node && isStandardAgentMessage(rawMsg)) {
       const cloned = deepCloneMessage(rawMsg);
       const cleaned =
         cloned.role === "assistant" ? stripAssistantMessageEcho(cloned) : cloned;
@@ -493,6 +533,7 @@ export function planContextProjection(
         message: cleaned,
       });
     } else {
+      // Unmatched messages outside folded intervals keep their original order and no DCP ID.
       stage1.push({ kind: "passthrough", message: deepCloneMessage(rawMsg) });
     }
   }
