@@ -10,6 +10,7 @@ import {
   type MessageContentBlock,
   type PiDcpConfig,
   type StandardAgentMessage,
+  type VisibleContextBlock,
   isStandardAgentMessage,
 } from "./types.ts";
 
@@ -38,6 +39,8 @@ export interface ProjectContextOptions {
 export interface NudgeProjectionPlan {
   /** Base projection including only previously persisted reminders. */
   messages: AgentMessage[];
+  /** Logical, visible text bodies; no synthetic headers, markers or reminders. */
+  visibleBlocks?: ReadonlyMap<string, VisibleContextBlock>;
   pendingNudge?: DcpNudgeEventV1;
   pressure?: NudgePressure;
 }
@@ -91,6 +94,25 @@ export function canonicalJson(value: unknown): string {
   const keys = Object.keys(obj).sort();
   const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`);
   return `{${entries.join(",")}}`;
+}
+
+/** A textual view of the same content the request carries, not a read of the raw log.
+ * Structured tool calls are rendered as inert text; thinking and images are not copied.
+ */
+function visibleMessageText(message: StandardAgentMessage): string | undefined {
+  if (typeof message.content === "string") return message.content;
+  const parts: string[] = [];
+  for (const block of message.content) {
+    if (block.type === "text") parts.push(block.text);
+    else if (block.type === "toolCall") {
+      try {
+        parts.push(`[toolCall:${block.name}] ${JSON.stringify(block.arguments ?? {})}`);
+      } catch {
+        // An unrenderable content block is not a textual reference target.
+      }
+    }
+  }
+  return parts.length ? parts.join("\n") : undefined;
 }
 
 function buildBlockPlaceholderText(block: HydratedDcpBlock): string {
@@ -538,6 +560,24 @@ export function planContextProjection(
     }
   }
 
+  // Capture logical block/user bodies BEFORE role normalization merges their boundaries.
+  // Non-user messages are refreshed after passive pruning below.
+  const visibleBlocks = config.inlineReferences?.enabled
+    ? new Map<string, VisibleContextBlock>()
+    : undefined;
+  if (visibleBlocks) {
+    for (const item of stage1) {
+      if (item.kind === "synthetic_block") {
+        const id = state.blockAliasToId.get(item.alias);
+        const block = id && state.blocksById.get(id);
+        if (block) visibleBlocks.set(item.alias, { kind: "block", id: block.blockId, text: block.summary });
+      } else if (item.kind === "active_message" && item.message.role === "user") {
+        const text = visibleMessageText(item.message);
+        if (text !== undefined) visibleBlocks.set(item.alias, { kind: "message", id: item.entryId, text });
+      }
+    }
+  }
+
   // Stage 1b: Adjacent role normalization for synthetic blocks
   // Prevents consecutive `user`-role messages when multiple top-level blocks are adjacent
   // or when a synthetic block immediately precedes an active `user` message.
@@ -570,6 +610,13 @@ export function planContextProjection(
 
   // Stage 2: Optional stateless passive pruning (only on active uncompressed messages)
   const stage2 = applyPassivePruning(normalized, config.passivePruning);
+  if (visibleBlocks) {
+    for (const item of stage2) {
+      if (item.kind !== "active_message" || item.message.role === "user") continue;
+      const text = visibleMessageText(item.message);
+      if (text !== undefined) visibleBlocks.set(item.alias, { kind: "message", id: item.entryId, text });
+    }
+  }
 
   // Stage 3: Short alias marker injection (\n@mN@) on active messages only
   const stage3: TaggedMessage[] = stage2.map((item) => {
@@ -600,19 +647,20 @@ export function planContextProjection(
 
   const { contextUsage, nudgeTracker, modelKey, createdAt } = options;
   const tail = stage3.at(-1);
-  if (!contextUsage || !nudgeTracker || tail?.kind !== "active_message") return { messages };
+  const projection = visibleBlocks ? { messages, visibleBlocks } : { messages };
+  if (!contextUsage || !nudgeTracker || tail?.kind !== "active_message") return projection;
   const pressure = evaluateNudgePressure(state, config, nudgeTracker, contextUsage, modelKey);
   if (
     createdAt === undefined || state.nudgesByAfterEntryId.has(tail.entryId) ||
     // Recovery omits the failed assistant/tool batch. Even if this reveals a different
     // anchor, it is a retry of the preceding request, not a new delivery opportunity.
     state.hasOmittedTail || !isSafeBoundary(standard)
-  ) return { messages, pressure };
+  ) return { ...projection, pressure };
 
   const strategy = options.requiresAssistantAfterToolResult && tail.message.role === "toolResult"
     ? "tail-append" : "user-event";
   const pendingNudge = createNudgeEvent(tail.entryId, strategy, state, config, pressure, createdAt, modelKey);
-  return { messages, pressure, pendingNudge };
+  return { ...projection, pressure, pendingNudge };
 }
 
 /** Read-only projection for callers that do not commit new reminders. */

@@ -10,6 +10,7 @@ export const BASE_PROTECTED_TOOLS = ["compress"] as const;
 
 export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   enabled: true,
+  inlineReferences: { enabled: false },
   disabledModels: [],
   modelRoles: {},
   roles: {},
@@ -300,6 +301,9 @@ function mergeConfigLayer(
 
   return {
     enabled: asBool(override.enabled, base.enabled),
+    inlineReferences: {
+      enabled: asBool(asObject(override.inlineReferences).enabled, base.inlineReferences.enabled),
+    },
     disabledModels: asStringArray(override.disabledModels, base.disabledModels),
     modelRoles: mergeModelRoles(base.modelRoles, override.modelRoles),
     roles: mergeRoles(base.roles, override.roles, warnings),

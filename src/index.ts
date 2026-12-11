@@ -12,7 +12,8 @@ import {
 } from "./id-space.ts";
 import { commitNudgePressure, DcpNudgeTracker } from "./nudges.ts";
 import { deliverNudge, planContextProjection } from "./projector.ts";
-import { DCP_SYSTEM_PROMPT } from "./prompts.ts";
+import { DCP_INLINE_REFERENCE_PROMPT, DCP_SYSTEM_PROMPT } from "./prompts.ts";
+import type { InlineDiagnostic } from "./inline.ts";
 import {
   cleanupExpiredRecallFiles,
   enrichSessionSearchResult,
@@ -29,6 +30,8 @@ import {
   type DcpChildRef,
   type DcpRuntimeState,
   type PiDcpConfig,
+  type VisibleContextBlock,
+  type TimelineSlot,
 } from "./types.ts";
 import { findActiveTurnStartSlotIdx, validateCompressRange } from "./validator.ts";
 
@@ -59,6 +62,37 @@ export const CompressParams = Type.Object({
     })
   ),
 });
+
+interface VisibleSnapshot {
+  sessionId: string;
+  leafId: string | null;
+  modelKey: string | undefined;
+  blocks: ReadonlyMap<string, VisibleContextBlock>;
+}
+
+/** Only the intersection of the originating request and the validated range is readable. */
+export function buildInlineScope(
+  blocks: ReadonlyMap<string, VisibleContextBlock> | undefined,
+  slots: readonly TimelineSlot[]
+): ReadonlyMap<string, string> {
+  const scope = new Map<string, string>();
+  if (!blocks) return scope;
+  for (const slot of slots) {
+    const visible = blocks.get(slot.alias);
+    const id = slot.kind === "message" ? slot.entryId : slot.blockId;
+    if (visible?.kind === slot.kind && visible.id === id) scope.set(slot.alias, visible.text);
+  }
+  return scope;
+}
+
+function sameRange(a: readonly TimelineSlot[], b: readonly TimelineSlot[]): boolean {
+  return a.length === b.length && a.every((slot, i) => {
+    const other = b[i];
+    return slot.kind === "message"
+      ? other.kind === "message" && slot.entryId === other.entryId
+      : other.kind === "block" && slot.blockId === other.blockId;
+  });
+}
 
 function formatStatusBar(state: DcpRuntimeState): string | undefined {
   const topBlocks = getTopLevelBlocks(state);
@@ -102,6 +136,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   const nudgeTracker = new DcpNudgeTracker();
   let config: PiDcpConfig = loadPiDcpConfig();
   let lastModelKey: string | undefined;
+  let visibleSnapshot: VisibleSnapshot | undefined;
+  let branchEpoch = 0;
+  const clearSnapshot = () => { visibleSnapshot = undefined; branchEpoch++; };
 
   const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
     stateCache.invalidate();
@@ -120,6 +157,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       projectTrusted: ctx.isProjectTrusted?.() ?? true,
     });
     config = loaded.config;
+    clearSnapshot();
     lastModelKey = getModelKey(ctx);
     nudgeTracker.clear();
 
@@ -138,6 +176,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   // Lifecycle 2: session_tree (/tree navigation and /undo)
   pi.on("session_tree", async (_event, ctx) => {
     // Switching branch invalidates the previous branch's incremental watermark
+    clearSnapshot();
     nudgeTracker.clear();
     rebuildAndRefresh(ctx);
   });
@@ -145,6 +184,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   // Lifecycle 3: session_shutdown (clear in-memory cache and status indicator)
   pi.on("session_shutdown", async (_event, ctx) => {
     stateCache.invalidate();
+    clearSnapshot();
     nudgeTracker.clear();
     if (ctx.hasUI) {
       ctx.ui.setStatus("pi-dcp", undefined);
@@ -162,7 +202,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       isEnabledForCtx(ctx) && config.prompts.injectSystemPrompt && compressActive;
 
     if (shouldInject) {
-      sections.dcp = DCP_SYSTEM_PROMPT;
+      sections.dcp = config.inlineReferences.enabled
+        ? DCP_SYSTEM_PROMPT + "\n\n" + DCP_INLINE_REFERENCE_PROMPT
+        : DCP_SYSTEM_PROMPT;
     } else {
       delete sections.dcp;
     }
@@ -183,6 +225,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
   // Run after legacy context transforms and pi-lens; keep system/tool patches in place.
   pi.on("context_with_system", (event, ctx) => {
+    // Never reuse a prior request's snapshot if projection fails or DCP is disabled.
+    visibleSnapshot = undefined;
     const modelKey = getModelKey(ctx);
     if (modelKey !== lastModelKey) {
       nudgeTracker.clear();
@@ -204,6 +248,14 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       requiresAssistantAfterToolResult:
         compat && "requiresAssistantAfterToolResult" in compat && compat.requiresAssistantAfterToolResult === true,
     });
+    if (plan.visibleBlocks) {
+      visibleSnapshot = {
+        sessionId: ctx.sessionManager.getSessionId(),
+        leafId: state.leafId,
+        modelKey,
+        blocks: plan.visibleBlocks,
+      };
+    }
     if (!usage || !plan.pressure) return { messages: plan.messages };
 
     if (plan.pendingNudge) {
@@ -260,10 +312,10 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     },
     async execute(executionId, params, _signal, _onUpdate, ctx) {
       const toolCallId = transcriptCalls.get(executionId) ?? executionId;
-      const state = stateCache.getOrRebuild(ctx.sessionManager);
-      const activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
+      let state = stateCache.getOrRebuild(ctx.sessionManager);
+      let activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
 
-      const validation = validateCompressRange(state, params.startId, params.endId, {
+      let validation = validateCompressRange(state, params.startId, params.endId, {
         currentToolCallId: toolCallId,
         activeTurnStartSlotIdx,
       });
@@ -283,7 +335,67 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       }
 
       const trimmedTitle = params.title.trim().slice(0, 80);
-      const trimmedSummary = params.summary.trim();
+      let trimmedSummary = params.summary.trim();
+      let inlineDiagnostics: InlineDiagnostic[] = [];
+      let marginalSavedChars: number | undefined;
+      if (config.inlineReferences.enabled && isEnabledForCtx(ctx) && params.summary.includes("![[")) {
+        const snapshot = visibleSnapshot;
+        const sessionId = ctx.sessionManager.getSessionId();
+        const epoch = branchEpoch;
+        const inBranch = snapshot?.leafId === null || ctx.sessionManager.getBranch().some(e => e.id === snapshot?.leafId);
+        const scope = buildInlineScope(
+          snapshot?.sessionId === sessionId && snapshot.modelKey === getModelKey(ctx) && inBranch
+            ? snapshot.blocks : undefined,
+          validation.slots
+        );
+        const selected = validation.slots;
+        try {
+          // Lazy-load Markdown only when the feature is used. Parse before trimming so
+          // indented code and the exact replacement text keep their original semantics.
+          const { materializeSummary } = await import("./inline.ts");
+          const result = await materializeSummary(params.summary, scope, _signal);
+          trimmedSummary = result.text;
+          inlineDiagnostics = result.diagnostics;
+        } catch {
+          // An enhancement failure never rejects an otherwise valid compression.
+          inlineDiagnostics = [{ code: "evaluation_failed" }];
+          trimmedSummary = params.summary;
+        }
+
+        // Worker evaluation introduced an await into the previously synchronous
+        // transaction. Never append to a different branch or a changed range.
+        if (epoch !== branchEpoch || sessionId !== ctx.sessionManager.getSessionId()) {
+          return {
+            content: [{ type: "text", text: "[DCP] Session or branch changed during compression; no block was written." }],
+            details: { ok: false },
+            isError: true,
+          };
+        }
+        state = stateCache.getOrRebuild(ctx.sessionManager);
+        activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
+        validation = validateCompressRange(state, params.startId, params.endId, {
+          currentToolCallId: toolCallId, activeTurnStartSlotIdx,
+        });
+        if (!validation.ok) {
+          return {
+            content: [{ type: "text", text: formatCompressErrorResponse(state, validation.errors,
+              { currentToolCallId: toolCallId, activeTurnStartSlotIdx }, validation.alignedSuggestion) }],
+            details: { ok: false, errors: validation.errors },
+            isError: true,
+          };
+        }
+        if (!sameRange(selected, validation.slots)) {
+          return {
+            content: [{ type: "text", text: "[DCP] Compression range changed during evaluation; no block was written." }],
+            details: { ok: false },
+            isError: true,
+          };
+        }
+        if (scope.size === selected.length) {
+          marginalSavedChars = [...scope.values()].reduce((sum, text) => sum + text.length, 0)
+            - trimmedTitle.length - trimmedSummary.length;
+        }
+      }
       const priority = Math.min(5, Math.max(1, Math.round(params.priority ?? 3)));
 
       const children: DcpChildRef[] = validation.slots.map((slot) =>
@@ -330,7 +442,10 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         : `[DCP] Compressed (${validation.startAlias}..${validation.endAlias}) -> ${record.blockId}.`;
 
       return {
-        content: [{ type: "text", text: successText }],
+        content: [{ type: "text", text: successText
+          + (inlineDiagnostics.length ? "\nInline notes: " + inlineDiagnostics.slice(0, 8).map(d => d.code + (d.id ? " (" + d.id + ")" : "")).join(", ")
+            + (inlineDiagnostics.length > 8 ? ` (+${inlineDiagnostics.length - 8} more)` : "") : "")
+          + (marginalSavedChars !== undefined ? `\nEstimated visible-body change: ${-marginalSavedChars} chars (negative means smaller).` : "") }],
         details: {
           ok: true,
           blockId: record.blockId,
@@ -339,6 +454,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
           coveredMessageCount: record.coveredMessageCount,
           estimatedSavedChars: record.estimatedSavedChars,
           estimatedSavedTokens: estimateTokensFromChars(record.estimatedSavedChars),
+          ...(inlineDiagnostics.length ? { inlineDiagnostics } : {}),
+          ...(marginalSavedChars !== undefined ? { marginalSavedChars } : {}),
         },
       };
     },
