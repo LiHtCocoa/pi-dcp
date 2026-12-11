@@ -115,7 +115,7 @@ function visibleMessageText(message: StandardAgentMessage): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
-function buildBlockPlaceholderText(block: HydratedDcpBlock): string {
+export function buildBlockPlaceholderText(block: HydratedDcpBlock): string {
   return `[DCP Block #${block.alias} | depth:${block.depth} | priority:${block.priority} | covers ${block.coveredMessageCount} msgs | ${block.title}]\n${block.summary}`;
 }
 
