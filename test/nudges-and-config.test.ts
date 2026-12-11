@@ -852,3 +852,23 @@ describe("static model role policies", () => {
     expect(plan("unmapped/model").pendingNudge?.text).toContain(DEFAULT_PRESSURE_PROMPTS.softAction);
   });
 });
+
+describe("inlineReferences config", () => {
+  it("defaults off and honors trusted project override", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-inline-config-"));
+    try {
+      const globalConfigPath = path.join(dir, "global.json");
+      const projectConfigPath = path.join(dir, "project.json");
+      const opts = { globalConfigPath, projectConfigPath };
+      expect(DEFAULT_PI_DCP_CONFIG.inlineReferences.enabled).toBe(false);
+      fs.writeFileSync(globalConfigPath, JSON.stringify({ inlineReferences: { enabled: true } }));
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ inlineReferences: { enabled: false } }));
+      expect(loadPiDcpConfigWithWarnings(opts).config.inlineReferences.enabled).toBe(false);
+      expect(loadPiDcpConfigWithWarnings({ ...opts, projectTrusted: false }).config.inlineReferences.enabled).toBe(true);
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ inlineReferences: { enabled: "invalid" } }));
+      expect(loadPiDcpConfigWithWarnings(opts).config.inlineReferences.enabled).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

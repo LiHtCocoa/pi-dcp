@@ -3,7 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { assistantMsg, blocksOf, msg, textOf, userMsg } from "./helpers.ts";
 import { DEFAULT_PI_DCP_CONFIG } from "../src/config.ts";
-import { projectContextMessages } from "../src/projector.ts";
+import { planContextProjection, projectContextMessages } from "../src/projector.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
 
@@ -116,6 +116,20 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     expect(textCombined).toContain("[DCP Block #b1 | depth:0 | priority:2 | covers 2 msgs | Task 1]");
     expect(textCombined).toContain("[DCP Block #b2 | depth:0 | priority:3 | covers 2 msgs | Task 2]");
     expect(textCombined).toContain("u3 active\n@m5@");
+
+    const plan = planContextProjection(msgs, state, {
+      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },
+    });
+    expect(plan.messages).toEqual(projected);
+    expect([...plan.visibleBlocks!]).toEqual([
+      ["b1", { kind: "block", id: "blk_1", text: "Did task 1" }],
+      ["b2", { kind: "block", id: "blk_2", text: "Did task 2" }],
+      ["m5", { kind: "message", id: "e5", text: "u3 active" }],
+    ]);
+    expect(planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG).visibleBlocks).toBeUndefined();
+    expect(planContextProjection([], state, {
+      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },
+    }).visibleBlocks).toBeUndefined();
   });
 
   it("applies all 3 passive pruning rules only outside protectedRecentTurns without mutating input", () => {
@@ -225,5 +239,14 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     expect(textOf(projected[4])).toContain(
       "Command failed with exit code 1"
     );
+
+    const visible = planContextProjection(msgs, state, {
+      ...config, inlineReferences: { enabled: true },
+    });
+    expect(visible.messages).toEqual(projected);
+    expect(visible.visibleBlocks?.get("m3")?.text).toBe("[DCP deduped: identical call superseded by later output]");
+    expect(visible.visibleBlocks?.get("m2")?.text).toContain("[DCP superseded: file later overwritten]");
+    expect(visible.visibleBlocks?.get("m2")?.text).not.toContain(bigFailedInput);
+    expect(visible.visibleBlocks?.get("m14")?.text).toBe("latest read content");
   });
 });

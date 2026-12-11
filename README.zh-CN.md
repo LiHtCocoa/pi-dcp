@@ -87,6 +87,36 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 容错解析让 `@m0012@`、`#b01`、`m12:3`、` M5 ` 都归一化成同一个 ID。
 
+### 内联上下文引用（可选）
+
+在全局 `~/.pi/agent/pi-dcp.json` 或可信项目的 `.pi/pi-dcp.json` 中开启：
+
+```json
+{
+  "inlineReferences": { "enabled": true }
+}
+```
+
+仍然只使用原有 `compress` 工具，摘要 Markdown 可以混合自然语言和原文摘录：
+
+```markdown
+关键实现：
+![[m12]]
+
+失败的测试：
+![[match(m18, /^FAIL.*$/gm)]]
+
+此前的决策见 [[b2]]。
+```
+
+- `![[mN]]` / `![[bK]]` 仅展开本次压缩区间内、当前 DCP 投影可见的正文。引用已有摘要块时只读取其当前正文，不展开隐藏的子块。工具调用参数以普通文本表示；不复制图片、私有推理及 DCP 控制信息。
+- `match` 使用原生 JS 正则，默认返回第一个完整匹配，`g` 返回全部匹配并以换行分隔。支持嵌套 `match`。
+- 不可见、范围外、非法或超时的表达式原样保留；合法正则无匹配时插入空文本。诊断出现在成功的工具结果中，不因这些情况拒绝压缩。
+- 遵循 CommonMark 的代码跨度、围栏/缩进代码块和反斜杠转义规则。普通 `[[mN]]` 不展开。允许重复引用和任意顺序，只求值新摘要中的表达式，插入的文本不再次解析。
+- 求值结果仍然持久化为 schema v1 普通 Markdown。之后的压缩、分支切换、召回或关闭该功能不会重新解释已保存的摘要；需要历史信息时通过 `session_search` 召回。
+
+默认关闭。正则在有资源上限的独立 Worker 中运行，不执行任意代码。启用时会在 DCP 系统提示中介绍语法（若系统提示未关闭），不增加工具或迁移旧会话。
+
 ## 投影：模型实际看到什么
 
 每次请求都经过一个纯函数（不写盘、不改输入）：
@@ -130,6 +160,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 ```json
 {
   "enabled": true,
+  "inlineReferences": { "enabled": false },
   "disabledModels": [],
   "modelRoles": {},
   "roles": {},

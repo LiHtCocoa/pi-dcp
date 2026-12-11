@@ -164,8 +164,16 @@ export interface DcpRuntimeState {
   blockToLeafEntryIds: Map<string, string[]>;
 }
 
+export interface VisibleContextBlock {
+  /** Branch-local alias is the map key; this immutable identity guards alias reuse. */
+  kind: "message" | "block";
+  id: string;
+  text: string;
+}
+
 export interface PiDcpConfig {
   enabled: boolean;
+  inlineReferences: { enabled: boolean };
   disabledModels: string[];
   /** Exact provider/modelId -> role name. No default role or runtime selection. */
   modelRoles: Record<string, string>;

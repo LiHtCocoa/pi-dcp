@@ -15,6 +15,14 @@ export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working
 - Markers: \`@mN@\`, \`[DCP Block #bK ...]\`, and \`<dcp-system-reminder>\` are environment-injected metadata—never output, repeat, or invent them.
 - Pressure reminders are snapshots from the time they were sent. Always follow the latest visible ID space and compression results over older reminders.`;
 
+/** Optional enhancement, advertised only when enabled. */
+export const DCP_INLINE_REFERENCE_PROMPT = [
+  "Summaries support Markdown embeds: ![[m12]] or ![[b3]] copies the visible text body of a message or block within the selected compression range.",
+  "Use ![[match(m12, /pattern/g)]] to extract full matches with JavaScript regular expressions (first match without g; newline-separated matches with g).",
+  "References outside the range or not currently visible remain literal. Embeds are evaluated once, never recursively.",
+  "Use backticks, code blocks, or Markdown escapes to write literal expressions. Failed expressions remain literal; a regex with no matches inserts no text. Compression still succeeds. Use session_search to recover archived details.",
+].join("\n");
+
 /** Two-tier pressure level: a soft fold-now hint, or a ceiling stop-and-compress warning. */
 export type PressureLevel = "none" | "soft" | "critical";
 
