@@ -37,9 +37,15 @@ class RegexRunner {
     const timeout = Math.min(REGEX_TIMEOUT_MS, this.deadline - Date.now());
     if (timeout <= 0 || this.signal?.aborted) return { code: "timeout" };
     try {
-      const worker = this.worker ??= new Worker(new URL("./regex-worker.mjs", import.meta.url), {
-        resourceLimits: { maxOldGenerationSizeMb: 64 },
-      });
+      if (!this.worker) {
+        const worker = new Worker(new URL("./regex-worker.mjs", import.meta.url), {
+          resourceLimits: { maxOldGenerationSizeMb: 64 },
+        });
+        // Also cover an error emitted while idle or after timeout cleanup.
+        worker.on("error", () => {});
+        this.worker = worker;
+      }
+      const worker = this.worker;
       return await new Promise<Evaluation>(resolve => {
         let settled = false;
         const finish = (result: Evaluation, terminate = false) => {

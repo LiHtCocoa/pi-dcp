@@ -260,6 +260,66 @@ describe("end-to-end integration: pi-dcp standalone", () => {
   });
 });
 
+describe("inline references: real compress integration", () => {
+  it("persists materialized Markdown once, scopes it to the visible range, and keeps failures non-fatal", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-inline-"));
+    try {
+      fs.mkdirSync(path.join(dir, ".pi"));
+      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: true } }));
+      const runtime = new MockPiRuntime(dir);
+      piDcpExtension(runtime.api);
+      await runtime.emitSessionStart();
+      runtime.appendMessage({ role: "user", content: "original instruction", timestamp: 1 } as AgentMessage);
+      runtime.appendMessage({ role: "assistant", content: [{ type: "text", text: "FAIL parser\n![[m1]]" }], timestamp: 2 } as unknown as AgentMessage);
+      const fork = runtime.appendMessage({ role: "user", content: "outside", timestamp: 3 } as AgentMessage);
+      await runtime.runContextHook();
+
+      const first = await runtime.callTool("compress", {
+        startId: "m1", endId: "m2", title: "first",
+        summary: "![[m2]] | ![[match(m2, /FAIL.*/ )]] | ![[match(m2, /missing/)]] | ![[m3]]",
+      });
+      expect(first.isError).toBeFalsy();
+      expect(first.details?.inlineDiagnostics).toEqual([
+        { code: "no_match", id: "m2" }, { code: "unresolved", id: "m3" },
+      ]);
+      const rawBlocks = () => runtime.sessionManager.getBranch().filter(
+        (e): e is Extract<SessionEntry, { type: "custom" }> => e.type === "custom" && e.customType === "pi-dcp:block"
+      ).map(e => e.data as { version: number; summary: string });
+      expect(rawBlocks()[0]).toMatchObject({
+        version: 1, summary: "FAIL parser\n![[m1]] | FAIL parser |  | ![[m3]]",
+      });
+      await runtime.runContextHook();
+      const merged = await runtime.callTool("compress", {
+        startId: "b1", endId: "m3", title: "merged",
+        summary: "![[b1]] / ![[m3]]",
+      });
+      expect(merged.isError).toBeFalsy();
+      expect(rawBlocks()[1].summary).toBe("FAIL parser\n![[m1]] | FAIL parser |  | ![[m3]] / outside");
+
+      // Restore a branch, but deliberately do not project it. A stale alias cannot be used.
+      await runtime.navigateTree(fork.id);
+      const withoutSnapshot = await runtime.callTool("compress", {
+        startId: "m1", endId: "m2", title: "new branch", summary: "![[m2]]",
+      });
+      expect(withoutSnapshot.isError).toBeFalsy();
+      expect(rawBlocks()[0].summary).toBe("![[m2]]");
+
+      await runtime.navigateTree(fork.id);
+      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: false } }));
+      await runtime.emitSessionStart();
+      await runtime.runContextHook();
+      const disabled = await runtime.callTool("compress", {
+        startId: "m1", endId: "m2", title: "disabled", summary: "![[m2]]",
+      });
+      expect(disabled.isError).toBeFalsy();
+      expect(disabled.details?.inlineDiagnostics).toBeUndefined();
+      expect(rawBlocks()[0].summary).toBe("![[m2]]");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe.skipIf(!hasSibling)("end-to-end integration: pi-session-search + pi-dcp", () => {
   it("supports full lifecycle: 2x compress -> recursive merge -> hallucinated ID recovery -> /undo & /tree -> synchronous recall enrichment", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-full-"));

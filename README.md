@@ -92,6 +92,36 @@ error that contains:
 
 Fault-tolerant parsing means `@m0012@`, `#b01`, `m12:3`, and ` M5 ` all normalize to the same IDs.
 
+### Inline context references (opt-in)
+
+Enable in `~/.pi/agent/pi-dcp.json` or a trusted workspace's `.pi/pi-dcp.json`:
+
+```json
+{
+  "inlineReferences": { "enabled": true }
+}
+```
+
+The existing `compress.summary` Markdown can then mix generated notes and verbatim excerpts:
+
+```markdown
+The parser's current implementation:
+![[m12]]
+
+Relevant failing tests:
+![[match(m18, /^FAIL.*$/gm)]]
+
+Prior decision: [[b2]]
+```
+
+- `![[mN]]` / `![[bK]]` embeds a visible text body **within the selected compression range**. Use the canonical IDs shown in the current context. A block embeds its current summary, not its hidden descendants. Tool-call arguments are represented as inert text; images, private reasoning and DCP control metadata are not embedded.
+- `![[match(mN, /pattern/flags)]]` selects full matches using native JavaScript RegExp. Without `g`, it takes the first match; with `g`, matches are joined with newlines. Nested `match` calls can refine the selection.
+- Plain `[[mN]]`, embeds outside the range or not visible, and invalid or timed-out expressions remain literal. A valid regex with no match inserts no text. The success response reports bounded diagnostics; none of these cases rejects an otherwise valid compression.
+- CommonMark code spans, fenced/indented code blocks and escaped openers are literal. Repeated embeds and arbitrary ordering are allowed. Only expressions in the newly authored Markdown are evaluated; inserted text is never evaluated again.
+- Evaluation is a one-shot operation against the originating DCP projection. The final Markdown is stored as the existing schema-v1 summary. Later compression, undo, recall, and disabling the feature do not re-evaluate it. Use `session_search` to recover archived details.
+
+Regular expressions run in a bounded worker with no dynamic code evaluation. Expansion is resource-limited; exceeding an enhancement budget retains the affected expression. The DCP prompt advertises this syntax when enabled (and `prompts.injectSystemPrompt` is enabled). No new tool or persistence migration is required.
+
 ## Projection: what the model actually sees
 
 Every LLM request passes through a pure function (no disk writes, inputs never mutated):
@@ -142,6 +172,7 @@ Defaults:
 ```json
 {
   "enabled": true,
+  "inlineReferences": { "enabled": false },
   "disabledModels": [],
   "modelRoles": {},
   "roles": {},

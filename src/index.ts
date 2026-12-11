@@ -139,6 +139,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   let visibleSnapshot: VisibleSnapshot | undefined;
   let branchEpoch = 0;
   const clearSnapshot = () => { visibleSnapshot = undefined; branchEpoch++; };
+  pi.on("turn_end", () => { visibleSnapshot = undefined; });
 
   const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
     stateCache.invalidate();
