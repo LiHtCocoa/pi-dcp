@@ -558,3 +558,131 @@ describe("id-space metrics & char sizing", () => {
     expect(ssot).toContain("closed at m4)");
   });
 });
+
+describe("range kernel: interleaved batches, safe tail and branch rebuilds", () => {
+  const batch = (): SessionEntry[] => [
+    makeEntry("e1", { role: "user", content: [{ type: "text", text: "go" }] }),
+    makeEntry("e2", {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "tcA", name: "read", arguments: {} },
+        { type: "toolCall", id: "tcB", name: "read", arguments: {} },
+        { type: "toolCall", id: "tcC", name: "read", arguments: {} },
+      ],
+    }),
+    makeEntry("e3", {
+      role: "toolResult",
+      toolCallId: "tcB",
+      toolName: "read",
+      content: [{ type: "text", text: "b" }],
+    }),
+    makeEntry("e4", {
+      role: "toolResult",
+      toolCallId: "tcC",
+      toolName: "read",
+      content: [{ type: "text", text: "c" }],
+    }),
+    makeEntry("e5", {
+      role: "toolResult",
+      toolCallId: "tcA",
+      toolName: "read",
+      content: [{ type: "text", text: "a" }],
+    }),
+    makeEntry("e6", { role: "user", content: [{ type: "text", text: "next" }] }),
+  ];
+  const executing = () =>
+    makeEntry("e7", {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+    });
+
+  it("keeps a reversed result batch atomic and only absorbs matching results", () => {
+    const state = buildRuntimeStateFromBranch([...batch(), executing()], "e7");
+    const opts = { currentToolCallId: "tc_cur", autoCloseToolPairs: true };
+
+    // m3 is a result of the m2 batch: absorption alone can never fix the start.
+    const backward = validateCompressRange(state, "m3", "m4", opts);
+    expect(backward.ok).toBe(false);
+    if (!backward.ok) {
+      expect(backward.alignedSuggestion).toMatchObject({ startId: "m2", endId: "m5" });
+    }
+
+    // m2..m5 is the only closed range, and every absorbed slot belongs to m2's batch.
+    const forward = validateCompressRange(state, "m2", "m2", opts);
+    expect(forward).toMatchObject({
+      ok: true,
+      startAlias: "m2",
+      endAlias: "m5",
+      autoExpandedEnd: {
+        requestedEndAlias: "m2",
+        actualEndAlias: "m5",
+        includedAliases: ["m3", "m4", "m5"],
+      },
+    });
+    expect(validateCompressRange(state, "m2", "m5", opts).ok).toBe(true);
+  });
+
+  it("ignores enclosing pairs when closing an inner batch", () => {
+    const entries = batch();
+    entries.unshift(
+      makeEntry("outer", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "outer", name: "read", arguments: {} }],
+      }),
+    );
+    entries.push(makeEntry("late", { role: "toolResult", toolCallId: "outer", content: [] }));
+    const state = buildRuntimeStateFromBranch(entries, "late");
+    expect(validateCompressRange(state, "m3", "m3", { autoCloseToolPairs: true })).toMatchObject({
+      ok: true,
+      startAlias: "m3",
+      endAlias: "m6",
+    });
+  });
+
+  it("stops the safe tail before a pair that crosses the executing turn", () => {
+    const state = buildRuntimeStateFromBranch(
+      [
+        makeEntry("a1", { role: "user", content: [{ type: "text", text: "go" }] }),
+        makeEntry("a2", {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "tc_open", name: "bash", arguments: {} }],
+        }),
+        makeEntry("a3", {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+        }),
+        makeEntry("a4", {
+          role: "toolResult",
+          toolCallId: "tc_open",
+          toolName: "bash",
+          content: [{ type: "text", text: "late" }],
+        }),
+      ],
+      "a4",
+    );
+
+    // m2's result arrives after the executing turn, so the tail closes at m1.
+    const ssot = renderIdSpaceSnapshot(state, { currentToolCallId: "tc_cur" });
+    expect(ssot).toContain("- Safe compressible tail: m1 (~");
+    expect(ssot).toContain("closed at m1)");
+
+    const crossing = validateCompressRange(state, "m1", "m2", {
+      currentToolCallId: "tc_cur",
+      autoCloseToolPairs: true,
+    });
+    expect(crossing.ok).toBe(false);
+  });
+
+  it("rebuilds pairing per branch snapshot after an undo", () => {
+    const entries = [...batch(), executing()];
+    const before = buildRuntimeStateFromBranch(entries, "e7");
+    const opts = { currentToolCallId: "tc_cur", autoCloseToolPairs: true };
+    expect(validateCompressRange(before, "m1", "m2", opts).ok).toBe(true);
+
+    // Rewind past tcA’s result: only tcB and tcC are still on this branch.
+    const rewound = buildRuntimeStateFromBranch(entries.slice(0, 4), "e4");
+    const result = validateCompressRange(rewound, "m1", "m2", { autoCloseToolPairs: true });
+    expect(result).toMatchObject({ ok: true, endAlias: "m4" });
+    expect(result.ok && result.autoExpandedEnd?.includedAliases).toEqual(["m3", "m4"]);
+  });
+});
