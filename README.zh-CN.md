@@ -360,9 +360,9 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 ```bash
 npm install
-npm run typecheck
-npm test
+npm run format
 npm run check
+npm run size
 ```
 
 目录结构：
@@ -370,6 +370,13 @@ npm run check
 ```text
 src/
   index.ts            # 扩展入口：钩子 + compress 工具
+  compression.ts      # 范围选择、摘要解析、持久化记录和工具响应
+  inline-parser.ts    # Markdown 中的内联引用语法
+  inline.ts           # 在可见范围内展开引用
+  regex-worker.mjs    # 隔离执行正则匹配
+  user-origin.ts      # 跟踪扩展注入的用户消息
+  browser.ts          # 只读 /dcp 浏览器
+  tokens.ts           # token 估算与展示
   types.ts            # 块记录、运行时状态、配置结构与消息收窄
   config.ts           # 两级配置加载、合并与校验告警
   tree-store.ts       # 从 getBranch() 重建块树、分配 mN/bK
@@ -380,7 +387,12 @@ src/
   prompts.ts          # 系统提示段与各提醒文本
   strip.ts            # 剔除回显的 @mN@ 标记与提醒标签
   recall-enricher.ts  # session_search 的 tool_result 增强
+scripts/size.mjs      # 统计 src 下全部文件的物理行数
 test/
+  tokens.test.ts                 # token 估算与展示
+  browser.test.ts                # 只读浏览与导航
+  inline.test.ts                 # Markdown、作用域、正则匹配
+  c4-nudges.test.ts              # 提醒持久化与重放
   tree-store.test.ts             # 别名分配、分支重建
   validator-and-id-space.test.ts # 校验与预设生成
   projector.test.ts              # 折叠、纯函数性、三条裁剪规则

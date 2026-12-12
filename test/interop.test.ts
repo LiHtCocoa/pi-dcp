@@ -186,6 +186,7 @@ class MockPiRuntime {
     options?: {
       assistantBlocks?: unknown[];
       parentToolCallId?: string;
+      duringExecution?: () => Promise<void>;
     },
   ): Promise<ToolCallResult> {
     const tool = this.tools.get(name);
@@ -221,7 +222,9 @@ class MockPiRuntime {
     // SAFETY: this.ctx implements the hook-facing surface; tool execution in the
     // harness never touches the extra tools/executeTool members.
     const toolCtx = this.ctx as unknown as ExtensionToolContext;
-    const executed = (await tool.execute(toolCallId, params, undefined, undefined, toolCtx)) as {
+    const pending = tool.execute(toolCallId, params, undefined, undefined, toolCtx);
+    if (options?.duringExecution) await options.duringExecution();
+    const executed = (await pending) as {
       content: Array<{ type: "text"; text: string }>;
       details?: AnyRecord;
       isError?: boolean;
@@ -323,6 +326,37 @@ describe("end-to-end integration: pi-dcp standalone", () => {
 });
 
 describe("inline references: real compress integration", () => {
+  it("does not commit an inline summary after branch navigation during evaluation", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-switch-"));
+    try {
+      fs.mkdirSync(path.join(dir, ".pi"));
+      fs.writeFileSync(
+        path.join(dir, ".pi", "pi-dcp.json"),
+        JSON.stringify({ inlineReferences: { enabled: true } }),
+      );
+      const runtime = new MockPiRuntime(dir);
+      piDcpExtension(runtime.api);
+      await runtime.emitSessionStart();
+      const fork = runtime.appendMessage({ role: "user", content: "original", timestamp: 1 });
+      await runtime.runContextHook();
+      const result = await runtime.callTool(
+        "compress",
+        { startId: "m1", endId: "m1", title: "stale", summary: "![[m1]]" },
+        "stale-call",
+        { duringExecution: () => runtime.navigateTree(fork.id) },
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Session or branch changed");
+      expect(
+        runtime.sessionManager
+          .getEntries()
+          .some((entry) => entry.type === "custom" && entry.customType === "pi-dcp:block"),
+      ).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("persists materialized Markdown once, scopes it to the visible range, and keeps failures non-fatal", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-inline-"));
     try {

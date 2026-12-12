@@ -1,4 +1,5 @@
-import type { DcpRuntimeState, HydratedDcpBlock, TimelineSlot } from "./types.ts";
+import { topLevel } from "./tree-store.ts";
+import type { DcpRuntimeState, BranchMessageNode, TimelineSlot } from "./types.ts";
 
 export interface ValidationOptions {
   /** The toolCallId of the currently executing `compress` call, used for EC-06 self-compression protection */
@@ -72,364 +73,178 @@ export function normalizeAlias(raw: string): string {
   return s.toLowerCase();
 }
 
-interface ToolPairingIndex {
-  toolCallToAssistantMsgIdx: Map<string, number>;
-  toolCallToResultMsgIndices: Map<string, number[]>;
-  assistantMsgToToolCallIds: Map<number, string[]>;
+function toolCalls(node: BranchMessageNode) {
+  const { message } = node;
+  if (message.role !== "assistant" || !Array.isArray(message.content)) return [];
+  return message.content
+    .filter((part) => part?.type === "toolCall")
+    .filter((call) => typeof call.id === "string");
 }
 
-export function buildToolPairingIndex(state: DcpRuntimeState): ToolPairingIndex {
+export function buildToolPairingIndex(state: DcpRuntimeState) {
   const toolCallToAssistantMsgIdx = new Map<string, number>();
   const toolCallToResultMsgIndices = new Map<string, number[]>();
   const assistantMsgToToolCallIds = new Map<number, string[]>();
-
   for (const node of state.orderedMessages) {
-    const msg = node.message;
-    if (node.role === "assistant" && Array.isArray(msg.content)) {
-      const callIds: string[] = [];
-      for (const block of msg.content) {
-        if (
-          block &&
-          typeof block === "object" &&
-          block.type === "toolCall" &&
-          typeof block.id === "string"
-        ) {
-          toolCallToAssistantMsgIdx.set(block.id, node.index);
-          callIds.push(block.id);
-        }
-      }
-      if (callIds.length > 0) {
-        assistantMsgToToolCallIds.set(node.index, callIds);
-      }
-    } else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
-      const list = toolCallToResultMsgIndices.get(msg.toolCallId) ?? [];
-      list.push(node.index);
-      toolCallToResultMsgIndices.set(msg.toolCallId, list);
+    const { message, index } = node;
+    if (message.role === "toolResult" && typeof message.toolCallId === "string") {
+      const results = toolCallToResultMsgIndices.get(message.toolCallId) ?? [];
+      results.push(index);
+      toolCallToResultMsgIndices.set(message.toolCallId, results);
+    } else if (message.role === "assistant") {
+      const ids = toolCalls(node).map((call) => call.id);
+      if (ids.length) assistantMsgToToolCallIds.set(index, ids);
+      for (const id of ids) toolCallToAssistantMsgIdx.set(id, index);
     }
   }
-
-  return {
-    toolCallToAssistantMsgIdx,
-    toolCallToResultMsgIndices,
-    assistantMsgToToolCallIds,
-  };
+  return { toolCallToAssistantMsgIdx, toolCallToResultMsgIndices, assistantMsgToToolCallIds };
 }
 
-/**
- * Finds the slot index in state.timelineSlots where the currently executing `compress` turn begins.
- * Any slot at index >= returned value is protected from self-compression (EC-06).
- * An unresolved explicit ID protects everything. Without an ID, idle projections protect no slots.
- */
+function leaves(slot: TimelineSlot) {
+  return slot.kind === "block" ? slot.leaves : [slot];
+}
+
+// One immutable branch snapshot may serve validation, pressure, presets and the browser.
+function indexPairs(state: DcpRuntimeState) {
+  const {
+    toolCallToAssistantMsgIdx: calls,
+    toolCallToResultMsgIndices: results,
+    assistantMsgToToolCallIds: ids,
+  } = buildToolPairingIndex(state);
+  const positions = new Map<number, number>();
+  for (const [i, slot] of state.timelineSlots.entries()) {
+    for (const node of leaves(slot)) {
+      if (!positions.has(node.index)) positions.set(node.index, i);
+    }
+  }
+  function partners({ message, index }: BranchMessageNode): number[] {
+    if (message.role === "toolResult") {
+      const caller = calls.get(message.toolCallId);
+      return caller === undefined ? [] : [caller];
+    }
+    return ids.get(index)?.flatMap((id) => results.get(id) ?? []) ?? [];
+  }
+  return { calls, results, positions, partners };
+}
+
+const indices = new WeakMap<DcpRuntimeState, ReturnType<typeof indexPairs>>();
+
+function pairing(state: DcpRuntimeState) {
+  let index = indices.get(state);
+  if (!index) {
+    index = indexPairs(state);
+    indices.set(state, index);
+  }
+  return index;
+}
+
+/** Explicit host IDs must resolve uniquely in the live batch. Sibling results may
+ * follow it, but the executing call's own result must not exist. Idle views instead
+ * protect the most recent pending compress, if any. */
 export function findActiveTurnStartSlotIdx(
   state: DcpRuntimeState,
   currentToolCallId?: string,
 ): number {
-  const totalSlots = state.timelineSlots.length;
-  if (totalSlots === 0) return 0;
-
-  let targetAssistantMsgIdx: number | undefined;
-
-  if (currentToolCallId !== undefined) {
-    // The executing call must belong to the live assistant batch. Sibling
-    // results may already follow it, but its own result must not exist yet.
-    for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
-      const { message } = state.orderedMessages[i];
+  const { orderedMessages, timelineSlots } = state;
+  for (let i = orderedMessages.length - 1; i >= 0; i--) {
+    const node = orderedMessages[i];
+    const { message } = node;
+    if (currentToolCallId !== undefined) {
       if (message.role === "toolResult" && message.toolCallId !== currentToolCallId) continue;
-      if (
-        message.role === "assistant" &&
-        message.content.filter((b) => b.type === "toolCall" && b.id === currentToolCallId)
-          .length === 1
+      if (toolCalls(node).filter((call) => call.id === currentToolCallId).length !== 1) return 0;
+    } else if (
+      !toolCalls(node).some(
+        (call) => call.name === "compress" && !pairing(state).results.has(call.id),
       )
-        targetAssistantMsgIdx = i;
-      break;
-    }
-    if (targetAssistantMsgIdx === undefined) return 0; // unresolved: no safe prefix
-  } else {
-    // Fallback: detect the latest assistant message with an unclosed `compress` toolCall
-    const pairing = buildToolPairingIndex(state);
-    for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
-      const node = state.orderedMessages[i];
-      if (node.role === "assistant" && Array.isArray(node.message.content)) {
-        const hasPendingCompress = node.message.content.some(
-          (b) =>
-            b &&
-            typeof b === "object" &&
-            b.type === "toolCall" &&
-            b.name === "compress" &&
-            typeof b.id === "string" &&
-            !pairing.toolCallToResultMsgIndices.get(b.id)?.length,
-        );
-        if (hasPendingCompress) {
-          targetAssistantMsgIdx = node.index;
-          break;
-        }
-      }
-    }
+    )
+      continue;
+    const start = timelineSlots.findIndex((slot) => {
+      const last = slot.kind === "block" ? slot.leaves.at(-1) : slot;
+      return last !== undefined && last.index >= i;
+    });
+    return start < 0 ? timelineSlots.length : start;
   }
-
-  if (targetAssistantMsgIdx === undefined) {
-    return totalSlots;
-  }
-
-  // Map targetAssistantMsgIdx to its timelineSlot index
-  for (let s = 0; s < totalSlots; s++) {
-    const slot = state.timelineSlots[s];
-    if (slot.kind === "message" && slot.msgIdx >= targetAssistantMsgIdx) {
-      return s;
-    }
-    if (slot.kind === "block" && slot.endMsgIdx >= targetAssistantMsgIdx) {
-      return s;
-    }
-  }
-  return totalSlots;
+  return currentToolCallId === undefined ? timelineSlots.length : 0;
 }
 
-function getTopAncestor(blockId: string, state: DcpRuntimeState): HydratedDcpBlock | undefined {
-  let cursorId = blockId;
-  const visited = new Set<string>();
-  while (!visited.has(cursorId)) {
-    visited.add(cursorId);
-    const parentId = state.parentBlockOf.get(cursorId);
-    if (!parentId) break;
-    cursorId = parentId;
-  }
-  return state.blocksById.get(cursorId);
-}
-
-function resolveSlotEndpoint(
-  rawId: string,
-  state: DcpRuntimeState,
-): { ok: true; alias: string; slotIdx: number } | { ok: false; error: string } {
+function endpoint(state: DcpRuntimeState, rawId: string): number | string {
   const alias = normalizeAlias(rawId);
-
-  if (alias.startsWith("m")) {
-    const entryId = state.msgAliasToId.get(alias);
-    if (!entryId) {
-      return {
-        ok: false,
-        error: `"${rawId}" (normalized: "${alias}") is an unknown/hallucinated ID in current branch`,
-      };
-    }
-    const chain = state.entryToBlockChain.get(entryId);
-    if (chain && chain.length > 0) {
-      const topBlock = chain[chain.length - 1];
-      return {
-        ok: false,
-        error: `"${alias}" is already covered by top-level block #${topBlock.alias}`,
-      };
-    }
-    const slotIdx = state.timelineSlots.findIndex(
-      (s) => s.kind === "message" && s.entryId === entryId,
-    );
-    if (slotIdx === -1) {
-      return {
-        ok: false,
-        error: `"${alias}" is not present in the active timeline`,
-      };
-    }
-    return { ok: true, alias, slotIdx };
+  const node = state.byAlias.get(alias);
+  if (!node) {
+    if (!/^[mb]/.test(alias))
+      return `"${rawId}" is an unknown/hallucinated ID (expected active message marker like "m5" or top-level block like "b1")`;
+    const kind = alias.startsWith("b") ? "block ID" : "ID";
+    return `"${rawId}" (normalized: "${alias}") is an unknown/hallucinated ${kind} in current branch`;
   }
-
-  if (alias.startsWith("b")) {
-    const blockId = state.blockAliasToId.get(alias);
-    if (!blockId) {
-      return {
-        ok: false,
-        error: `"${rawId}" (normalized: "${alias}") is an unknown/hallucinated block ID in current branch`,
-      };
-    }
-    if (state.parentBlockOf.has(blockId)) {
-      const topBlock = getTopAncestor(blockId, state);
-      return {
-        ok: false,
-        error: `"${alias}" has already been subsumed by top-level ancestor block #${topBlock?.alias ?? "unknown"}`,
-      };
-    }
-    const slotIdx = state.timelineSlots.findIndex(
-      (s) => s.kind === "block" && s.blockId === blockId,
-    );
-    if (slotIdx === -1) {
-      return {
-        ok: false,
-        error: `"${alias}" is not an active top-level block`,
-      };
-    }
-    return { ok: true, alias, slotIdx };
+  if (node.parent) {
+    const root = topLevel(node).alias;
+    return node.kind === "message"
+      ? `"${alias}" is already covered by top-level block #${root}`
+      : `"${alias}" has already been subsumed by top-level ancestor block #${root}`;
   }
-
-  return {
-    ok: false,
-    error: `"${rawId}" is an unknown/hallucinated ID (expected active message marker like "m5" or top-level block like "b1")`,
-  };
+  const index = state.timelineSlots.indexOf(node);
+  if (index >= 0) return index;
+  return node.kind === "message"
+    ? `"${alias}" is not present in the active timeline`
+    : `"${alias}" is not an active top-level block`;
 }
 
-function collectRangeMsgIndices(
-  state: DcpRuntimeState,
-  startSlotIdx: number,
-  endSlotIdx: number,
-): number[] {
-  const indices = new Set<number>();
-  for (let s = startSlotIdx; s <= endSlotIdx; s++) {
-    const slot = state.timelineSlots[s];
-    if (slot.kind === "message") {
-      indices.add(slot.msgIdx);
-    } else {
-      const leafIds = state.blockToLeafEntryIds.get(slot.blockId) ?? [];
-      for (const entryId of leafIds) {
-        const idx = state.msgIdToIndex.get(entryId);
-        if (idx !== undefined) indices.add(idx);
+/** Grow only from the selected start. A call spanning the whole selection does
+ * not constrain an inner range that contains neither endpoint. */
+export function lastClosedEnd(state: DcpRuntimeState, start: number, limit: number) {
+  const { partners } = pairing(state);
+  const included = new Set<number>();
+  const missing = new Set<number>();
+  let end = -1;
+  for (let i = start; i < limit; i++) {
+    const slot = state.timelineSlots[i];
+    for (const node of leaves(slot)) {
+      included.add(node.index);
+      missing.delete(node.index);
+      for (const partner of partners(node)) {
+        if (!included.has(partner)) missing.add(partner);
       }
     }
+    if (!missing.size && (i > start || slot.kind !== "block")) end = i;
   }
-  return Array.from(indices).sort((a, b) => a - b);
+  return end;
 }
 
-function findSlotIndexContainingMsgIdx(state: DcpRuntimeState, msgIdx: number): number {
-  for (let s = 0; s < state.timelineSlots.length; s++) {
-    const slot = state.timelineSlots[s];
-    if (slot.kind === "message" && slot.msgIdx === msgIdx) return s;
-    if (slot.kind === "block" && msgIdx >= slot.startMsgIdx && msgIdx <= slot.endMsgIdx) {
-      const leafIds = state.blockToLeafEntryIds.get(slot.blockId) ?? [];
-      const targetEntryId = state.orderedMessages[msgIdx]?.entryId;
-      if (targetEntryId && leafIds.includes(targetEntryId)) return s;
-    }
-  }
-  return -1;
-}
-
-function checkToolCallPairing(
-  state: DcpRuntimeState,
-  pairing: ToolPairingIndex,
-  startSlotIdx: number,
-  endSlotIdx: number,
-  activeTurnStartSlotIdx: number,
-):
-  | {
-      ok: true;
-    }
-  | {
-      ok: false;
-      reasons: string[];
-      alignedSuggestion?: { startId: string; endId: string; reason: string };
-      alignedStartSlotIdx?: number;
-      alignedEndSlotIdx?: number;
-    } {
-  const coveredList = collectRangeMsgIndices(state, startSlotIdx, endSlotIdx);
-  const coveredSet = new Set<number>(coveredList);
-  const reasons: string[] = [];
-
-  let neededMinSlot = startSlotIdx;
-  let neededMaxSlot = endSlotIdx;
-
-  for (const msgIdx of coveredList) {
-    const node = state.orderedMessages[msgIdx];
-    if (!node) continue;
-
-    if (node.role === "assistant") {
-      const callIds = pairing.assistantMsgToToolCallIds.get(msgIdx) ?? [];
-      for (const callId of callIds) {
-        const resultIndices = pairing.toolCallToResultMsgIndices.get(callId) ?? [];
-        for (const resIdx of resultIndices) {
-          if (!coveredSet.has(resIdx)) {
-            const resNode = state.orderedMessages[resIdx];
-            reasons.push(
-              `${node.alias} contains a toolCall whose matching toolResult (${resNode?.alias ?? "unknown"}) lies outside the selected range`,
-            );
-            const resSlot = findSlotIndexContainingMsgIdx(state, resIdx);
-            if (resSlot !== -1 && resSlot > neededMaxSlot) {
-              neededMaxSlot = resSlot;
-            }
-          }
-        }
-      }
-    } else if (node.message.role === "toolResult" && typeof node.message.toolCallId === "string") {
-      const callIdx = pairing.toolCallToAssistantMsgIdx.get(node.message.toolCallId);
-      if (callIdx !== undefined && !coveredSet.has(callIdx)) {
-        const callNode = state.orderedMessages[callIdx];
-        reasons.push(
-          `${node.alias} is a toolResult whose initiating assistant toolCall (${callNode?.alias ?? "unknown"}) lies before the selected range`,
-        );
-        const callSlot = findSlotIndexContainingMsgIdx(state, callIdx);
-        if (callSlot !== -1 && callSlot < neededMinSlot) {
-          neededMinSlot = callSlot;
-        }
-      }
-    }
-  }
-
-  if (reasons.length === 0) {
-    return { ok: true };
-  }
-
-  // Iteratively close any transitive pairing dependencies outward
-  let alignedStart = neededMinSlot;
-  let alignedEnd = neededMaxSlot;
-  let converged = false;
-  for (let iter = 0; iter < 10; iter++) {
-    if (alignedEnd >= activeTurnStartSlotIdx || alignedStart < 0) break;
-    const expanded = collectRangeMsgIndices(state, alignedStart, alignedEnd);
-    const expandedSet = new Set<number>(expanded);
-    let nextStart = alignedStart;
-    let nextEnd = alignedEnd;
-
-    for (const msgIdx of expanded) {
-      const node = state.orderedMessages[msgIdx];
-      if (!node) continue;
+function inspectRange(state: DcpRuntimeState, start: number, end: number) {
+  const { partners, positions } = pairing(state);
+  const slots = state.timelineSlots.slice(start, end + 1);
+  const included = new Set(slots.flatMap(leaves));
+  const nodes = [...included].sort((a, b) => a.index - b.index);
+  const errors: string[] = [];
+  for (const node of nodes) {
+    for (const index of partners(node)) {
+      const other = state.orderedMessages[index];
+      if (included.has(other)) continue;
+      const position = positions.get(index);
       if (node.role === "assistant") {
-        for (const callId of pairing.assistantMsgToToolCallIds.get(msgIdx) ?? []) {
-          for (const resIdx of pairing.toolCallToResultMsgIndices.get(callId) ?? []) {
-            if (!expandedSet.has(resIdx)) {
-              const s = findSlotIndexContainingMsgIdx(state, resIdx);
-              if (s !== -1 && s > nextEnd) nextEnd = s;
-            }
-          }
-        }
-      } else if (
-        node.message.role === "toolResult" &&
-        typeof node.message.toolCallId === "string"
-      ) {
-        const callIdx = pairing.toolCallToAssistantMsgIdx.get(node.message.toolCallId);
-        if (callIdx !== undefined && !expandedSet.has(callIdx)) {
-          const s = findSlotIndexContainingMsgIdx(state, callIdx);
-          if (s !== -1 && s < nextStart) nextStart = s;
-        }
+        errors.push(
+          `${node.alias} contains a toolCall whose matching toolResult (${other.alias}) lies outside the selected range`,
+        );
+        if (position !== undefined) end = Math.max(end, position);
+      } else {
+        errors.push(
+          `${node.alias} is a toolResult whose initiating assistant toolCall (${other.alias}) lies before the selected range`,
+        );
+        if (position !== undefined) start = Math.min(start, position);
       }
     }
-
-    if (nextStart === alignedStart && nextEnd === alignedEnd) {
-      converged = true;
-      break;
-    }
-    alignedStart = nextStart;
-    alignedEnd = nextEnd;
   }
+  return { slots, nodes, errors, start, end };
+}
 
-  let alignedSuggestion: { startId: string; endId: string; reason: string } | undefined;
-  if (
-    converged &&
-    alignedStart >= 0 &&
-    alignedEnd < activeTurnStartSlotIdx &&
-    alignedStart <= alignedEnd
-  ) {
-    const startSlot = state.timelineSlots[alignedStart];
-    const endSlot = state.timelineSlots[alignedEnd];
-    if (startSlot && endSlot) {
-      alignedSuggestion = {
-        startId: startSlot.alias,
-        endId: endSlot.alias,
-        reason: `Aligned range to keep toolCall/toolResult pairs intact`,
-      };
-    }
+/** Preserve the ten-step suggestion bound. A suggestion may expand both ends;
+ * execution can only absorb matching results on the right, never other slots. */
+function closePairs(state: DcpRuntimeState, range: ReturnType<typeof inspectRange>, limit: number) {
+  for (let step = 0; step < 10 && range.end < limit; step++) {
+    const next = inspectRange(state, range.start, range.end);
+    if (next.start === range.start && next.end === range.end) return next;
+    range = next;
   }
-
-  return {
-    ok: false,
-    reasons,
-    alignedSuggestion,
-    ...(alignedSuggestion
-      ? { alignedStartSlotIdx: alignedStart, alignedEndSlotIdx: alignedEnd }
-      : {}),
-  };
 }
 
 /**
@@ -450,21 +265,17 @@ export function validateCompressRange(
   const activeTurnStartSlotIdx =
     options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
 
-  const startRes = resolveSlotEndpoint(rawStartId, state);
-  const endRes = resolveSlotEndpoint(rawEndId, state);
-
-  const errors: string[] = [];
-  if (!startRes.ok) errors.push(startRes.error);
-  if (!endRes.ok) errors.push(endRes.error);
-  if (errors.length > 0) {
-    return { ok: false, errors };
+  const startSlotIdx = endpoint(state, rawStartId);
+  const endSlotIdx = endpoint(state, rawEndId);
+  if (typeof startSlotIdx === "string" || typeof endSlotIdx === "string") {
+    return {
+      ok: false,
+      errors: [startSlotIdx, endSlotIdx].filter((item) => typeof item === "string"),
+    };
   }
-
-  const startSlotIdx = (startRes as { ok: true; alias: string; slotIdx: number }).slotIdx;
-  const endSlotIdx = (endRes as { ok: true; alias: string; slotIdx: number }).slotIdx;
-  const startAlias = (startRes as { ok: true; alias: string; slotIdx: number }).alias;
-  const endAlias = (endRes as { ok: true; alias: string; slotIdx: number }).alias;
-
+  const timeline = state.timelineSlots;
+  const startAlias = timeline[startSlotIdx].alias;
+  const endAlias = timeline[endSlotIdx].alias;
   // Rule 3: Chronological order
   if (startSlotIdx > endSlotIdx) {
     return {
@@ -486,7 +297,7 @@ export function validateCompressRange(
   }
 
   // Rule 5: Active executing turn protection
-  if (endSlotIdx >= activeTurnStartSlotIdx || startSlotIdx >= activeTurnStartSlotIdx) {
+  if (endSlotIdx >= activeTurnStartSlotIdx) {
     return {
       ok: false,
       errors: [
@@ -497,96 +308,57 @@ export function validateCompressRange(
     };
   }
 
-  // Rule 6: ToolCall / ToolResult atomic pairing protection
-  let finalEndSlotIdx = endSlotIdx;
-  let finalEndAlias = endAlias;
+  let range = inspectRange(state, startSlotIdx, endSlotIdx);
   let autoExpandedEnd: AutoExpandedEndInfo | undefined;
-
-  const pairing = buildToolPairingIndex(state);
-  const pairCheck = checkToolCallPairing(
-    state,
-    pairing,
-    startSlotIdx,
-    endSlotIdx,
-    activeTurnStartSlotIdx,
-  );
-  if (!pairCheck.ok) {
-    const canAutoExpandEnd =
-      options.autoCloseToolPairs === true &&
-      pairCheck.alignedStartSlotIdx === startSlotIdx &&
-      pairCheck.alignedEndSlotIdx !== undefined &&
-      pairCheck.alignedEndSlotIdx > endSlotIdx &&
-      pairCheck.alignedEndSlotIdx < activeTurnStartSlotIdx;
-
-    if (canAutoExpandEnd) {
-      const candidateEndSlotIdx = pairCheck.alignedEndSlotIdx!;
-      const recheck = checkToolCallPairing(
-        state,
-        pairing,
-        startSlotIdx,
-        candidateEndSlotIdx,
-        activeTurnStartSlotIdx,
-      );
-      const candidateEndSlot = state.timelineSlots[candidateEndSlotIdx];
-      // Never silently absorb unrelated messages or a previously folded block.
-      const extra = state.timelineSlots.slice(endSlotIdx + 1, candidateEndSlotIdx + 1);
-      const onlyMatchingResults = extra.every((slot) => {
-        if (slot.kind !== "message") return false;
-        const message = state.orderedMessages[slot.msgIdx].message;
-        return (
-          message.role === "toolResult" && pairing.toolCallToAssistantMsgIdx.has(message.toolCallId)
-        );
-      });
-      if (recheck.ok && candidateEndSlot && onlyMatchingResults) {
-        finalEndSlotIdx = candidateEndSlotIdx;
-        finalEndAlias = candidateEndSlot.alias;
-        autoExpandedEnd = {
-          requestedEndAlias: endAlias,
-          actualEndAlias: finalEndAlias,
-          includedAliases: extra.map((s) => s.alias),
-        };
-      }
-    }
-
-    if (!autoExpandedEnd) {
+  if (range.errors.length) {
+    const closed = closePairs(state, range, activeTurnStartSlotIdx);
+    if (!closed) return { ok: false, errors: range.errors };
+    const extra = timeline.slice(endSlotIdx + 1, closed.end + 1);
+    const onlyMatchingResults = extra.every(
+      (slot) =>
+        slot.kind === "message" &&
+        slot.message.role === "toolResult" &&
+        pairing(state).calls.has(slot.message.toolCallId),
+    );
+    if (
+      !options.autoCloseToolPairs ||
+      closed.start !== startSlotIdx ||
+      !extra.length ||
+      !onlyMatchingResults ||
+      closed.errors.length
+    ) {
       return {
         ok: false,
-        errors: pairCheck.reasons,
-        alignedSuggestion: pairCheck.alignedSuggestion,
+        errors: range.errors,
+        alignedSuggestion: {
+          startId: timeline[closed.start].alias,
+          endId: timeline[closed.end].alias,
+          reason: "Aligned range to keep toolCall/toolResult pairs intact",
+        },
       };
     }
+    autoExpandedEnd = {
+      requestedEndAlias: endAlias,
+      actualEndAlias: timeline[closed.end].alias,
+      includedAliases: extra.map((slot) => slot.alias),
+    };
+    range = closed;
   }
-
-  const slots = state.timelineSlots.slice(startSlotIdx, finalEndSlotIdx + 1);
-  const coveredMsgIndices = collectRangeMsgIndices(state, startSlotIdx, finalEndSlotIdx);
-  const coveredEntryIds = coveredMsgIndices.map((idx) => state.orderedMessages[idx].entryId);
-
-  let maxChildDepth = -1;
-  for (const slot of slots) {
-    if (slot.kind === "block") {
-      const block = state.blocksById.get(slot.blockId);
-      if (block && block.depth > maxChildDepth) {
-        maxChildDepth = block.depth;
-      }
-    }
-  }
-
-  let estimatedOriginalChars = 0;
-  for (const idx of coveredMsgIndices) {
-    estimatedOriginalChars += state.orderedMessages[idx].textLength;
-  }
-
+  const { slots, nodes, end } = range;
   return {
     ok: true,
     startAlias,
-    endAlias: finalEndAlias,
+    endAlias: timeline[end].alias,
     startSlotIdx,
-    endSlotIdx: finalEndSlotIdx,
+    endSlotIdx: end,
     slots,
-    coveredMsgIndices,
-    coveredEntryIds,
-    maxChildDepth,
-    estimatedOriginalChars,
+    coveredMsgIndices: nodes.map((node) => node.index),
+    coveredEntryIds: nodes.map((node) => node.entryId),
+    maxChildDepth: slots.reduce(
+      (depth, slot) => (slot.kind === "block" ? Math.max(depth, slot.depth) : depth),
+      -1,
+    ),
+    estimatedOriginalChars: nodes.reduce((total, node) => total + node.textLength, 0),
     ...(autoExpandedEnd ? { autoExpandedEnd } : {}),
   };
 }

@@ -41,8 +41,7 @@ export function buildBrowserSnapshot(
     state.timelineSlots.flatMap((slot) => (slot.kind === "block" ? [slot.blockId] : [])),
   );
   const topics = [...state.blocksById.values()].reverse().map((block) => {
-    const parentId = state.parentBlockOf.get(block.blockId);
-    const parent = parentId === undefined ? undefined : state.blocksById.get(parentId);
+    const parent = block.parent;
     return {
       alias: block.alias,
       title: block.title,

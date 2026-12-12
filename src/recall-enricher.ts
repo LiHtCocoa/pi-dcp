@@ -1,3 +1,4 @@
+import { ancestors } from "./tree-store.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -230,7 +231,7 @@ export function enrichSessionSearchResult(
 
   for (const hit of details.hits) {
     if (hit.branchStatus !== "active_branch") continue;
-    const chain = state.entryToBlockChain.get(hit.entryId);
+    const chain = ancestors(state.byEntryId.get(hit.entryId));
     if (chain && chain.length > 0) {
       const leafBlock = chain[0];
       const group = leafBlockHitsMap.get(leafBlock.blockId);
@@ -254,12 +255,12 @@ export function enrichSessionSearchResult(
 
   for (const hit of details.hits) {
     if (hit.branchStatus === "active_branch") {
-      const chain = state.entryToBlockChain.get(hit.entryId);
+      const chain = ancestors(state.byEntryId.get(hit.entryId));
 
       if (!chain || chain.length === 0) {
         // Active uncompressed message (EC-10)
         itemNumber++;
-        const alias = state.msgIdToAlias.get(hit.entryId);
+        const alias = state.byEntryId.get(hit.entryId)?.alias;
         const aliasTag = alias ? ` | @${alias}@` : "";
         const roleLabel =
           hit.role === "toolResult" && hit.toolName ? `toolResult (${hit.toolName})` : hit.role;
@@ -282,14 +283,7 @@ export function enrichSessionSearchResult(
 
       const group = leafBlockHitsMap.get(leafBlock.blockId)!;
       const hitEntryIds = new Set<string>(group.hits.map((h) => h.entryId));
-      const leafEntryIds = state.blockToLeafEntryIds.get(leafBlock.blockId) ?? [];
-      const leafNodes: BranchMessageNode[] = [];
-      for (const id of leafEntryIds) {
-        const idx = state.msgIdToIndex.get(id);
-        if (idx !== undefined) {
-          leafNodes.push(state.orderedMessages[idx]);
-        }
-      }
+      const leafNodes = leafBlock.leaves;
 
       itemNumber++;
       const hitEntriesLabel = Array.from(hitEntryIds).join(", ");
@@ -318,8 +312,7 @@ export function enrichSessionSearchResult(
 
         const localWindows: string[] = [];
         for (const h of group.hits) {
-          const idx = state.msgIdToIndex.get(h.entryId);
-          const node = idx !== undefined ? state.orderedMessages[idx] : undefined;
+          const node = state.byEntryId.get(h.entryId);
           const rawText = node ? formatMessageRawText(node.message) : h.snippet;
           const win = extractLocalWindow(rawText, details.query, details.isRegex, overflowRadius);
           localWindows.push(

@@ -1,3 +1,4 @@
+import { topLevel } from "./tree-store.ts";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { isHumanUserMessage } from "./tree-store.ts";
 import { BASE_PROTECTED_TOOLS } from "./config.ts";
@@ -474,13 +475,12 @@ type FoldInterval = { block: HydratedDcpBlock; start: number; end: number };
  */
 function resolveFoldIntervals(
   aligned: Map<number, BranchNode>,
-  state: DcpRuntimeState,
 ): Map<number, FoldInterval> | undefined {
   const intervals = new Map<string, FoldInterval>();
   const ownerAt = new Map<number, string>();
   for (const [index, node] of aligned) {
-    const block = state.entryToBlockChain.get(node.entryId)?.at(-1);
-    if (!block) continue;
+    const block = topLevel(node);
+    if (block.kind !== "block") continue;
     ownerAt.set(index, block.blockId);
     const range = intervals.get(block.blockId);
     if (range) range.end = index;
@@ -535,7 +535,7 @@ export function planContextProjection(
     return { messages: inputMessages };
   }
 
-  const intervals = resolveFoldIntervals(aligned, state);
+  const intervals = resolveFoldIntervals(aligned);
   if (!intervals) return { messages: inputMessages };
 
   // Stage 1: Fold inclusive runtime intervals in place, preserving order outside them.
@@ -594,9 +594,8 @@ export function planContextProjection(
   if (visibleBlocks) {
     for (const item of stage1) {
       if (item.kind === "synthetic_block") {
-        const id = state.blockAliasToId.get(item.alias);
-        const block = id && state.blocksById.get(id);
-        if (block) {
+        const block = state.byAlias.get(item.alias);
+        if (block?.kind === "block") {
           visibleBlocks.set(item.alias, {
             kind: "block",
             id: block.blockId,

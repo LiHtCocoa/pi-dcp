@@ -43,14 +43,17 @@ export interface PressurePromptPolicy {
 
 /** A named, static model policy; omitted fields inherit the global policy. */
 export interface DcpRolePolicy {
-  contextLimits?: {
-    minContextLimit?: ContextLimitValue;
-    maxContextLimit?: ContextLimitValue;
-    enabled?: boolean;
-    nudgeForce?: "soft" | "strong";
-    iterationNudgeThreshold?: number;
-    blockMergeDominancePercent?: number;
-  };
+  contextLimits?: Partial<
+    Pick<
+      PiDcpConfig["contextLimits"],
+      | "minContextLimit"
+      | "maxContextLimit"
+      | "enabled"
+      | "nudgeForce"
+      | "iterationNudgeThreshold"
+      | "blockMergeDominancePercent"
+    >
+  >;
   prompts?: {
     pressure?: Partial<PressurePromptPolicy>;
   };
@@ -111,6 +114,10 @@ export interface DcpBlockRecord {
 }
 
 export interface HydratedDcpBlock extends DcpBlockRecord {
+  kind: "block";
+  parent?: HydratedDcpBlock;
+  /** Retained messages in branch order, including nested blocks. */
+  leaves: BranchMessageNode[];
   /** Monotonic branch-local runtime alias ("b1", "b2", ...) — never persisted */
   alias: string;
   /** Pi custom entry.id where this block was appended */
@@ -118,6 +125,8 @@ export interface HydratedDcpBlock extends DcpBlockRecord {
 }
 
 export interface BranchMessageNode {
+  kind: "message";
+  parent?: HydratedDcpBlock;
   entryId: string;
   alias: string;
   index: number;
@@ -127,20 +136,7 @@ export interface BranchMessageNode {
   textLength: number;
 }
 
-export type TimelineSlot =
-  | {
-      kind: "block";
-      alias: string;
-      blockId: string;
-      startMsgIdx: number;
-      endMsgIdx: number;
-    }
-  | {
-      kind: "message";
-      alias: string;
-      entryId: string;
-      msgIdx: number;
-    };
+export type TimelineSlot = BranchMessageNode | HydratedDcpBlock;
 
 export interface DcpRuntimeState {
   leafId: string | null;
@@ -155,25 +151,12 @@ export interface DcpRuntimeState {
   /** Latest raw standard entry was omitted by a context edit (e.g. auto-retry). */
   hasOmittedTail: boolean;
 
-  // 1. Ordered standard messages and monotonic alias bidirectional maps
   orderedMessages: BranchMessageNode[];
-  msgAliasToId: Map<string, string>;
-  msgIdToAlias: Map<string, string>;
-  msgIdToIndex: Map<string, number>;
-
-  // 2. Compression blocks and monotonic alias bidirectional maps
+  byEntryId: Map<string, BranchMessageNode>;
   blocksById: Map<string, HydratedDcpBlock>;
-  blockAliasToId: Map<string, string>;
-  parentBlockOf: Map<string, string>;
-
-  // 3. Top-level timeline slots in chronological order
+  byAlias: Map<string, TimelineSlot>;
+  /** Only roots are visible. Covered nodes remain addressable by alias for diagnostics. */
   timelineSlots: TimelineSlot[];
-
-  // 4. Reverse indices for O(1) recall enrichment
-  /** entry.id -> ancestor chain from innermost leaf block to top-level block [leafBlock, ..., topBlock] */
-  entryToBlockChain: Map<string, HydratedDcpBlock[]>;
-  /** blockId -> recursively covered original message entry.ids in chronological order */
-  blockToLeafEntryIds: Map<string, string[]>;
 }
 
 export interface VisibleContextBlock {

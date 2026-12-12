@@ -104,8 +104,8 @@ describe("CommonMark inline embeds", () => {
       ["b1", { kind: "block" as const, id: "block-one", text: "outside" }],
     ]);
     const scope = buildInlineScope(visible, [
-      { kind: "message", alias: "m1", entryId: "entry-one", msgIdx: 0 },
-      { kind: "message", alias: "m2", entryId: "new-branch", msgIdx: 1 },
+      { kind: "message", alias: "m1", entryId: "entry-one" },
+      { kind: "message", alias: "m2", entryId: "new-branch" },
     ]);
     expect([...scope]).toEqual([["m1", "visible"]]);
 
@@ -123,8 +123,8 @@ describe("CommonMark inline embeds", () => {
       ["m2", { kind: "message" as const, id: "entry-two", text: '[toolCall:bash] {"cmd":"pwd"}' }],
     ]);
     const proseScope = buildInlineScope(withProse, [
-      { kind: "message", alias: "m1", entryId: "entry-one", msgIdx: 0 },
-      { kind: "message", alias: "m2", entryId: "entry-two", msgIdx: 1 },
+      { kind: "message", alias: "m1", entryId: "entry-one" },
+      { kind: "message", alias: "m2", entryId: "entry-two" },
     ]);
     expect([...proseScope]).toEqual([
       ["m1", 'note\n[toolCall:bash] {"cmd":"ls"}'],

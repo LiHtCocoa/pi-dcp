@@ -395,9 +395,9 @@ See [code conventions and size measurement](./CONTRIBUTING.md) before refactorin
 
 ```bash
 npm install
-npm run typecheck
-npm test
+npm run format
 npm run check
+npm run size
 ```
 
 Layout:
@@ -405,6 +405,12 @@ Layout:
 ```text
 src/
   index.ts            # extension entry: hooks + compress tool
+  compression.ts      # range selection, summary resolution, wire records and responses
+  inline-parser.ts    # inline reference syntax in Markdown
+  inline.ts           # materialize references within the visible range
+  regex-worker.mjs    # isolate regex evaluation
+  user-origin.ts      # track extension-injected user messages
+  browser.ts          # read-only /dcp browser
   types.ts            # block records, runtime state, config shape, message narrowing
   config.ts           # two-level config loading, merging, validation warnings
   tree-store.ts       # rebuild the block tree from getBranch(), assign mN/bK aliases
@@ -416,7 +422,11 @@ src/
   prompts.ts          # system prompt section and the pressure nudge formatter
   strip.ts            # remove echoed @mN@ markers and reminder tags
   recall-enricher.ts  # tool_result enrichment for session_search
+scripts/size.mjs      # count physical lines in every file under src
 test/
+  browser.test.ts                # read-only browsing and navigation
+  inline.test.ts                 # Markdown, scope and regex evaluation
+  c4-nudges.test.ts              # nudge persistence and replay
   tokens.test.ts                 # token estimation and formatting
   tree-store.test.ts             # alias assignment, branch rebuilds
   validator-and-id-space.test.ts # validation and preset generation
@@ -427,7 +437,7 @@ test/
   interop.test.ts                # pi-dcp standalone + cross-extension lifecycle
 ```
 
-The interop test runs only when a sibling `pi-session-search` checkout exists
+Only the cross-extension case in `interop.test.ts` runs when a sibling `pi-session-search` checkout exists
 (`../pi-session-search`, or set `PI_SESSION_SEARCH_PATH`); otherwise it is skipped, so this
 repository stays independently cloneable.
 

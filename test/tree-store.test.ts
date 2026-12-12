@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { msg } from "./helpers.ts";
-import { buildRuntimeStateFromBranch, getTopLevelBlocks } from "../src/tree-store.ts";
+import { ancestors, buildRuntimeStateFromBranch, getTopLevelBlocks } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type DcpBlockRecord } from "../src/types.ts";
 
 function msgEntry(
@@ -66,15 +66,23 @@ describe("tree-store: monotonic aliasing, hierarchical DAG & branch rewind", () 
     const state = buildRuntimeStateFromBranch(entries, "e6");
 
     // m1..m5 retain their original aliases; new message is strictly m6 (never reset to m1)
-    expect(state.msgIdToAlias.get("e1")).toBe("m1");
-    expect(state.msgIdToAlias.get("e5")).toBe("m5");
-    expect(state.msgIdToAlias.get("e6")).toBe("m6");
-    expect(state.blockAliasToId.get("b1")).toBe("blk_1");
+    expect(state.byEntryId.get("e1")?.alias).toBe("m1");
+    expect(state.byEntryId.get("e5")?.alias).toBe("m5");
+    expect(state.byEntryId.get("e6")?.alias).toBe("m6");
+    expect(state.byAlias.get("b1")).toMatchObject({ blockId: "blk_1" });
 
     // Timeline has [b1] -> [m6]
-    expect(state.timelineSlots).toEqual([
-      { kind: "block", alias: "b1", blockId: "blk_1", startMsgIdx: 0, endMsgIdx: 4 },
-      { kind: "message", alias: "m6", entryId: "e6", msgIdx: 5 },
+    expect(state.timelineSlots).toMatchObject([
+      {
+        kind: "block",
+        alias: "b1",
+        blockId: "blk_1",
+        leaves: expect.arrayContaining([
+          expect.objectContaining({ index: 0 }),
+          expect.objectContaining({ index: 4 }),
+        ]),
+      },
+      { kind: "message", alias: "m6", entryId: "e6", index: 5 },
     ]);
   });
 
@@ -139,23 +147,23 @@ describe("tree-store: monotonic aliasing, hierarchical DAG & branch rewind", () 
     const state = buildRuntimeStateFromBranch(entries, "cb3");
 
     // Ancestor chain for e2 (m2) should be [b1, b3]
-    const chainM2 = state.entryToBlockChain.get("e2");
+    const chainM2 = ancestors(state.byEntryId.get("e2"));
     expect(chainM2?.map((b) => b.alias)).toEqual(["b1", "b3"]);
 
     // Ancestor chain for e12 (directly in b3) should be [b3]
-    const chainM12 = state.entryToBlockChain.get("e12");
+    const chainM12 = ancestors(state.byEntryId.get("e12"));
     expect(chainM12?.map((b) => b.alias)).toEqual(["b3"]);
 
     // Only b3 is top-level
     expect(getTopLevelBlocks(state).map((b) => b.alias)).toEqual(["b3"]);
-    expect(state.blockToLeafEntryIds.get("blk_3")?.length).toBe(15);
+    expect(state.blocksById.get("blk_3")?.leaves.length).toBe(15);
 
     // Simulate /undo truncating b3: b1 and b2 automatically resurface as top-level blocks!
     const rewoundEntries = entries.slice(0, entries.length - 1);
     const rewoundState = buildRuntimeStateFromBranch(rewoundEntries, "cb2");
     expect(getTopLevelBlocks(rewoundState).map((b) => b.alias)).toEqual(["b1", "b2"]);
-    expect(rewoundState.entryToBlockChain.get("e2")?.map((b) => b.alias)).toEqual(["b1"]);
-    expect(rewoundState.entryToBlockChain.has("e12")).toBe(false);
+    expect(ancestors(rewoundState.byEntryId.get("e2"))?.map((b) => b.alias)).toEqual(["b1"]);
+    expect(!!rewoundState.byEntryId.get("e12")?.parent).toBe(false);
     expect(rewoundState.timelineSlots.map((s) => s.alias)).toEqual([
       "b1",
       "b2",
@@ -167,14 +175,52 @@ describe("tree-store: monotonic aliasing, hierarchical DAG & branch rewind", () 
     ]);
   });
 
+  it("breaks cyclic parent links and ignores dangling and duplicate references", () => {
+    const first: DcpBlockRecord = {
+      version: DCP_SCHEMA_VERSION,
+      blockId: "a",
+      title: "A",
+      summary: "cycle",
+      priority: 2,
+      depth: 1,
+      children: [
+        { kind: "block", id: "b" },
+        { kind: "block", id: "missing" },
+      ],
+      coveredMessageCount: 1,
+      estimatedSavedChars: 10,
+      createdAt: 1,
+    };
+    const state = buildRuntimeStateFromBranch([
+      msgEntry("e1", "user", "before"),
+      blockEntry("c1", first),
+      blockEntry("c2", {
+        ...first,
+        blockId: "b",
+        depth: 0,
+        children: [
+          { kind: "block", id: "a" },
+          { kind: "message", id: "e1" },
+          { kind: "message", id: "e1" },
+        ],
+      }),
+      blockEntry("c3", first),
+      msgEntry("e2", "user", "after"),
+    ]);
+    expect(state.timelineSlots.map((node) => node.alias)).toEqual(["b1", "m2"]);
+    expect(ancestors(state.byEntryId.get("e1")).map((node) => node.blockId)).toEqual(["b", "a"]);
+    expect(state.blocksById.get("a")?.leaves.map((node) => node.alias)).toEqual(["m1"]);
+    expect(state.byAlias.has("b3")).toBe(false);
+  });
+
   it("ignores hallucinated @m99@ markers in message text (anti-hallucination hard isolation)", () => {
     const entries: SessionEntry[] = [
       msgEntry("e1", "user", "Please compress @m99@ to @m100@"),
       msgEntry("e2", "assistant", "Sure, looking at @m99@"),
     ];
     const state = buildRuntimeStateFromBranch(entries, "e2");
-    expect(state.msgAliasToId.has("m99")).toBe(false);
-    expect(state.msgAliasToId.get("m1")).toBe("e1");
-    expect(state.msgAliasToId.get("m2")).toBe("e2");
+    expect(state.byAlias.has("m99")).toBe(false);
+    expect(state.byAlias.get("m1")?.entryId).toBe("e1");
+    expect(state.byAlias.get("m2")?.entryId).toBe("e2");
   });
 });

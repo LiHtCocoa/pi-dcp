@@ -7,7 +7,6 @@ import {
   DCP_USER_ORIGIN_CUSTOM_TYPE,
   type BranchMessageNode,
   type DcpBlockRecord,
-  type DcpChildRef,
   type DcpNudgeEventV1,
   type DcpRuntimeState,
   type DcpUserOriginRecord,
@@ -136,35 +135,8 @@ export function isHumanUserMessage(
   return Boolean(node && node.role === "user" && !state.nonHumanUserEntryIds.has(node.entryId));
 }
 
-/**
- * Deterministically rebuilds the full DcpRuntimeState from a linear branch entry array
- * (root -> active leaf).
- *
- * Key invariants:
- * - Monotonic m1, m2, ... numbering by raw branch order (omitted messages leave gaps).
- * - Monotonic b1, b2, ... numbering for all pi-dcp:block entries (subsumed blocks keep their index).
- * - Never parses @mN@ markers from message text (anti-hallucination hard isolation).
- * - Cycle-safe recursion when resolving block -> leaf entry IDs and entry -> ancestor block chains.
- */
-export function buildRuntimeStateFromBranch(
-  branchEntries: SessionEntry[],
-  leafId: string | null = null,
-): DcpRuntimeState {
-  const orderedMessages: BranchMessageNode[] = [];
-  const msgAliasToId = new Map<string, string>();
-  const msgIdToAlias = new Map<string, string>();
-  const msgIdToIndex = new Map<string, number>();
-
-  const blocksById = new Map<string, HydratedDcpBlock>();
-  const blockAliasToId = new Map<string, string>();
-  const parentBlockOf = new Map<string, string>();
-
-  const nudgeEvents: DcpNudgeEventV1[] = [];
-  const nudgesByAfterEntryId = new Map<string, DcpNudgeEventV1[]>();
-  const nonHumanUserEntryIds = new Set<string>();
-
-  // Match Pi 1.7 buildContextEntries/buildSessionProjection on the already selected branch.
-  // Only edits in the retained context participate and the last edit for each entry wins.
+// Match Pi 1.7: only the last edit in the retained context wins for each entry.
+function retainedContext(branchEntries: SessionEntry[]) {
   let compactionIdx = branchEntries.length - 1;
   while (compactionIdx >= 0 && branchEntries[compactionIdx]?.type !== "compaction") compactionIdx--;
   const compaction = branchEntries[compactionIdx];
@@ -180,9 +152,33 @@ export function buildRuntimeStateFromBranch(
     const entry = branchEntries[i];
     if (entry?.type === "context_edit") edits.set(entry.targetId, entry.replacement);
   }
+  return { visibleStart, edits };
+}
 
+/**
+ * Deterministically rebuilds the full DcpRuntimeState from a linear branch entry array
+ * (root -> active leaf).
+ *
+ * Key invariants:
+ * - Monotonic m1, m2, ... numbering by raw branch order (omitted messages leave gaps).
+ * - Monotonic b1, b2, ... numbering for all pi-dcp:block entries (subsumed blocks keep their index).
+ * - Never parses @mN@ markers from message text (anti-hallucination hard isolation).
+ * - Cycle-safe recursion when resolving block -> leaf entry IDs and entry -> ancestor block chains.
+ */
+export function buildRuntimeStateFromBranch(
+  branchEntries: SessionEntry[],
+  leafId: string | null = null,
+): DcpRuntimeState {
+  const orderedMessages: BranchMessageNode[] = [];
+  const byEntryId = new Map<string, BranchMessageNode>();
+  const byAlias = new Map<string, TimelineSlot>();
+  const blocksById = new Map<string, HydratedDcpBlock>();
+  const nudgeEvents: DcpNudgeEventV1[] = [];
+  const nudgesByAfterEntryId = new Map<string, DcpNudgeEventV1[]>();
+  const nonHumanUserEntryIds = new Set<string>();
+
+  const { visibleStart, edits } = retainedContext(branchEntries);
   let msgCounter = 0;
-  let blockCounter = 0;
   let hasOmittedTail = false;
   // Branch order, not timestamps or block counts, determines which prompt Pi measured.
   let awaitingPostCompressionUsage = false;
@@ -190,7 +186,8 @@ export function buildRuntimeStateFromBranch(
     if (!entry || typeof entry !== "object") continue;
     if (entry.type === "message" && isStandardAgentMessage(entry.message)) {
       const raw = entry.message;
-      const alias = `m${++msgCounter}`;
+      msgCounter++;
+      const alias = `m${msgCounter}`;
       if (branchIdx < visibleStart) continue;
       const replacement = edits.get(entry.id);
       hasOmittedTail = replacement === null;
@@ -205,7 +202,8 @@ export function buildRuntimeStateFromBranch(
             : content,
       } as StandardAgentMessage;
       const index = orderedMessages.length;
-      orderedMessages.push({
+      const node: BranchMessageNode = {
+        kind: "message",
         entryId: entry.id,
         alias,
         index,
@@ -213,10 +211,10 @@ export function buildRuntimeStateFromBranch(
         timestamp: parseEntryTimestamp(entry, message),
         message,
         textLength: computeMessageTextLength(message),
-      });
-      msgAliasToId.set(alias, entry.id);
-      msgIdToAlias.set(entry.id, alias);
-      msgIdToIndex.set(entry.id, index);
+      };
+      orderedMessages.push(node);
+      byAlias.set(alias, node);
+      byEntryId.set(entry.id, node);
     } else if (entry.type === "custom" && entry.customType === DCP_NUDGE_CUSTOM_TYPE) {
       const event = entry.data;
       if (!isValidNudgeEvent(event)) continue;
@@ -237,148 +235,28 @@ export function buildRuntimeStateFromBranch(
       isValidBlockRecord(entry.data)
     ) {
       const record = entry.data;
-      if (blocksById.has(record.blockId)) {
-        continue; // Deduplicate defensive guard
-      }
+      if (blocksById.has(record.blockId)) continue;
       awaitingPostCompressionUsage = true;
-      blockCounter++;
-      const alias = `b${blockCounter}`;
-      const hydrated: HydratedDcpBlock = {
+      const block: HydratedDcpBlock = {
         ...record,
-        alias,
+        kind: "block",
+        parent: undefined,
+        leaves: [],
+        alias: `b${blocksById.size + 1}`,
         entryId: String(entry.id),
       };
-      blocksById.set(record.blockId, hydrated);
-      blockAliasToId.set(alias, record.blockId);
+      blocksById.set(block.blockId, block);
+      byAlias.set(block.alias, block);
     }
   }
 
-  // Pass 2: Build parentBlockOf and direct message ownership (validating children exist in branch)
-  const directOwnerOfEntry = new Map<string, HydratedDcpBlock>();
-
-  for (const block of blocksById.values()) {
-    for (const child of block.children as DcpChildRef[]) {
-      if (!child || typeof child !== "object") continue;
-      if (child.kind === "block") {
-        if (child.id !== block.blockId && blocksById.has(child.id)) {
-          // Guard against cycles before setting parent
-          if (!wouldCreateCycle(child.id, block.blockId, parentBlockOf)) {
-            parentBlockOf.set(child.id, block.blockId);
-          }
-        }
-      } else if (child.kind === "message") {
-        if (msgIdToIndex.has(child.id)) {
-          const existing = directOwnerOfEntry.get(child.id);
-          // Prefer innermost block (lowest depth) as direct owner
-          if (!existing || block.depth < existing.depth) {
-            directOwnerOfEntry.set(child.id, block);
-          }
-        }
-      }
-    }
+  linkBlocks(blocksById, byEntryId);
+  // Emit a root at its first retained message. Empty blocks have no timeline position.
+  const roots = new Set<TimelineSlot>();
+  for (const node of orderedMessages) {
+    const root = topLevel(node);
+    if (root.kind === "message" || root.leaves.length) roots.add(root);
   }
-
-  // Pass 3: Resolve recursive leaf entry IDs for every block (with cycle guard)
-  const blockToLeafEntryIds = new Map<string, string[]>();
-
-  function collectLeafEntryIds(blockId: string, visiting: Set<string>): string[] {
-    const cached = blockToLeafEntryIds.get(blockId);
-    if (cached) return cached;
-
-    if (visiting.has(blockId)) return [];
-    visiting.add(blockId);
-
-    const block = blocksById.get(blockId);
-    if (!block) {
-      visiting.delete(blockId);
-      return [];
-    }
-
-    const collected = new Set<string>();
-    for (const child of block.children) {
-      if (child.kind === "message") {
-        if (msgIdToIndex.has(child.id)) {
-          collected.add(child.id);
-        }
-      } else if (child.kind === "block") {
-        if (blocksById.has(child.id)) {
-          for (const leafIdItem of collectLeafEntryIds(child.id, visiting)) {
-            collected.add(leafIdItem);
-          }
-        }
-      }
-    }
-
-    visiting.delete(blockId);
-    const sorted = Array.from(collected).sort(
-      (a, b) => (msgIdToIndex.get(a) ?? 0) - (msgIdToIndex.get(b) ?? 0),
-    );
-    blockToLeafEntryIds.set(blockId, sorted);
-    return sorted;
-  }
-
-  for (const blockId of blocksById.keys()) {
-    collectLeafEntryIds(blockId, new Set());
-  }
-
-  // Pass 4: Build reverse ancestor chain entryToBlockChain: [leafBlock, ..., topBlock]
-  const entryToBlockChain = new Map<string, HydratedDcpBlock[]>();
-
-  for (const [entryId, directBlock] of directOwnerOfEntry.entries()) {
-    const chain: HydratedDcpBlock[] = [];
-    const visited = new Set<string>();
-    let cursor: HydratedDcpBlock | undefined = directBlock;
-    while (cursor && !visited.has(cursor.blockId)) {
-      visited.add(cursor.blockId);
-      chain.push(cursor);
-      const parentId = parentBlockOf.get(cursor.blockId);
-      cursor = parentId ? blocksById.get(parentId) : undefined;
-    }
-    entryToBlockChain.set(entryId, chain);
-  }
-
-  // Pass 5: Build top-level timelineSlots in strict chronological order
-  const topBlockBounds = new Map<string, { startMsgIdx: number; endMsgIdx: number }>();
-  for (const block of blocksById.values()) {
-    if (parentBlockOf.has(block.blockId)) continue;
-    const leafIds = blockToLeafEntryIds.get(block.blockId) ?? [];
-    if (leafIds.length === 0) continue;
-    const firstIdx = msgIdToIndex.get(leafIds[0])!;
-    const lastIdx = msgIdToIndex.get(leafIds[leafIds.length - 1])!;
-    topBlockBounds.set(block.blockId, { startMsgIdx: firstIdx, endMsgIdx: lastIdx });
-  }
-
-  const timelineSlots: TimelineSlot[] = [];
-  const emittedTopBlocks = new Set<string>();
-
-  for (let i = 0; i < orderedMessages.length; i++) {
-    const msgNode = orderedMessages[i];
-    const chain = entryToBlockChain.get(msgNode.entryId);
-    if (chain && chain.length > 0) {
-      const topBlock = chain[chain.length - 1];
-      if (!emittedTopBlocks.has(topBlock.blockId)) {
-        const bounds = topBlockBounds.get(topBlock.blockId);
-        if (bounds) {
-          emittedTopBlocks.add(topBlock.blockId);
-          timelineSlots.push({
-            kind: "block",
-            alias: topBlock.alias,
-            blockId: topBlock.blockId,
-            startMsgIdx: bounds.startMsgIdx,
-            endMsgIdx: bounds.endMsgIdx,
-          });
-        }
-      }
-    } else {
-      timelineSlots.push({
-        kind: "message",
-        alias: msgNode.alias,
-        entryId: msgNode.entryId,
-        msgIdx: i,
-      });
-    }
-  }
-
   return {
     leafId,
     branchEntryCount: branchEntries.length,
@@ -388,32 +266,70 @@ export function buildRuntimeStateFromBranch(
     awaitingPostCompressionUsage,
     hasOmittedTail,
     orderedMessages,
-    msgAliasToId,
-    msgIdToAlias,
-    msgIdToIndex,
+    byEntryId,
     blocksById,
-    blockAliasToId,
-    parentBlockOf,
-    timelineSlots,
-    entryToBlockChain,
-    blockToLeafEntryIds,
+    byAlias,
+    timelineSlots: [...roots],
   };
 }
 
-function wouldCreateCycle(
-  childId: string,
-  proposedParentId: string,
-  parentBlockOf: Map<string, string>,
-): boolean {
-  let cursor: string | undefined = proposedParentId;
-  const visited = new Set<string>();
-  while (cursor) {
-    if (cursor === childId) return true;
-    if (visited.has(cursor)) return true;
-    visited.add(cursor);
-    cursor = parentBlockOf.get(cursor);
+export function topLevel(node: TimelineSlot): TimelineSlot {
+  while (node.parent) node = node.parent;
+  return node;
+}
+
+export function ancestors(node?: TimelineSlot): HydratedDcpBlock[] {
+  const chain: HydratedDcpBlock[] = [];
+  for (let block = node?.parent; block; block = block.parent) chain.push(block);
+  return chain;
+}
+
+function linkBlocks(
+  blocks: Map<string, HydratedDcpBlock>,
+  messages: Map<string, BranchMessageNode>,
+) {
+  // Link after reading the entire branch: records may reference later entries. Ignore
+  // missing children and cyclic parent edges; innermost owner wins for duplicate messages.
+  for (const block of blocks.values()) {
+    for (const child of block.children) {
+      if (child?.kind === "message") {
+        const node = messages.get(child.id);
+        if (node && (!node.parent || block.depth < node.parent.depth)) node.parent = block;
+      } else if (child?.kind === "block") {
+        const nested = blocks.get(child.id);
+        if (nested && nested !== block && !ancestors(block).includes(nested)) nested.parent = block;
+      }
+    }
   }
-  return false;
+
+  collectLeaves(blocks, messages);
+}
+
+function collectLeaves(
+  blocks: Map<string, HydratedDcpBlock>,
+  messages: Map<string, BranchMessageNode>,
+) {
+  // Leaf coverage follows the original records, not ownership: corrupt overlapping
+  // blocks can still recall the same message. Mark before descending to break cycles.
+  const visited = new Set<HydratedDcpBlock>();
+  function collect(block: HydratedDcpBlock) {
+    if (visited.has(block)) return;
+    visited.add(block);
+    const leaves = new Set<BranchMessageNode>();
+    for (const child of block.children) {
+      if (child?.kind === "message") {
+        const node = messages.get(child.id);
+        if (node) leaves.add(node);
+      } else if (child?.kind === "block") {
+        const nested = blocks.get(child.id);
+        if (!nested) continue;
+        collect(nested);
+        for (const node of nested.leaves) leaves.add(node);
+      }
+    }
+    block.leaves = [...leaves].sort((a, b) => a.index - b.index);
+  }
+  for (const block of blocks.values()) collect(block);
 }
 
 /**
@@ -442,12 +358,5 @@ export class DcpStateCache {
 }
 
 export function getTopLevelBlocks(state: DcpRuntimeState): HydratedDcpBlock[] {
-  const result: HydratedDcpBlock[] = [];
-  for (const slot of state.timelineSlots) {
-    if (slot.kind === "block") {
-      const block = state.blocksById.get(slot.blockId);
-      if (block) result.push(block);
-    }
-  }
-  return result;
+  return state.timelineSlots.filter((slot) => slot.kind === "block");
 }
