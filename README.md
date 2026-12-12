@@ -325,10 +325,13 @@ to the defaults — otherwise the soft tier would fire once and never again.
 
 Assign exact `provider/modelId` keys to named roles. A role only customizes the existing lower and upper context thresholds and pressure action text. All other configuration and trigger behavior remain global.
 
+Alternatively, prefix a JavaScript pattern with `regex:` (no delimiters or flags). Exact keys win, then the first matching pattern in merged declaration order. Patterns test the entire `provider/modelId` string; use `^` and `$` to anchor both ends. Empty or invalid patterns warn and are skipped.
+
 ```json
 {
   "modelRoles": {
     "openai/gpt-5": "planner",
+    "regex:^openai/gpt-.*$": "worker",
     "anthropic/claude-sonnet-4": "worker"
   },
   "roles": {
