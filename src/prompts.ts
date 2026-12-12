@@ -17,10 +17,9 @@ export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working
 
 /** Optional enhancement, advertised only when enabled. */
 export const DCP_INLINE_REFERENCE_PROMPT = [
-  "Summaries support Markdown embeds: ![[m12]] or ![[b3]] copies the visible text body of a message or block within the selected compression range.",
-  "Use ![[match(m12, /pattern/g)]] to extract full matches with JavaScript regular expressions (first match without g; newline-separated matches with g).",
-  "References outside the range or not currently visible remain literal. Embeds are evaluated once, never recursively.",
-  "Use backticks, code blocks, or Markdown escapes to write literal expressions. Failed expressions remain literal; a regex with no matches inserts no text. Compression still succeeds. Use session_search to recover archived details.",
+  "In `compress.summary`, embed visible text from the selected range with ![[m12]] (message) or ![[b3]] (block summary).",
+  "When the user’s exact wording matters, prefer User: ![[m12]] over retyping instructions or paraphrasing them across summaries.",
+  "For details that need to stay exact and follow a predictable pattern, use JavaScript RegExp: ![[match(m18, /^FAIL.*$/gm)]] keeps only lines starting with FAIL.",
 ].join("\n");
 
 /** Two-tier pressure level: a soft fold-now hint, or a ceiling stop-and-compress warning. */
