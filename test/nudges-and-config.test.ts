@@ -14,12 +14,13 @@ import {
 } from "../src/config.ts";
 import piDcpExtension from "../src/index.ts";
 import {
-  DcpNudgeTracker,
+  advanceWatermark,
   evaluateContextPressure,
-  evaluateContextThresholds,
   evaluateNudgePressure,
+  IDLE_WATERMARK,
   resolveContextLimits,
   resolveContextTokenLimit,
+  syncWatermark,
 } from "../src/nudges.ts";
 import { planContextProjection, projectContextMessages } from "../src/projector.ts";
 import {
@@ -133,21 +134,21 @@ describe("contextLimits resolution & config trust/warnings", () => {
       summaryBuffer: true,
     };
 
+    const usage = { tokens: 205_000, contextWindow: 256_000, percent: 80 };
+
     // 205,000 raw tokens minus ~10,000 summary tokens = ~195,000 < 200,000 max
-    const buffered = evaluateContextThresholds(limits, state, {
-      tokens: 205_000,
-      contextWindow: 256_000,
-      percent: 80,
-    });
+    const buffered = evaluateContextPressure(limits, state, usage, IDLE_WATERMARK, 0);
     expect(buffered.overMinLimit).toBe(true);
     expect(buffered.overMaxLimit).toBe(false);
 
     // Without summaryBuffer, 205,000 >= 200,000 triggers max limit
-    const unbuffered = evaluateContextThresholds({ ...limits, summaryBuffer: false }, state, {
-      tokens: 205_000,
-      contextWindow: 256_000,
-      percent: 80,
-    });
+    const unbuffered = evaluateContextPressure(
+      { ...limits, summaryBuffer: false },
+      state,
+      usage,
+      IDLE_WATERMARK,
+      0,
+    );
     expect(unbuffered.overMaxLimit).toBe(true);
   });
 
@@ -307,13 +308,13 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
   });
 
   it("plans an independent soft or critical reminder with the full ID space without touching the watermark", () => {
-    const tracker = new DcpNudgeTracker();
+    let watermark = IDLE_WATERMARK;
     const msgs = [userMsg("Turn 1".padEnd(8_000, ".")), assistantMsg("Done"), userMsg("Turn 2")];
     const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
     const plan = (tokens: number) =>
       planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
         contextUsage: { tokens, contextWindow: 200_000, percent: tokens / 2_000 },
-        nudgeTracker: tracker,
+        watermark,
         createdAt: 100,
       });
     const soft = plan(120_000);
@@ -328,7 +329,7 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     expect(soft.pendingNudge?.text.match(/--- Current ID Space ---/g)).toHaveLength(1);
     expect(soft.pendingNudge?.text).toContain("Active uncompressed ranges:");
     expect(soft.messages).toEqual(projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG));
-    expect(tracker.getBaseline()).toBeNull();
+    expect(watermark.baseline).toBeNull();
     expect(plan(205_000).pendingNudge?.text).toContain(
       "Context budget exceeded: 205.0k / 160.0k tokens (configured ceiling)",
     );
@@ -443,7 +444,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   });
 
   it("fires on either step (OR semantics) and stays quiet when neither step is reached", () => {
-    const tracker = new DcpNudgeTracker();
+    let watermark = IDLE_WATERMARK;
     const build = (count: number) =>
       Array.from({ length: count }, (_, i) =>
         msg({
@@ -463,11 +464,11 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       percent,
     });
     const evaluate = (tokens: number, percent: number) =>
-      evaluateContextPressure(limits, state, usageNow(tokens, percent), tracker, 0);
+      evaluateContextPressure(limits, state, usageNow(tokens, percent), watermark, 0);
 
     // First crossing past min (100k): soft
     expect(evaluate(110_000, 55).triggerKind).toBe("soft");
-    tracker.recordTrigger(usageNow(110_000, 55), 0, 0);
+    watermark = advanceWatermark(watermark, usageNow(110_000, 55), 0, 0);
 
     // Neither step (25k tokens / 10pt) reached -> silent, however many turns go by
     expect(evaluate(120_000, 60).triggerKind).toBe("none");
@@ -475,11 +476,11 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
 
     // Token step only: +26k tokens but just +5pt
     expect(evaluate(136_000, 60).triggerKind).toBe("soft");
-    tracker.recordTrigger(usageNow(136_000, 60), 0, 0);
+    watermark = advanceWatermark(watermark, usageNow(136_000, 60), 0, 0);
 
     // Percent step only: +11pt (to 71) but only +10k tokens
     expect(evaluate(146_000, 71).triggerKind).toBe("soft");
-    tracker.recordTrigger(usageNow(146_000, 71), 0, 0);
+    watermark = advanceWatermark(watermark, usageNow(146_000, 71), 0, 0);
 
     // A single knob can carry the trigger on its own; the other may be off entirely
     const tokenOnly: PiDcpConfig["contextLimits"] = {
@@ -487,8 +488,8 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       nudgeStepPercent: null,
       nudgeStepTokens: 2_000,
     };
-    const t2 = new DcpNudgeTracker();
-    t2.recordTrigger(usageNow(110_000, 55), 0, 0);
+    let t2 = IDLE_WATERMARK;
+    t2 = advanceWatermark(t2, usageNow(110_000, 55), 0, 0);
     expect(
       evaluateContextPressure(tokenOnly, state, usageNow(113_000, 56), t2, 0).triggerKind,
     ).toBe("soft");
@@ -501,24 +502,34 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   });
 
   it("resets the watermark after compress (block count change) or a drop below the soft threshold", () => {
-    const tracker = new DcpNudgeTracker();
+    let watermark = IDLE_WATERMARK;
     const usage = { tokens: 150_000, contextWindow: 200_000, percent: 75 };
-    tracker.recordTrigger(usage, 0, 0);
-    expect(tracker.getBaseline()).not.toBeNull();
+    watermark = advanceWatermark(watermark, usage, 0, 0);
+    expect(watermark.baseline).not.toBeNull();
 
     // A new top-level block appears -> baseline invalidated
-    tracker.syncWithState(usage, 1, 100_000);
-    expect(tracker.getBaseline()).toBeNull();
+    watermark = syncWatermark(watermark, usage, 1, 100_000);
+    expect(watermark.baseline).toBeNull();
 
     // Re-armed, then usage drops below min -> invalidated again
-    tracker.recordTrigger(usage, 1, 0);
-    tracker.syncWithState({ tokens: 90_000, contextWindow: 200_000, percent: 45 }, 1, 100_000);
-    expect(tracker.getBaseline()).toBeNull();
+    watermark = advanceWatermark(watermark, usage, 1, 0);
+    watermark = syncWatermark(
+      watermark,
+      { tokens: 90_000, contextWindow: 200_000, percent: 45 },
+      1,
+      100_000,
+    );
+    expect(watermark.baseline).toBeNull();
 
     // A large drop with the same block count also counts as a reset
-    tracker.recordTrigger(usage, 1, 0);
-    tracker.syncWithState({ tokens: 120_000, contextWindow: 200_000, percent: 60 }, 1, 50_000);
-    expect(tracker.getBaseline()).toBeNull();
+    watermark = advanceWatermark(watermark, usage, 1, 0);
+    watermark = syncWatermark(
+      watermark,
+      { tokens: 120_000, contextWindow: 200_000, percent: 60 },
+      1,
+      50_000,
+    );
+    expect(watermark.baseline).toBeNull();
   });
 
   it("gates on net yield: nothing compressible and <2 blocks stays silent, 2+ blocks may fire", () => {
@@ -546,17 +557,9 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       ),
     ];
     const gatedState = buildRuntimeStateFromBranch(onlyActiveTurn, "e1");
-    const gated = evaluateContextPressure(
-      tight,
-      gatedState,
-      hot,
-      new DcpNudgeTracker(),
-      0,
-      undefined,
-      {
-        currentToolCallId: "tc_live",
-      },
-    );
+    const gated = evaluateContextPressure(tight, gatedState, hot, IDLE_WATERMARK, 0, undefined, {
+      currentToolCallId: "tc_live",
+    });
     expect(gated.metrics.compressibleActiveChars).toBe(0);
     expect(gated.metrics.compressibleActiveTokens).toBe(0);
     expect(gated.metrics.topBlockCount).toBe(0);
@@ -575,7 +578,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const blockState = buildRuntimeStateFromBranch(blockEntries, "cb2");
     expect(blockState.timelineSlots.filter((s) => s.kind === "block")).toHaveLength(2);
 
-    const allowed = evaluateContextPressure(tight, blockState, hot, new DcpNudgeTracker(), 0);
+    const allowed = evaluateContextPressure(tight, blockState, hot, IDLE_WATERMARK, 0);
     expect(allowed.gatedByLowYield).toBe(false);
     expect(allowed.triggerKind).toBe("critical");
   });
@@ -614,7 +617,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   });
 
   it("keeps the step gate working when the host reports percent: null", () => {
-    const tracker = new DcpNudgeTracker();
+    let watermark = IDLE_WATERMARK;
     const msgs: AgentMessage[] = [
       userMsg("u1".padEnd(8_000, ".")),
       msg({ role: "assistant", content: [{ type: "text", text: "a1" }] }),
@@ -627,21 +630,26 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       minCompressibleTokens: 25,
     };
 
-    // `percent: null` forces the tracker to derive the percentage from tokens/window
+    // `percent: null` forces the watermark to derive the percentage from tokens/window
     const evaluate = (tokens: number) =>
       evaluateContextPressure(
         limits,
         state,
         { tokens, contextWindow: 200_000, percent: null },
-        tracker,
+        watermark,
         0,
       ).triggerKind;
 
     expect(evaluate(110_000)).toBe("soft");
-    tracker.recordTrigger({ tokens: 110_000, contextWindow: 200_000, percent: null }, 0, 0);
+    watermark = advanceWatermark(
+      watermark,
+      { tokens: 110_000, contextWindow: 200_000, percent: null },
+      0,
+      0,
+    );
 
     // The derived baseline percent (~55) must be stored, not 0: +1 token is nowhere near 10pt
-    expect(tracker.getBaseline()?.percent).toBeCloseTo(55, 5);
+    expect(watermark.baseline?.percent).toBeCloseTo(55, 5);
     expect(evaluate(110_001)).toBe("none");
     expect(evaluate(115_000)).toBe("none");
 
@@ -650,17 +658,33 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   });
 
   it("re-arms the iteration gate when a new user turn resets the step counter", () => {
-    const tracker = new DcpNudgeTracker();
+    let watermark = IDLE_WATERMARK;
     const threshold = DEFAULT_PI_DCP_CONFIG.contextLimits.iterationNudgeThreshold;
 
     // Turn 1 hits the iteration threshold; the baseline is already armed so only iteration can fire
-    tracker.recordTrigger({ tokens: 150_000, contextWindow: 200_000, percent: 75 }, 0, 0);
-    tracker.recordTrigger({ tokens: 150_000, contextWindow: 200_000, percent: 75 }, 0, threshold);
-    expect(tracker.getIterationSteps()).toBe(threshold);
+    watermark = advanceWatermark(
+      watermark,
+      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+      0,
+      0,
+    );
+    watermark = advanceWatermark(
+      watermark,
+      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+      0,
+      threshold,
+    );
+    expect(watermark.lastIterationSteps).toBe(threshold);
 
     // A new user turn restarts the counter, so the gate must re-arm instead of waiting 2x
-    tracker.syncWithState({ tokens: 150_000, contextWindow: 200_000, percent: 75 }, 0, 100_000, 0);
-    expect(tracker.getIterationSteps()).toBeNull();
+    watermark = syncWatermark(
+      watermark,
+      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
+      0,
+      100_000,
+      0,
+    );
+    expect(watermark.lastIterationSteps).toBeNull();
 
     // Reaching the threshold again fires on the very next opportunity
     const msgs: AgentMessage[] = [
@@ -675,7 +699,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleTokens: 25 },
       state,
       { tokens: 150_000, contextWindow: 200_000, percent: 75 },
-      tracker,
+      watermark,
       threshold,
     );
     expect(evaluation.triggerKind).toBe("iteration");
@@ -695,7 +719,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       limits,
       state,
       { tokens: 5_000, contextWindow: 200_000, percent: 2.5 },
-      new DcpNudgeTracker(),
+      IDLE_WATERMARK,
       0,
     );
     expect(below.triggerKind).toBe("none");
@@ -706,7 +730,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       limits,
       state,
       { tokens: 190_000, contextWindow: 200_000, percent: 95 },
-      new DcpNudgeTracker(),
+      IDLE_WATERMARK,
       0,
     );
     expect(above.triggerKind).toBe("none");
@@ -719,7 +743,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
     const plan = planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
       contextUsage: { tokens: 120_000, contextWindow: 200_000, percent: 60 },
-      nudgeTracker: new DcpNudgeTracker(),
+      watermark: IDLE_WATERMARK,
       createdAt: 100,
     });
     expect(textOf(plan.messages[2])).toContain(literal);
@@ -758,7 +782,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     }
   });
 
-  it("clears the tracker on session_tree so a branch switch cannot reuse the old watermark", async () => {
+  it("clears the watermark on session_tree so a branch switch cannot reuse the old watermark", async () => {
     const listeners = new Map<
       string,
       Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>
@@ -985,7 +1009,7 @@ describe("static model role policies", () => {
       const plan = planContextProjection(messages, state, config, {
         contextUsage,
         modelKey: "b/model",
-        nudgeTracker: new DcpNudgeTracker(),
+        watermark: IDLE_WATERMARK,
         createdAt: 100,
       });
       expect(plan.pendingNudge).toBeUndefined();
@@ -1077,7 +1101,7 @@ describe("static model role policies", () => {
       planContextProjection(messages, state, config, {
         contextUsage,
         modelKey,
-        nudgeTracker: new DcpNudgeTracker(),
+        watermark: IDLE_WATERMARK,
         createdAt: 100,
       });
     expect(plan("a/model").pendingNudge?.text).toContain("role ceiling");
@@ -1144,7 +1168,7 @@ describe("inlineReferences config", () => {
     const contextUsage = { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
     const offPlan = planContextProjection(messages, state, DEFAULT_PI_DCP_CONFIG, {
       contextUsage,
-      nudgeTracker: new DcpNudgeTracker(),
+      watermark: IDLE_WATERMARK,
       createdAt: 100,
     });
     expect(offPlan.pendingNudge?.text).not.toContain("![[self]]");
@@ -1155,7 +1179,7 @@ describe("inlineReferences config", () => {
     };
     const onPlan = planContextProjection(messages, state, onConfig, {
       contextUsage,
-      nudgeTracker: new DcpNudgeTracker(),
+      watermark: IDLE_WATERMARK,
       createdAt: 100,
       codemodeActive: true,
     });
@@ -1163,7 +1187,7 @@ describe("inlineReferences config", () => {
 
     const noCodemodePlan = planContextProjection(messages, state, onConfig, {
       contextUsage,
-      nudgeTracker: new DcpNudgeTracker(),
+      watermark: IDLE_WATERMARK,
       createdAt: 100,
       codemodeActive: false,
     });
@@ -1238,7 +1262,7 @@ describe("inlineReferences config", () => {
       makeMsgEntry("e5", assistantMsg("step 3")),
     ];
     const state = buildRuntimeStateFromBranch(entries, "e5");
-    const evalRes = evaluateNudgePressure(state, DEFAULT_PI_DCP_CONFIG, new DcpNudgeTracker(), {
+    const evalRes = evaluateNudgePressure(state, DEFAULT_PI_DCP_CONFIG, IDLE_WATERMARK, {
       tokens: 50_000,
       contextWindow: 200_000,
       percent: 25,
@@ -1251,12 +1275,63 @@ describe("inlineReferences config", () => {
       entries.filter((e) => e.id !== "uo1"),
       "e5",
     );
-    const plainEval = evaluateNudgePressure(
-      plainState,
-      DEFAULT_PI_DCP_CONFIG,
-      new DcpNudgeTracker(),
-      { tokens: 50_000, contextWindow: 200_000, percent: 25 },
-    );
+    const plainEval = evaluateNudgePressure(plainState, DEFAULT_PI_DCP_CONFIG, IDLE_WATERMARK, {
+      tokens: 50_000,
+      contextWindow: 200_000,
+      percent: 25,
+    });
     expect(plainEval.assistantSteps).toBe(1);
+  });
+});
+
+describe("pressure watermark: immutable value, committed only after the append", () => {
+  const usage = (tokens: number) => ({ tokens, contextWindow: 200_000, percent: tokens / 2_000 });
+
+  it("never advances the session watermark from a plan alone", () => {
+    const state = buildRuntimeStateFromBranch([
+      makeMsgEntry("e1", userMsg("u".padEnd(8_000, "."))),
+      makeMsgEntry("e2", assistantMsg("done")),
+      makeMsgEntry("e3", userMsg("next")),
+    ]);
+    const limits = { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleTokens: 25 };
+    let watermark = IDLE_WATERMARK;
+    const idle = watermark;
+
+    const planned = evaluateContextPressure(limits, state, usage(120_000), watermark, 0);
+    expect(planned.triggerKind).toBe("soft");
+    expect(watermark).toBe(idle);
+
+    // A same-shape observation returns the same value, so unchanged turns stay byte-stable.
+    expect(syncWatermark(idle, usage(120_000), 0, 100_000)).toBe(idle);
+
+    // Committing is the only way forward, and it never rewrites the value it replaced.
+    watermark = advanceWatermark(idle, usage(120_000), 0, 0);
+    expect(watermark.baseline?.tokens).toBe(120_000);
+    expect(idle.baseline).toBeNull();
+    expect(evaluateContextPressure(limits, state, usage(120_000), watermark, 0).triggerKind).toBe(
+      "none",
+    );
+  });
+
+  it("loads its limits without mutating the shared defaults", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-cfg-immutable-"));
+    try {
+      const file = path.join(dir, "cfg.json");
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ contextLimits: { minContextPercent: 85, maxContextPercent: 80 } }),
+      );
+
+      const { config, warnings } = loadPiDcpConfigWithWarnings({
+        globalConfigPath: file,
+        projectTrusted: false,
+      });
+      expect(warnings).toHaveLength(1);
+      expect(config.contextLimits).not.toBe(DEFAULT_PI_DCP_CONFIG.contextLimits);
+      expect(DEFAULT_PI_DCP_CONFIG.contextLimits.minContextPercent).toBe(50);
+      expect(DEFAULT_PI_DCP_CONFIG.contextLimits.maxContextPercent).toBe(80);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

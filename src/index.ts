@@ -17,7 +17,7 @@ import {
   type Summary,
 } from "./compression.ts";
 import { trackUserOrigins } from "./user-origin.ts";
-import { commitNudgePressure, DcpNudgeTracker } from "./nudges.ts";
+import { IDLE_WATERMARK, settledWatermark, type NudgeWatermark } from "./nudges.ts";
 import { deliverNudge, planContextProjection } from "./projector.ts";
 import { DCP_INLINE_REFERENCE_PROMPT, DCP_SYSTEM_PROMPT } from "./prompts.ts";
 import {
@@ -83,7 +83,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     visibleSnapshot = undefined;
   });
   const stateCache = new DcpStateCache();
-  const nudgeTracker = new DcpNudgeTracker();
+  let watermark: NudgeWatermark = IDLE_WATERMARK;
   let config: PiDcpConfig = loadPiDcpConfig();
   let lastModelKey: string | undefined;
   let visibleSnapshot: VisibleSnapshot | undefined;
@@ -95,7 +95,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   function resetBranch() {
     branchEpoch++;
     visibleSnapshot = undefined;
-    nudgeTracker.clear();
+    watermark = IDLE_WATERMARK;
     origins.clear();
     stateCache.invalidate();
   }
@@ -186,7 +186,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     origins.flush(ctx);
     const modelKey = getModelKey(ctx);
     if (modelKey !== lastModelKey) {
-      nudgeTracker.clear();
+      watermark = IDLE_WATERMARK;
       lastModelKey = modelKey;
     }
     if (!isEnabledForCtx(ctx)) return undefined;
@@ -201,7 +201,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     const plan = planContextProjection(event.messages, state, config, {
       contextUsage: usage,
       modelKey,
-      nudgeTracker,
+      watermark,
       createdAt: canAppend ? Date.now() : undefined,
       codemodeActive,
       requiresAssistantAfterToolResult:
@@ -228,10 +228,10 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         return { messages: plan.messages };
       }
       stateCache.invalidate();
-      commitNudgePressure(nudgeTracker, usage, plan.pressure, true);
+      watermark = settledWatermark(plan.pressure, usage, true);
       return { messages: deliverNudge(plan.messages, plan.messages.length - 1, plan.pendingNudge) };
     }
-    commitNudgePressure(nudgeTracker, usage, plan.pressure, false);
+    watermark = settledWatermark(plan.pressure, usage, false);
     return { messages: plan.messages };
   });
 
@@ -342,7 +342,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       // Persist branch-bound custom entry (contains only immutable entry.id / blockId)
       pi.appendEntry(DCP_CUSTOM_TYPE, record);
       // Re-arm even when replacing one top-level block leaves the count unchanged.
-      nudgeTracker.clear();
+      watermark = IDLE_WATERMARK;
 
       // Rebuild state immediately to assign the new monotonic bK alias and refresh SSOT
       const nextState = rebuildAndRefresh(ctx);

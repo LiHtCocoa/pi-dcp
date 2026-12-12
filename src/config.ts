@@ -13,9 +13,13 @@ import type {
 /** Tools always excluded from passive pruning to prevent recursive or destructive pruning. */
 export const BASE_PROTECTED_TOOLS = ["compress"] as const;
 
-type NudgeForce = PiDcpConfig["contextLimits"]["nudgeForce"];
+type ContextLimits = PiDcpConfig["contextLimits"];
+type NudgeForce = ContextLimits["nudgeForce"];
 type LimitMap = Record<string, ContextLimitValue>;
 type RoleMap = Record<string, DcpRolePolicy>;
+
+/** A role's limit overlay; the global section and a role share one parsing rule set. */
+type PressureLimits = NonNullable<DcpRolePolicy["contextLimits"]>;
 
 export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
   enabled: true,
@@ -100,11 +104,9 @@ function asBool(val: unknown, fallback: boolean): boolean {
   return typeof val === "boolean" ? val : fallback;
 }
 
-/** The value as a finite number inside [min, max], or `undefined` when it is unusable. */
-function finiteIn(val: unknown, min: number, max = Number.POSITIVE_INFINITY): number | undefined {
-  return typeof val === "number" && Number.isFinite(val) && val >= min && val <= max
-    ? val
-    : undefined;
+/** The value as a finite number at least `min`, or `undefined` when it is unusable. */
+function finiteIn(val: unknown, min: number): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) && val >= min ? val : undefined;
 }
 
 function asPositiveInt(val: unknown, fallback: number, min = 0): number {
@@ -114,8 +116,19 @@ function asPositiveInt(val: unknown, fallback: number, min = 0): number {
 
 /** A percentage knob in (0, 100], or `undefined` so a merge keeps the inherited value. */
 function percent(val: unknown): number | undefined {
-  const num = finiteIn(val, 0, 100);
-  return num === 0 ? undefined : num;
+  return typeof val === "number" && Number.isFinite(val) && val > 0 && val <= 100 ? val : undefined;
+}
+
+/** A limit knob in storage form: a token count, or a trimmed "N%" string with 0 < N <= 100. */
+export function parseContextLimit(value: unknown): ContextLimitValue | undefined {
+  if (typeof value === "number") {
+    const tokens = Math.floor(value);
+    return Number.isFinite(tokens) && tokens >= 1 ? tokens : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  const match = text.match(/^([0-9]+(?:[.][0-9]+)?)%$/);
+  return match && percent(Number.parseFloat(match[1])) !== undefined ? text : undefined;
 }
 
 /**
@@ -129,20 +142,11 @@ function asOptionalStep(val: unknown, fallback: number | null, integral: boolean
   return integral ? Math.floor(val) : val;
 }
 
-/** Returns the normalized limit (floored token count, trimmed percentage), or `undefined`. */
-function parseLimit(val: unknown): ContextLimitValue | undefined {
-  if (typeof val === "number") return finiteIn(val, 1) === undefined ? undefined : Math.floor(val);
-  if (typeof val !== "string") return undefined;
-  const match = val.trim().match(/^(\d+(?:\.\d+)?)%$/);
-  if (!match || percent(Number.parseFloat(match[1])) === undefined) return undefined;
-  return val.trim();
-}
-
 function asModelLimitMap(raw: unknown, inherited: LimitMap): LimitMap {
   const result = { ...inherited };
   if (!isObject(raw)) return result;
   for (const [key, entryVal] of Object.entries(raw)) {
-    const limit = parseLimit(entryVal);
+    const limit = parseContextLimit(entryVal);
     if (limit !== undefined) result[key] = limit;
   }
   return result;
@@ -181,6 +185,35 @@ function parsePressure(value: unknown): Partial<PressurePromptPolicy> {
   return result;
 }
 
+/**
+ * Overlays the pressure knobs shared by the global section and a role. An invalid value keeps the
+ * inherited one; only a role reports the issue, because global defaults stay silent.
+ */
+function overlayPressureLimits<T extends PressureLimits>(
+  inherited: T,
+  raw: Record<string, unknown>,
+  reportInvalidLimit?: (key: "minContextLimit" | "maxContextLimit") => void,
+): T {
+  const result = { ...inherited };
+
+  for (const key of ["minContextLimit", "maxContextLimit"] as const) {
+    const limit = parseContextLimit(raw[key]);
+    if (limit !== undefined) result[key] = limit;
+    else if (Object.hasOwn(raw, key)) reportInvalidLimit?.(key);
+  }
+
+  if (typeof raw.enabled === "boolean") result.enabled = raw.enabled;
+  if (isNudgeForce(raw.nudgeForce)) result.nudgeForce = raw.nudgeForce;
+
+  const threshold = finiteIn(raw.iterationNudgeThreshold, 1);
+  if (threshold !== undefined) result.iterationNudgeThreshold = Math.floor(threshold);
+
+  const dominance = percent(raw.blockMergeDominancePercent);
+  if (dominance !== undefined) result.blockMergeDominancePercent = dominance;
+
+  return result;
+}
+
 function mergeModelRoles(base: Record<string, string>, value: unknown): Record<string, string> {
   const result = blankRecord(base);
   for (const [key, role] of Object.entries(asObject(value))) {
@@ -199,29 +232,17 @@ function mergeRoles(inherited: RoleMap, value: unknown, warnings: string[]): Rol
     if (!name || !isObject(entry)) continue;
 
     const previous = result[name];
-    const limits: NonNullable<DcpRolePolicy["contextLimits"]> = { ...previous?.contextLimits };
-    const incoming = asObject(entry.contextLimits);
-    for (const key of ["minContextLimit", "maxContextLimit"] as const) {
-      const limit = parseLimit(incoming[key]);
-      if (limit !== undefined) limits[key] = limit;
-      else if (Object.hasOwn(incoming, key)) {
+    const contextLimits = overlayPressureLimits(
+      previous?.contextLimits ?? {},
+      asObject(entry.contextLimits),
+      (key) =>
         warnings.push(
           `roles[${JSON.stringify(name)}].contextLimits.${key}: invalid context limit; keeping inherited value.`,
-        );
-      }
-    }
-
-    if (typeof incoming.enabled === "boolean") limits.enabled = incoming.enabled;
-    if (isNudgeForce(incoming.nudgeForce)) limits.nudgeForce = incoming.nudgeForce;
-    const iterationThreshold = finiteIn(incoming.iterationNudgeThreshold, 1);
-    if (iterationThreshold !== undefined) {
-      limits.iterationNudgeThreshold = Math.floor(iterationThreshold);
-    }
-    const dominance = percent(incoming.blockMergeDominancePercent);
-    if (dominance !== undefined) limits.blockMergeDominancePercent = dominance;
+        ),
+    );
 
     result[name] = {
-      contextLimits: limits,
+      contextLimits,
       prompts: {
         pressure: {
           ...previous?.prompts?.pressure,
@@ -259,33 +280,29 @@ export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDc
   const name = modelKey ? findRole(config.modelRoles, modelKey) : undefined;
   if (!modelKey || name === undefined || !Object.hasOwn(config.roles, name)) return config;
 
-  const role = config.roles[name];
-  const roleLimits = role.contextLimits;
-  const contextLimits: PiDcpConfig["contextLimits"] = {
-    ...config.contextLimits,
-    enabled: roleLimits?.enabled ?? config.contextLimits.enabled,
-    nudgeForce: roleLimits?.nudgeForce ?? config.contextLimits.nudgeForce,
-    iterationNudgeThreshold:
-      roleLimits?.iterationNudgeThreshold ?? config.contextLimits.iterationNudgeThreshold,
-    blockMergeDominancePercent:
-      roleLimits?.blockMergeDominancePercent ?? config.contextLimits.blockMergeDominancePercent,
-  };
+  const baseLimits = config.contextLimits;
+  const roleLimits: PressureLimits = config.roles[name].contextLimits ?? {};
+
   // Role limits reach the resolver as per-model overrides for the mapped model only.
-  for (const [table, limit] of [
-    ["modelMinLimits", roleLimits?.minContextLimit],
-    ["modelMaxLimits", roleLimits?.maxContextLimit],
-  ] as const) {
-    if (limit !== undefined) {
-      contextLimits[table] = { ...config.contextLimits[table], [modelKey]: limit };
-    }
-  }
+  const withOverride = (table: LimitMap, limit: ContextLimitValue | undefined): LimitMap =>
+    limit === undefined ? table : { ...table, [modelKey]: limit };
 
   return {
     ...config,
-    contextLimits,
+    contextLimits: {
+      ...baseLimits,
+      enabled: roleLimits.enabled ?? baseLimits.enabled,
+      nudgeForce: roleLimits.nudgeForce ?? baseLimits.nudgeForce,
+      iterationNudgeThreshold:
+        roleLimits.iterationNudgeThreshold ?? baseLimits.iterationNudgeThreshold,
+      blockMergeDominancePercent:
+        roleLimits.blockMergeDominancePercent ?? baseLimits.blockMergeDominancePercent,
+      modelMinLimits: withOverride(baseLimits.modelMinLimits, roleLimits.minContextLimit),
+      modelMaxLimits: withOverride(baseLimits.modelMaxLimits, roleLimits.maxContextLimit),
+    },
     prompts: {
       ...config.prompts,
-      pressure: { ...config.prompts.pressure, ...role.prompts?.pressure },
+      pressure: { ...config.prompts.pressure, ...config.roles[name].prompts?.pressure },
     },
   };
 }
@@ -332,28 +349,28 @@ function mergeConfigLayer(
       ),
       protectedTools: asStringArray(pruning.protectedTools, fallbackProtectedTools),
     },
-    contextLimits: {
-      enabled: asBool(limits.enabled, baseLimits.enabled),
-      minContextLimit: parseLimit(limits.minContextLimit) ?? baseLimits.minContextLimit,
-      maxContextLimit: parseLimit(limits.maxContextLimit) ?? baseLimits.maxContextLimit,
-      minContextPercent: percent(limits.minContextPercent) ?? baseLimits.minContextPercent,
-      maxContextPercent: percent(limits.maxContextPercent) ?? baseLimits.maxContextPercent,
-      modelMinLimits: asModelLimitMap(limits.modelMinLimits, baseLimits.modelMinLimits),
-      modelMaxLimits: asModelLimitMap(limits.modelMaxLimits, baseLimits.modelMaxLimits),
-      nudgeFrequency: asPositiveInt(limits.nudgeFrequency, baseLimits.nudgeFrequency ?? 5, 1),
-      nudgeStepPercent: asOptionalStep(limits.nudgeStepPercent, baseLimits.nudgeStepPercent, false),
-      nudgeStepTokens: asOptionalStep(limits.nudgeStepTokens, baseLimits.nudgeStepTokens, true),
-      minCompressibleTokens: resolveMinCompressibleTokens(limits, baseLimits.minCompressibleTokens),
-      iterationNudgeThreshold: asPositiveInt(
-        limits.iterationNudgeThreshold,
-        baseLimits.iterationNudgeThreshold,
-        1,
-      ),
-      blockMergeDominancePercent:
-        percent(limits.blockMergeDominancePercent) ?? baseLimits.blockMergeDominancePercent,
-      nudgeForce: isNudgeForce(limits.nudgeForce) ? limits.nudgeForce : baseLimits.nudgeForce,
-      summaryBuffer: asBool(limits.summaryBuffer, baseLimits.summaryBuffer),
-    },
+    contextLimits: overlayPressureLimits(
+      {
+        ...baseLimits,
+        minContextPercent: percent(limits.minContextPercent) ?? baseLimits.minContextPercent,
+        maxContextPercent: percent(limits.maxContextPercent) ?? baseLimits.maxContextPercent,
+        modelMinLimits: asModelLimitMap(limits.modelMinLimits, baseLimits.modelMinLimits),
+        modelMaxLimits: asModelLimitMap(limits.modelMaxLimits, baseLimits.modelMaxLimits),
+        nudgeFrequency: asPositiveInt(limits.nudgeFrequency, baseLimits.nudgeFrequency ?? 5, 1),
+        nudgeStepPercent: asOptionalStep(
+          limits.nudgeStepPercent,
+          baseLimits.nudgeStepPercent,
+          false,
+        ),
+        nudgeStepTokens: asOptionalStep(limits.nudgeStepTokens, baseLimits.nudgeStepTokens, true),
+        minCompressibleTokens: resolveMinCompressibleTokens(
+          limits,
+          baseLimits.minCompressibleTokens,
+        ),
+        summaryBuffer: asBool(limits.summaryBuffer, baseLimits.summaryBuffer),
+      },
+      limits,
+    ),
     prompts: {
       injectSystemPrompt: asBool(prompts.injectSystemPrompt, base.prompts.injectSystemPrompt),
       pressure: { ...base.prompts.pressure, ...parsePressure(prompts.pressure) },
@@ -407,7 +424,9 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
     config = mergeConfigLayer(config, readLayer(projectPath, warnings), warnings);
   }
 
-  const limits = config.contextLimits;
+  // Copy before enforcing the cross-field invariants: with no layer applied,
+  // `mergeConfigLayer` returns the shared `DEFAULT_PI_DCP_CONFIG` itself.
+  const limits: ContextLimits = { ...config.contextLimits };
   if (limits.maxContextPercent <= limits.minContextPercent) {
     warnings.push(
       `contextLimits.maxContextPercent (${limits.maxContextPercent}) must be greater than minContextPercent (${limits.minContextPercent}); reset to defaults.`,
@@ -426,6 +445,7 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
     limits.nudgeStepPercent = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepPercent;
     limits.nudgeStepTokens = DEFAULT_PI_DCP_CONFIG.contextLimits.nudgeStepTokens;
   }
+  config = { ...config, contextLimits: limits };
 
   for (const [modelKey, role] of Object.entries(config.modelRoles)) {
     if (modelKey.startsWith("regex:") && !modelPattern(modelKey)) {

@@ -10,7 +10,12 @@ import {
   generateValidPresets,
   renderIdSpaceSnapshot,
 } from "../src/id-space.ts";
-import { DcpNudgeTracker, evaluateContextPressure, resolveContextLimits } from "../src/nudges.ts";
+import {
+  advanceWatermark,
+  evaluateContextPressure,
+  IDLE_WATERMARK,
+  resolveContextLimits,
+} from "../src/nudges.ts";
 import { projectContextMessages } from "../src/projector.ts";
 import { enrichSessionSearchResult } from "../src/recall-enricher.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
@@ -501,23 +506,23 @@ describe("behavior: context pressure", () => {
       assistantEntry("e2", "a".repeat(2_000)),
     ]);
     const limits = testConfig().contextLimits;
-    const tracker = new DcpNudgeTracker();
+    let watermark = IDLE_WATERMARK;
     const usage = (tokens: number) => ({ tokens, contextWindow: 200_000, percent: null });
 
-    expect(evaluateContextPressure(limits, state, usage(50_000), tracker, 0).level).toBe("none");
+    expect(evaluateContextPressure(limits, state, usage(50_000), watermark, 0).level).toBe("none");
 
-    const first = evaluateContextPressure(limits, state, usage(110_000), tracker, 0);
+    const first = evaluateContextPressure(limits, state, usage(110_000), watermark, 0);
     expect(first.level).toBe("soft");
     expect(first.triggerKind).toBe("soft");
     expect(first.resolvedMin).toBe(100_000);
     expect(first.resolvedMax).toBe(160_000);
 
-    tracker.recordTrigger(usage(110_000), first.metrics.topBlockCount, 0);
-    expect(evaluateContextPressure(limits, state, usage(110_000), tracker, 0).level).toBe("none");
+    watermark = advanceWatermark(watermark, usage(110_000), first.metrics.topBlockCount, 0);
+    expect(evaluateContextPressure(limits, state, usage(110_000), watermark, 0).level).toBe("none");
 
     // nudgeStepTokens = 25_000 measured from the recorded watermark.
-    expect(evaluateContextPressure(limits, state, usage(135_000), tracker, 0).level).toBe("soft");
-    expect(evaluateContextPressure(limits, state, usage(165_000), tracker, 0).level).toBe(
+    expect(evaluateContextPressure(limits, state, usage(135_000), watermark, 0).level).toBe("soft");
+    expect(evaluateContextPressure(limits, state, usage(165_000), watermark, 0).level).toBe(
       "critical",
     );
   });
@@ -532,7 +537,7 @@ describe("behavior: context pressure", () => {
     ({ enabled, tokens }) => {
       const limits = testConfig({ contextLimits: { enabled } }).contextLimits;
       const usage = { tokens, contextWindow: 200_000, percent: 92.5 };
-      const result = evaluateContextPressure(limits, stateOf([]), usage, new DcpNudgeTracker(), 20);
+      const result = evaluateContextPressure(limits, stateOf([]), usage, IDLE_WATERMARK, 20);
       expect(result).toMatchObject({
         level: "none",
         triggerKind: "none",
@@ -555,7 +560,7 @@ describe("behavior: context pressure", () => {
       testConfig().contextLimits,
       state,
       { tokens: 165_000, contextWindow: 200_000, percent: null },
-      new DcpNudgeTracker(),
+      IDLE_WATERMARK,
       0,
     );
 
@@ -585,13 +590,11 @@ describe("behavior: context pressure", () => {
     const buffered = testConfig().contextLimits;
     const unbuffered = testConfig({ contextLimits: { summaryBuffer: false } }).contextLimits;
 
-    expect(evaluateContextPressure(buffered, state, usage, new DcpNudgeTracker(), 0)).toMatchObject(
-      {
-        level: "soft",
-        effectiveTokensForMax: 158_466,
-      },
-    );
-    expect(evaluateContextPressure(unbuffered, state, usage, new DcpNudgeTracker(), 0).level).toBe(
+    expect(evaluateContextPressure(buffered, state, usage, IDLE_WATERMARK, 0)).toMatchObject({
+      level: "soft",
+      effectiveTokensForMax: 158_466,
+    });
+    expect(evaluateContextPressure(unbuffered, state, usage, IDLE_WATERMARK, 0).level).toBe(
       "critical",
     );
   });

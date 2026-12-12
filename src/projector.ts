@@ -4,7 +4,7 @@ import { BASE_PROTECTED_TOOLS } from "./config.ts";
 import {
   createNudgeEvent,
   evaluateNudgePressure,
-  type DcpNudgeTracker,
+  type NudgeWatermark,
   type NudgePressure,
 } from "./nudges.ts";
 import { stripAssistantMessageEcho } from "./strip.ts";
@@ -42,7 +42,7 @@ type TaggedMessage =
 export interface ProjectContextOptions {
   contextUsage?: DcpContextUsage;
   modelKey?: string;
-  nudgeTracker?: DcpNudgeTracker;
+  watermark?: NudgeWatermark;
   requiresAssistantAfterToolResult?: boolean;
   /** Whether the `codemode` tool is currently active in the session (gates codemode-only tips). */
   codemodeActive?: boolean;
@@ -603,7 +603,7 @@ export function planContextProjection(
     messages.push(message, ...siblings);
   }
 
-  const { contextUsage, nudgeTracker, modelKey, createdAt } = options;
+  const { contextUsage, watermark, modelKey, createdAt } = options;
   const projection = visibleBlocks ? { messages, visibleBlocks } : { messages };
   const tail = items.at(-1);
   // Pi still measures the pre-fold prompt until a later assistant reports usage.
@@ -611,12 +611,12 @@ export function planContextProjection(
   if (
     state.awaitingPostCompressionUsage ||
     !contextUsage ||
-    !nudgeTracker ||
+    !watermark ||
     tail?.kind !== "active_message"
   ) {
     return projection;
   }
-  const pressure = evaluateNudgePressure(state, config, nudgeTracker, contextUsage, modelKey);
+  const pressure = evaluateNudgePressure(state, config, watermark, contextUsage, modelKey);
   if (
     createdAt === undefined ||
     state.nudgesByAfterEntryId.has(tail.node.entryId) ||
@@ -635,10 +635,8 @@ export function planContextProjection(
     tail.node.entryId,
     strategy,
     state,
-    config,
     pressure,
     createdAt,
-    modelKey,
     options.codemodeActive,
   );
   return { ...projection, pressure, pendingNudge };
