@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads";
-import { parseInline, type InlineExpr } from "./inline-parser.ts";
+import { parseInline, type InlineExpr, type InlineToken } from "./inline-parser.ts";
 
 export type InlineDiagnosticCode =
   | "unresolved"
@@ -23,7 +23,7 @@ const REGEX_TIMEOUT_MS = 500;
 const EVALUATION_TIMEOUT_MS = 2_000;
 // Bound enhancement allocation, never reject or truncate the authored summary.
 const MAX_EXPANDED_CHARS = 2_000_000;
-const MAX_DIAGNOSTICS = 64;
+export const MAX_DIAGNOSTICS = 64;
 
 /** One isolated worker per regex-bearing compress; each request has a hard deadline. */
 class RegexRunner {
@@ -64,19 +64,18 @@ class RegexRunner {
           clearTimeout(timer);
           worker.off("message", onMessage);
           worker.off("error", onError);
-          worker.off("exit", onExit);
+          worker.off("exit", onError);
           this.signal?.removeEventListener("abort", onAbort);
           if (terminate) this.close();
           resolve(result);
         };
         const onMessage = (result: Evaluation) => finish(result);
         const onError = () => finish({ code: "evaluation_failed" }, true);
-        const onExit = () => finish({ code: "evaluation_failed" }, true);
         const onAbort = () => finish({ code: "timeout" }, true);
         const timer = setTimeout(onAbort, timeout);
         worker.once("message", onMessage);
         worker.once("error", onError);
-        worker.once("exit", onExit);
+        worker.once("exit", onError);
         this.signal?.addEventListener("abort", onAbort, { once: true });
         if (this.signal?.aborted) {
           onAbort();
@@ -107,8 +106,7 @@ async function evaluate(
   maxChars: number,
 ): Promise<Evaluation> {
   if (expr.kind === "ref") {
-    const key = expr.field ? `${expr.id}.${expr.field}` : expr.id;
-    const text = scope.get(key);
+    const text = scope.get(sourceId(expr));
     return text === undefined ? { code: "unresolved" } : { text };
   }
   const input = await evaluate(expr.source, scope, runner, maxChars);
@@ -120,6 +118,7 @@ export async function materializeSummary(
   markdown: string,
   scope: ReadonlyMap<string, string>,
   signal?: AbortSignal,
+  parsed?: readonly InlineToken[],
 ): Promise<InlineResult> {
   const diagnostics: InlineDiagnostic[] = [];
   const note = (code: InlineDiagnosticCode, id?: string) => {
@@ -127,7 +126,7 @@ export async function materializeSummary(
   };
   const runner = new RegexRunner(signal);
   try {
-    const tokens = parseInline(markdown);
+    const tokens = parsed ?? parseInline(markdown);
     const parts: string[] = [];
     let cursor = 0;
     let expanded = 0;

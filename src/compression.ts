@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import { Type } from "typebox";
 import { formatCompressErrorResponse, formatCompressSuccessResponse } from "./id-space.ts";
+import type { InlineToken } from "./inline-parser.ts";
 import type { InlineDiagnostic } from "./inline.ts";
 import { stripAssistantMessageEcho } from "./strip.ts";
 import { estimateTokensFromChars } from "./tokens.ts";
@@ -143,9 +144,11 @@ export async function resolveSummary(
   signal?: AbortSignal,
 ): Promise<Summary | string> {
   let self: string | undefined;
+  let tokens: InlineToken[] | undefined;
   if (markdown.includes("self")) {
     const { parseInline, exprReferencesId } = await import("./inline-parser.ts");
-    if (parseInline(markdown).some((token) => exprReferencesId(token.expr, "self"))) {
+    tokens = parseInline(markdown);
+    if (tokens.some((token) => exprReferencesId(token.expr, "self"))) {
       if (!scope)
         return "[DCP] `![[self]]` requires `inlineReferences.enabled`. Pass a literal summary instead.";
       self = precedingText(active, toolCallId);
@@ -156,7 +159,7 @@ export async function resolveSummary(
   if (!scope) return { text: markdown.trim(), diagnostics: [] };
   const pureSelf = markdown.trim() === "![[self]]";
   try {
-    const { materializeSummary } = await import("./inline.ts");
+    const { materializeSummary, MAX_DIAGNOSTICS } = await import("./inline.ts");
     // Expand assistant prose once without self in scope. Never reparse inserted text.
     const diagnostics: InlineDiagnostic[] = [];
     if (self !== undefined) {
@@ -168,10 +171,10 @@ export async function resolveSummary(
       }
       scope = new Map(scope).set("self", body.trim());
     }
-    const result = await materializeSummary(markdown, scope, signal);
+    const result = await materializeSummary(markdown, scope, signal, tokens);
     return {
       text: pureSelf ? result.text.trim() : result.text,
-      diagnostics: [...diagnostics, ...result.diagnostics].slice(0, 64),
+      diagnostics: [...diagnostics, ...result.diagnostics].slice(0, MAX_DIAGNOSTICS),
     };
   } catch {
     // A failed optional enhancement must not reject an otherwise valid compression.

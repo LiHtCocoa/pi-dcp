@@ -1,5 +1,5 @@
 import { parse, postprocess, preprocess } from "micromark";
-import type { Code, Extension, State, Tokenizer } from "micromark-util-types";
+import type { Extension, State, Tokenizer } from "micromark-util-types";
 
 declare module "micromark-util-types" {
   interface TokenTypeMap {
@@ -20,8 +20,19 @@ export interface InlineToken {
 const MAX_EXPR_CHARS = 16_384;
 const MAX_DEPTH = 32;
 
-function isLineEnd(code: Code): boolean {
-  return code === null || code === -3 || code === -4 || code === -5;
+// Both the Markdown tokenizer and expression parser must agree on which slash
+// closes a literal. Slashes inside character classes and escapes are opaque.
+function regexDelimiter() {
+  let escaped = false;
+  let inClass = false;
+  return (code: number) => {
+    if (escaped) escaped = false;
+    else if (code === 92) escaped = true;
+    else if (code === 91) inClass = true;
+    else if (code === 93) inClass = false;
+    else return code === 47 && !inClass;
+    return false;
+  };
 }
 
 /**
@@ -31,37 +42,30 @@ function isLineEnd(code: Code): boolean {
  */
 const tokenizeEmbed: Tokenizer = function (effects, ok, nok) {
   let size = 0;
-  let regex = false;
-  let escaped = false;
-  let charClass = false;
+  let closesRegex: ReturnType<typeof regexDelimiter> | undefined;
+  let brackets = 0;
   const start: State = (code) => {
     if (code !== 33) return nok(code);
     effects.enter("dcpEmbed");
     effects.consume(code);
-    return bracketOne;
+    return open;
   };
-  const bracketOne: State = (code) => {
+  const open: State = (code) => {
     if (code !== 91) return nok(code);
     effects.consume(code);
-    return bracketTwo;
-  };
-  const bracketTwo: State = (code) => {
-    if (code !== 91) return nok(code);
-    effects.consume(code);
-    return body;
+    brackets++;
+    return brackets === 2 ? body : open;
   };
   const body: State = (code) => {
-    if (code === null || isLineEnd(code) || ++size > MAX_EXPR_CHARS) return nok(code);
-    if (regex) {
-      if (escaped) escaped = false;
-      else if (code === 92) escaped = true;
-      else if (code === 91 && !charClass) charClass = true;
-      else if (code === 93 && charClass) charClass = false;
-      else if (code === 47 && !charClass) regex = false;
+    // micromark encodes CR, LF and CRLF as -5 through -3.
+    size++;
+    if (code === null || (code >= -5 && code <= -3) || size > MAX_EXPR_CHARS) return nok(code);
+    if (closesRegex) {
+      if (closesRegex(code)) closesRegex = undefined;
       effects.consume(code);
       return body;
     }
-    if (code === 47) regex = true;
+    if (code === 47) closesRegex = regexDelimiter();
     // No nested embed opener outside regex syntax; let markdown retry at it.
     if (code === 33 || code === 91) return nok(code);
     effects.consume(code);
@@ -109,29 +113,15 @@ export function parseExpression(source: string): InlineExpr | undefined {
     const inner = expression(depth + 1);
     if (!inner || !eat(",") || !eat("/")) return undefined;
     const start = i;
-    let inClass = false;
-    let escaped = false;
-    while (i < source.length) {
-      const c = source[i++];
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (c === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (c === "[" && !inClass) inClass = true;
-      else if (c === "]" && inClass) inClass = false;
-      else if (c === "/" && !inClass) {
-        const pattern = source.slice(start, i - 1);
-        const flags = /^[A-Za-z]*/.exec(source.slice(i))![0];
-        i += flags.length;
-        if (!eat(")")) return undefined;
-        return { kind: "match", source: inner, pattern, flags };
-      }
-    }
-    return undefined;
+    const closesRegex = regexDelimiter();
+    while (i < source.length && !closesRegex(source.charCodeAt(i))) i++;
+    if (i === source.length) return undefined;
+    const pattern = source.slice(start, i);
+    i++;
+    const flags = /^[A-Za-z]*/.exec(source.slice(i))![0];
+    i += flags.length;
+    if (!eat(")")) return undefined;
+    return { kind: "match", source: inner, pattern, flags };
   }
   const result = expression(0);
   skip();
