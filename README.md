@@ -33,8 +33,8 @@ demand (see [Recall](#recall--expanding-blocks-back)).
 | --- | --- |
 | `compress` tool | Folds a contiguous range of messages (`@mN@`) and/or top-level blocks (`#bK`) into one block |
 | ID space | `@mN@` for branch-local messages, `#bK` for top-level blocks; both assigned monotonically per branch |
-| Persistence | One Pi custom entry (`pi-dcp:block`, schema v1) per block, appended to the **current branch** |
-| Projection | Pure `context` hook: fold covered messages out, inject block headers, tag the rest with `@mN@` |
+| Persistence | Branch-local custom entries: `pi-dcp:block`, `pi-dcp:nudge` and `pi-dcp:user-origin` |
+| Projection | `context_with_system`: fold covered messages, inject block headers, tag active messages and replay anchored nudges |
 | Passive pruning | Optional, stateless, aggressive: dedupe tool results, supersede writes, purge old error arguments |
 | Recall | `tool_result` hook expands folded blocks when `session_search` hits inside them |
 | Context limits | Optional anchored `<dcp-system-reminder>` nudges once usage crosses `minContextLimit`, escalating at `maxContextLimit` |
@@ -82,15 +82,24 @@ Typical flow:
 
 ### When a call is invalid
 
-IDs are validated before anything is written. On a bad range, an ID that points at a torn
-tool-call/tool-result pair, or a range that would swallow the active turn, the tool returns an
-error that contains:
+IDs are validated before the block is written. If only the end cuts a tool batch, `compress`
+automatically extends it through the contiguous matching results in the safe prefix. The tool
+reports the requested and actual ends and the added aliases (`details.autoExpandedEnd`). This
+is a validator option (`autoCloseToolPairs`) enabled by the tool, not a config key. It never
+moves the start, absorbs unrelated messages or crosses into the executing assistant batch.
+
+For invalid ranges, including splits that cannot be closed safely, the error includes:
 
 * the **Valid ID Space (SSOT)** — a compact snapshot of what currently exists on this branch, and
-* **ready-to-use valid presets** — ranges that are guaranteed to pass validation, so a retry is a
-  copy-paste rather than a guess.
+* **validated presets**, when available, for retrying with the current branch state.
 
-Fault-tolerant parsing means `@m0012@`, `#b01`, `m12:3`, and ` M5 ` all normalize to the same IDs.
+Snapshots show estimated sizes and a `Safe compressible tail` ending at a validated boundary
+(`closed at mN`) when available. This is the trailing uncompressed run, not a reason to refold
+an earlier block. A block merge candidate requires at least two safe top-level blocks whose
+combined share reaches `blockMergeDominancePercent`. Check for intervening messages: the
+proposed range includes them too.
+
+For example, `@m0012@`, `#b01`, `m12:3`, and ` M5 ` normalize to `m12`, `b1`, `m12`, and `m5`.
 
 ### Inline context references (opt-in)
 
@@ -115,6 +124,8 @@ Prior decision: [[b2]]
 ```
 
 - `![[mN]]` / `![[bK]]` embeds a visible text body **within the selected compression range**. Use the canonical IDs shown in the current context. A block embeds its current summary, not its hidden descendants. Tool-call arguments are represented as inert text; images, private reasoning and DCP control metadata are not embedded.
+- `![[mN.text]]` embeds only visible prose text blocks of message `mN`, excluding `[toolCall:...]` JSON blocks (tool-call-only messages report `unresolved`). Works inside `match(...)` as well, e.g. `![[match(m12.text, /^Error:.*$/gm)]]`.
+- `![[self]]` embeds the visible assistant text block written **immediately before** the `compress` call (or the enclosing `codemode` call), stripping echoed DCP markers and running a single non-recursive pass over any inline references inside that text. It works standalone (`summary: "![[self]]"`), mixed with other text/embeds (`User: ![[m1]]\n\n![[self]]`), or inside `match(...)` (`![[match(self, /^## Summary[\s\S]*$/m)]]`). Useful in `codemode` to avoid JS template-literal backtick escaping errors. Active `![[self]]` embeds require `inlineReferences.enabled: true` and an immediately preceding non-empty assistant text block; otherwise the call is rejected with an actionable error instead of storing literal `"![[self]]"`.
 - `![[match(mN, /pattern/flags)]]` selects full matches using native JavaScript RegExp. Without `g`, it takes the first match; with `g`, matches are joined with newlines. Nested `match` calls can refine the selection.
 - Plain `[[mN]]`, embeds outside the range or not visible, and invalid or timed-out expressions remain literal. A valid regex with no match inserts no text. The success response reports bounded diagnostics; none of these cases rejects an otherwise valid compression.
 - CommonMark code spans, fenced/indented code blocks and escaped openers are literal. Repeated embeds and arbitrary ordering are allowed. Only expressions in the newly authored Markdown are evaluated; inserted text is never evaluated again.
@@ -129,7 +140,7 @@ The header shows the same ID-space renderer used by `compress` results; press `i
 
 ## Projection: what the model actually sees
 
-Every LLM request passes through a pure function (no disk writes, inputs never mutated):
+The hook plans the projection without mutating its inputs:
 
 1. **Fold** — messages covered by a top-level block are replaced by that block's header + summary;
    blocks are emitted where their covered range started.
@@ -139,8 +150,13 @@ Every LLM request passes through a pure function (no disk writes, inputs never m
 4. **Tagging** — every remaining active message gets a trailing `\n@mN@` marker so the model can
    reference it in the next `compress` call.
 
-Marker injection is stable: adding a new turn never rewrites earlier markers, which keeps prompt
-caching intact for the untouched prefix.
+Existing reminders replay at surviving anchors. Unchanged prefixes keep their original markers
+and reminder text; a normal non-triggering request writes no nudge entry.
+
+Pi extension inputs matched to user messages are marked with `pi-dcp:user-origin` on the branch.
+They retain message IDs but do not count as human turns for iteration pressure, pruning or the
+ID-space user list. Matching is best-effort (input text, then message text and timestamp). Old
+sessions, transformed inputs or missing metadata can fall back to ordinary user treatment.
 
 ## Passive pruning (opt-in)
 
@@ -151,7 +167,7 @@ rules are stateless and skip the most recent `protectedRecentTurns` user turns.
 | --- | --- |
 | `deduplicateTools` | Identical `(tool, canonical args)` calls keep only the latest result; earlier ones become `[DCP deduped: …]` |
 | `supersedeWrites` | An earlier `write` to a file that was written again keeps its args but loses `content` (`[DCP superseded: …]`) |
-| `purgeErrors` | `isError` tool results older than `purgeErrorAfterTurns` keep their error text, but large (>500 chars) input arguments of the failed call are purged |
+| `purgeErrors` | `isError` tool results at least `purgeErrorAfterTurns` turns old keep their error text, but large (>500 chars) input arguments of the failed call are purged |
 
 ## Recall — expanding blocks back
 
@@ -170,7 +186,7 @@ pi-dcp rewrites those results before the model reads them:
 Two levels, merged (project overrides global):
 
 1. `~/.pi/agent/pi-dcp.json`
-2. `<workspace>/.pi/pi-dcp.json`
+2. `<workspace>/.pi/pi-dcp.json` (trusted projects)
 
 Defaults:
 
@@ -201,6 +217,7 @@ Defaults:
     "nudgeStepPercent": 10,
     "nudgeStepTokens": 25000,
     "minCompressibleTokens": 1000,
+    "blockMergeDominancePercent": 50,
     "iterationNudgeThreshold": 12,
     "nudgeForce": "soft",
     "summaryBuffer": true
@@ -219,9 +236,8 @@ Defaults:
 }
 ```
 
-Values that fail validation fall back to the default, and the resolved config reports warnings in
-the UI at `session_start` (unparseable file, invalid type, or `maxContextPercent <=
-minContextPercent`).
+Invalid values generally fall back to the inherited setting or default. Configuration warnings
+(such as unreadable JSON or invalid percentage ordering) appear in the UI at `session_start`.
 
 Two starting points:
 
@@ -235,7 +251,7 @@ Set `ui.showStatusBar: false` to silence the `DCP: 2 blks (~3.1k tokens saved)` 
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | Master switch. `false` makes every hook a no-op: no projection, no nudges, no system prompt section, no echo stripping. |
+| `enabled` | `true` | `false` disables projection, nudges, origin tracking, the DCP system section and echo stripping. It does not unregister tools or disable recall. |
 | `disabledModels` | `[]` | `"provider/modelId"` keys that behave as if `enabled` were `false` on that model. |
 
 ### Passive pruning
@@ -244,19 +260,16 @@ Set `ui.showStatusBar: false` to silence the `DCP: 2 blks (~3.1k tokens saved)` 
 | --- | --- | --- |
 | `passivePruning.enabled` | `false` | Master switch for turn pruning (see above). |
 | `deduplicateTools` | `true` | Replace a tool result superseded by a later identical call with a one-line pointer. |
-| `supersedeWrites` | `true` | Drop file contents from earlier reads once a later write or re-edit supersedes them. |
-| `purgeErrors` | `true` | Drop tool errors once they stopped being actionable. |
+| `supersedeWrites` | `true` | Replace the content argument of earlier writes to the same file. |
+| `purgeErrors` | `true` | Purge large string arguments of old failed calls, retaining the error text. |
 | `purgeErrorAfterTurns` | `4` | Turns an error stays visible before it becomes a candidate. |
 | `protectedRecentTurns` | `4` | Trailing turns that are never pruned. |
-| `protectedTools` | `["compress"]` | Tools whose results are never pruned. `compress` is always protected, so a range can never be built on pruned history. |
+| `protectedTools` | `["compress"]` | Tools whose results are never pruned. `compress` is always protected. |
 
 ### Context limits and nudges
 
-`compress` is also advertised proactively. There are exactly two tiers: **soft** (fold now, if it
-is convenient) and **critical** (stop and compress). Once usage crosses the soft threshold and
-compressing would actually save something, pi-dcp renders a `<dcp-system-reminder>` onto the
-**current tail message**. That reminder always embeds the full authoritative ID space, so the model
-reads the legal `mN`/`bK` boundaries up front instead of guessing and retrying after an error:
+At a safe boundary, sufficient compressible history and a fresh usage reading can trigger a
+**soft** reminder (including an iteration reminder) or a **critical** warning. For example:
 
 ```
 <dcp-system-reminder>
@@ -265,65 +278,67 @@ Consider folding completed ranges with `compress` using the IDs below.
 
 --- Current ID Space ---
 Timeline: [b1] -> [b2] -> [m5..m10]
-Top-level blocks:
-- b1 (depth:0, 2 msgs, p:3): Inspect projector pipeline
-- b2 (depth:0, 2 msgs, p:3): Fix recall enricher overflow
+Top-level blocks (2, ~2.0k tokens, 17% of compressible):
+- b1 (depth:0, 2 msgs, ~1.0k tok, p:3): Inspect projector pipeline
+- b2 (depth:0, 2 msgs, ~1.0k tok, p:3): Fix recall enricher overflow
 Active uncompressed ranges: m5..m10 (6 msgs, ~10.0k tokens)
-- Latest user message: m10
-- Compressible before latest user msg: m5..m9
+- User messages: m10
+- Compressible before latest user (m10): m5..m9 (~9.0k tokens)
+- Safe compressible tail: m5..m10 (~10.0k tokens, closed at m10)
 </dcp-system-reminder>
 ```
 
-Both sides of that fraction are **configured budgets**, never the model's hard window. Quoting the
-window as a denominator is what made a 230k usage on a 1M-token model read as "MAX LIMIT REACHED
-(23%)". The three variants differ only in the reason clause — `past <N> soft target`, `<N>
-assistant turns since the last user message`, or `exceeded: … (configured ceiling)` — and the
-ceiling variant is the only place the model window is ever mentioned.
+The fraction shows Pi's reported usage over the resolved ceiling, not percent of the model window.
+ID-space sizes and savings are estimates (four characters per token). With inline references on,
+reminders also suggest `![[self]]` when `codemode` is active or the active tool list is unavailable.
 
-Only the tail is ever touched: no snapshot is written into history, so every earlier prefix stays
-byte-identical and prompt caching keeps working. Echoed reminders are stripped again on
-`message_end`.
+A new reminder is saved once as `pi-dcp:nudge` before delivery, normally as a projected user
+message after the anchor. For models requiring an assistant after tool results it is appended
+to the final result instead. A retry replays the same bytes; folding or dropping the anchor
+removes its reminder from view. Echoed tags are stripped on `message_end`.
 
-All volumes are reported in **tokens**, estimated at 4 characters per token
-(`src/tokens.ts`). Persisted values — `DcpBlockRecord.estimatedSavedChars` and
-`BranchMessageNode.textLength` — keep storing characters, so existing session files stay
-100% compatible and no schema migration is needed; conversion happens only at display and
-gating time, once per total rather than per message.
+After compression, Pi can still report usage from **before** the fold. No new pressure reminder
+is planned until a later retained assistant reply reports positive usage on this branch.
+Tool results, new user input, failed or aborted replies and zero usage do not qualify. Each
+new fold restarts the wait; resuming or switching branches reconstructs it from branch order.
 
-Thresholds resolve in three tiers: per-model map → **the tighter of** the global absolute limit and
+Thresholds use a per-model override if present; otherwise, **the tighter of** the global limit and
 `*ContextPercent` of the window. Taking the smaller value keeps the percentage knobs effective on
 small windows (a 128k model gets min = 64k / max = 102.4k, not the 100k / 200k absolute defaults).
 A limit is either a token count or a percentage string (`"60%"`).
 
-Inside the soft band, a reminder re-fires only when usage has actually grown since the last one:
-**either** `nudgeStepPercent` of the window **or** `nudgeStepTokens` more tokens (OR). A single
-large tool output therefore triggers immediately, while a chat that barely grows stays quiet.
-Executing `compress`, or usage dropping back below the soft floor, resets that watermark.
+Inside the soft band, growth by either `nudgeStepPercent` percentage points or `nudgeStepTokens`
+can trigger another reminder. Long runs can also trigger at the iteration interval without that
+growth. Successful compression, a change in top-level block count, a drop of more than 10% from
+the baseline, or usage below the floor resets the watermark.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `contextLimits.enabled` | `true` | Master switch for nudging. |
-| `minContextLimit` | `100000` | Global floor; below it no nudge fires. |
-| `maxContextLimit` | `200000` | Global ceiling; at or above it the "max limit reached" nudge fires. |
-| `minContextPercent` | `50` | Percentage fallback for the floor. |
-| `maxContextPercent` | `80` | Percentage fallback for the ceiling; must be greater than `minContextPercent`. |
+| `minContextLimit` | `100000` | Global soft target before threshold resolution. |
+| `maxContextLimit` | `200000` | Global critical threshold before resolution and summary buffering. |
+| `minContextPercent` | `50` | Window-based cap on the global floor. |
+| `maxContextPercent` | `80` | Window-based cap on the global ceiling; must exceed `minContextPercent`. |
 | `modelMinLimits` | `{}` | Per-model floor overrides, e.g. `{"anthropic/claude-sonnet-4": 120000}`. |
 | `modelMaxLimits` | `{}` | Per-model ceiling overrides. |
 | `nudgeStepPercent` | `10` | OR condition 1: percentage points of the window usage must grow by since the last nudge. `null` or `0` disables this branch. |
 | `nudgeStepTokens` | `25000` | OR condition 2: tokens usage must grow by since the last nudge. `null` or `0` disables this branch. |
-| `minCompressibleTokens` | `1000` | Net-yield gate: a nudge needs at least this many compressible tokens (estimated at 4 chars/token) in the safe prefix, or 2+ top-level blocks to merge. Prevents busywork nudges. The legacy `minCompressibleChars` is still accepted and converted on load. |
+| `minCompressibleTokens` | `1000` | Net-yield gate: a nudge needs at least this many compressible tokens (estimated at 4 chars/token) in the safe prefix, or 2+ safe top-level blocks (independent of the merge suggestion threshold). Prevents busywork nudges. The legacy `minCompressibleChars` is still accepted and converted on load. |
+| `blockMergeDominancePercent` | `50` | Minimum percentage (greater than 0, at most 100) of safe compressible context held by top-level `b` blocks before ID space snapshots and presets recommend merging blocks (requires at least 2 top-level blocks; also supports per-role overrides under `roles.<role>.contextLimits`). |
 | `iterationNudgeThreshold` | `12` | Assistant steps without user input before an iteration nudge may fire inside the soft band. |
 | `nudgeFrequency` | `5` | **Deprecated**, ignored. Kept only so older config files still load. |
-| `nudgeForce` | `"soft"` | `"soft"` attaches the turn nudge to the preceding assistant message; `"strong"` attaches it to a user message. |
+| `nudgeForce` | `"soft"` | Legacy setting; still parsed but does not select delivery strategy. |
 | `summaryBuffer` | `true` | Subtract the estimated size of active summaries from measured usage before the max check, so summaries do not trigger cascading emergency nudges. |
 | `prompts.injectSystemPrompt` | `true` | Inject the DCP system prompt section (only while `compress` is an active tool). It states the anti-echo rule and when compressing is worth it. |
 
 If both `nudgeStepPercent` and `nudgeStepTokens` are disabled, config loading warns and falls back
-to the defaults — otherwise the soft tier would fire once and never again.
+to the default growth steps.
 
 ### Static model roles
 
-Assign exact `provider/modelId` keys to named roles. A role only customizes the existing lower and upper context thresholds and pressure action text. All other configuration and trigger behavior remain global.
+Assign `provider/modelId` keys to named roles. A role can override `contextLimits.enabled`,
+`minContextLimit`, `maxContextLimit`, `iterationNudgeThreshold`, `blockMergeDominancePercent`
+and the pressure action text. The legacy `nudgeForce` field is accepted but has no effect.
 
 Alternatively, prefix a JavaScript pattern with `regex:` (no delimiters or flags). Exact keys win, then the first matching pattern in merged declaration order. Patterns test the entire `provider/modelId` string; use `^` and `$` to anchor both ends. Empty or invalid patterns warn and are skipped.
 
@@ -362,8 +377,10 @@ Global and trusted project role definitions merge by field, and model assignment
 | `session_tree` | Rebuild after `/tree` navigation or `/undo`, and drop the stale nudge watermark |
 | `session_shutdown` | Drop cached state, the nudge tracker, and the status entry |
 | `before_agent_start` | Add or remove the DCP system prompt section (`prompts.injectSystemPrompt`) |
-| `message_end` | Strip echoed `@mN@` marker lines and `<dcp-system-reminder>` tags from assistant output |
-| `context` | The pure projection described above, plus the tail-anchored pressure nudge |
+| `input`, `message_end` | Match extension input to user messages; strip DCP echoes from assistant output |
+| `turn_start`, `agent_end` | Flush pending origin marks once user entries exist |
+| `context_with_system` | Flush origins, project history, replay reminders and commit any new nudge |
+| `tool_call`, `tool_execution_end`, `turn_end` | Track the calling assistant batch for inline references and expire request-local state |
 | `tool_result` | Enrich `session_search` results (no-op when that extension is absent) |
 
 ## Validation rules in brief

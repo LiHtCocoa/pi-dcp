@@ -49,6 +49,7 @@ export interface DcpRolePolicy {
     enabled?: boolean;
     nudgeForce?: "soft" | "strong";
     iterationNudgeThreshold?: number;
+    blockMergeDominancePercent?: number;
   };
   prompts?: {
     pressure?: Partial<PressurePromptPolicy>;
@@ -58,6 +59,13 @@ export interface DcpRolePolicy {
 export const DCP_CUSTOM_TYPE = "pi-dcp:block" as const;
 export const DCP_SCHEMA_VERSION = 1 as const;
 export const DCP_NUDGE_CUSTOM_TYPE = "pi-dcp:nudge" as const;
+export const DCP_USER_ORIGIN_CUSTOM_TYPE = "pi-dcp:user-origin" as const;
+
+export interface DcpUserOriginRecord {
+  version: 1;
+  entryId: string;
+  origin: "extension";
+}
 
 export interface DcpNudgeEventV1 {
   version: 1;
@@ -140,6 +148,10 @@ export interface DcpRuntimeState {
 
   nudgeEvents: DcpNudgeEventV1[];
   nudgesByAfterEntryId: Map<string, DcpNudgeEventV1[]>;
+  /** `role === "user"` entry IDs originated by extensions (e.g. `pi.sendUserMessage`), not human input. */
+  nonHumanUserEntryIds: Set<string>;
+  /** Latest compression has not yet been reflected in a retained assistant usage sample. */
+  awaitingPostCompressionUsage: boolean;
   /** Latest raw standard entry was omitted by a context edit (e.g. auto-retry). */
   hasOmittedTail: boolean;
 
@@ -169,6 +181,8 @@ export interface VisibleContextBlock {
   kind: "message" | "block";
   id: string;
   text: string;
+  /** Visible `text` content blocks only (excludes `[toolCall:...]` JSON). */
+  proseText?: string;
 }
 
 export interface PiDcpConfig {
@@ -223,6 +237,11 @@ export interface PiDcpConfig {
      */
     minCompressibleChars?: number;
     iterationNudgeThreshold: number;
+    /**
+     * Percentage (>0 to 100) of safe compressible volume occupied by top-level `bK` blocks
+     * at or above which DCP recommends merging blocks (requires >= 2 top-level blocks).
+     */
+    blockMergeDominancePercent: number;
     /** Legacy config value; delivery no longer depends on it. */
     nudgeForce: "soft" | "strong";
     summaryBuffer: boolean;

@@ -8,7 +8,7 @@ declare module "micromark-util-types" {
 }
 
 export type InlineExpr =
-  | { kind: "ref"; id: string }
+  | { kind: "ref"; id: string; field?: "text" }
   | { kind: "match"; source: InlineExpr; pattern: string; flags: string };
 
 export interface InlineToken {
@@ -93,10 +93,15 @@ export function parseExpression(source: string): InlineExpr | undefined {
   function expression(depth: number): InlineExpr | undefined {
     if (depth > MAX_DEPTH) return undefined;
     skip();
-    const id = /^[mb]\d+/.exec(source.slice(i));
+    const selfMatch = /^self(?![\w$.])/.exec(source.slice(i));
+    if (selfMatch) {
+      i += selfMatch[0].length;
+      return { kind: "ref", id: "self" };
+    }
+    const id = /^([mb]\d+)(\.text)?/.exec(source.slice(i));
     if (id) {
       i += id[0].length;
-      return { kind: "ref", id: id[0] };
+      return id[2] ? { kind: "ref", id: id[1], field: "text" } : { kind: "ref", id: id[1] };
     }
     if (!eat("match") || !eat("(")) return undefined;
     const inner = expression(depth + 1);
@@ -123,6 +128,12 @@ export function parseExpression(source: string): InlineExpr | undefined {
   const result = expression(0);
   skip();
   return i === source.length ? result : undefined;
+}
+
+/** Returns true when a parsed inline expression references the given target ID. */
+export function exprReferencesId(expr: InlineExpr | undefined, targetId: string): boolean {
+  if (!expr) return false;
+  return expr.kind === "ref" ? expr.id === targetId : exprReferencesId(expr.source, targetId);
 }
 
 /** Return source offsets only; never serialize a Markdown AST or change unrelated bytes. */

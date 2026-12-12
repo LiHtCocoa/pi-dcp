@@ -4,11 +4,13 @@ import {
   DCP_CUSTOM_TYPE,
   DCP_NUDGE_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
+  DCP_USER_ORIGIN_CUSTOM_TYPE,
   type BranchMessageNode,
   type DcpBlockRecord,
   type DcpChildRef,
   type DcpNudgeEventV1,
   type DcpRuntimeState,
+  type DcpUserOriginRecord,
   type HydratedDcpBlock,
   type SessionReader,
   type StandardAgentMessage,
@@ -93,6 +95,34 @@ function isValidNudgeEvent(data: unknown): data is DcpNudgeEventV1 {
     [o.topBlockCount, o.assistantSteps].every((v) => isNonNegativeNumber(v) && Number.isInteger(v));
 }
 
+// Match Pi's usage anchor: failed, aborted and zero-usage replies are not samples.
+function hasUsageSample(message: StandardAgentMessage): boolean {
+  if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return false;
+  const u = message.usage;
+  if (!u) return false;
+  const total = u.totalTokens || ((u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0));
+  return Number.isFinite(total) && total > 0;
+}
+
+function isValidUserOriginRecord(data: unknown): data is DcpUserOriginRecord {
+  if (!data || typeof data !== "object") return false;
+  const obj = data as Record<string, unknown>;
+  return (
+    obj.version === 1 &&
+    typeof obj.entryId === "string" &&
+    obj.entryId.length > 0 &&
+    obj.origin === "extension"
+  );
+}
+
+/** True when a branch message is an actual human/RPC user turn (not extension-injected `sendUserMessage`). */
+export function isHumanUserMessage(
+  state: Pick<DcpRuntimeState, "nonHumanUserEntryIds">,
+  node: BranchMessageNode | undefined
+): boolean {
+  return Boolean(node && node.role === "user" && !state.nonHumanUserEntryIds.has(node.entryId));
+}
+
 /**
  * Deterministically rebuilds the full DcpRuntimeState from a linear branch entry array
  * (root -> active leaf).
@@ -118,6 +148,7 @@ export function buildRuntimeStateFromBranch(
 
   const nudgeEvents: DcpNudgeEventV1[] = [];
   const nudgesByAfterEntryId = new Map<string, DcpNudgeEventV1[]>();
+  const nonHumanUserEntryIds = new Set<string>();
 
   // Match Pi 1.7 buildContextEntries/buildSessionProjection on the already selected branch.
   // Only edits in the retained context participate and the last edit for each entry wins.
@@ -137,6 +168,8 @@ export function buildRuntimeStateFromBranch(
   let msgCounter = 0;
   let blockCounter = 0;
   let hasOmittedTail = false;
+  // Branch order, not timestamps or block counts, determines which prompt Pi measured.
+  let awaitingPostCompressionUsage = false;
   for (const [branchIdx, entry] of branchEntries.entries()) {
     if (!entry || typeof entry !== "object") continue;
     if (entry.type === "message" && isStandardAgentMessage(entry.message)) {
@@ -146,6 +179,7 @@ export function buildRuntimeStateFromBranch(
       const replacement = edits.get(entry.id);
       hasOmittedTail = replacement === null;
       if (hasOmittedTail) continue;
+      if (awaitingPostCompressionUsage && hasUsageSample(raw)) awaitingPostCompressionUsage = false;
       const content = replacement?.content ?? raw.content ?? [];
       const message = { ...raw, content: raw.role !== "user" && typeof content === "string"
         ? [{ type: "text", text: content }]
@@ -167,11 +201,14 @@ export function buildRuntimeStateFromBranch(
       atAnchor.push(event);
       nudgesByAfterEntryId.set(event.afterEntryId, atAnchor);
       nudgeEvents.push(event);
+    } else if (entry.type === "custom" && entry.customType === DCP_USER_ORIGIN_CUSTOM_TYPE && isValidUserOriginRecord(entry.data)) {
+      nonHumanUserEntryIds.add(entry.data.entryId);
     } else if (entry.type === "custom" && entry.customType === DCP_CUSTOM_TYPE && isValidBlockRecord(entry.data)) {
       const record = entry.data;
       if (blocksById.has(record.blockId)) {
         continue; // Deduplicate defensive guard
       }
+      awaitingPostCompressionUsage = true;
       blockCounter++;
       const alias = `b${blockCounter}`;
       const hydrated: HydratedDcpBlock = {
@@ -315,6 +352,8 @@ export function buildRuntimeStateFromBranch(
     branchEntryCount: branchEntries.length,
     nudgeEvents,
     nudgesByAfterEntryId,
+    nonHumanUserEntryIds,
+    awaitingPostCompressionUsage,
     hasOmittedTail,
     orderedMessages,
     msgAliasToId,

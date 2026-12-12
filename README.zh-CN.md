@@ -110,6 +110,8 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 ```
 
 - `![[mN]]` / `![[bK]]` 仅展开本次压缩区间内、当前 DCP 投影可见的正文。引用已有摘要块时只读取其当前正文，不展开隐藏的子块。工具调用参数以普通文本表示；不复制图片、私有推理及 DCP 控制信息。
+- `![[mN.text]]` 仅展开消息 `mN` 的可见正文文本块，不包含 `[toolCall:...]` JSON（纯工具调用消息会报告 `unresolved`），也可与 `match(...)` 组合使用，如 `![[match(m12.text, /^Error:.*$/gm)]]`。
+- `![[self]]` 展开紧邻本次 `compress`（或外层 `codemode`）调用之前的可见 assistant 文本块，先剥离回显的 DCP 标记，再对其中可能包含的 `![[...]]` 做单次非递归展开。既可单独传 `summary: "![[self]]"`，也可在 `summary` 中与其他文本/标签混用（如 `User: ![[m1]]\n\n![[self]]`）或放进 `match(...)`（如 `![[match(self, /^## Summary[\s\S]*$/m)]]`）。在 `codemode` 中写含反引号/代码块的 Markdown 摘要时可避免 JS 模板字符串转义导致的 `SyntaxError`。活跃的 `![[self]]` 表达式必须启用 `inlineReferences.enabled` 且紧邻调用前存在非空 assistant 文本块，否则显式报错而不会持久化字面量 `"![[self]]"`。
 - `match` 使用原生 JS 正则，默认返回第一个完整匹配，`g` 返回全部匹配并以换行分隔。支持嵌套 `match`。
 - 不可见、范围外、非法或超时的表达式原样保留；合法正则无匹配时插入空文本。诊断出现在成功的工具结果中，不因这些情况拒绝压缩。
 - 遵循 CommonMark 的代码跨度、围栏/缩进代码块和反斜杠转义规则。普通 `[[mN]]` 不展开。允许重复引用和任意顺序，只求值新摘要中的表达式，插入的文本不再次解析。

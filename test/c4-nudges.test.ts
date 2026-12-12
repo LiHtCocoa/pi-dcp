@@ -82,6 +82,111 @@ function fold(s: SessionManager, ids: string[]) {
   });
 }
 
+function measured(tokens: number, stopReason = "stop") {
+  return msg({ ...assistantMsg("Measured", 1), stopReason, usage: { input: tokens, totalTokens: 0 } });
+}
+
+describe("context_with_system: freshness after compress", () => {
+  it.each([
+    { trigger: "critical", tokens: 210_000, steps: 1 },
+    { trigger: "soft", tokens: 120_000, steps: 1 },
+    { trigger: "iteration", tokens: 120_000, steps: 12 },
+  ])("defers $trigger until an assistant measures the folded prompt", async ({ trigger, tokens, steps }) => {
+    const f = fixture();
+    try {
+      f.usage = tokens;
+      history(f.session);
+      // Keep ample compressible yield and a closed batch: only freshness should gate the nudge.
+      f.session.appendMessage(assistantMsg("Remaining work. ".repeat(600), 24));
+      for (let i = 1; i < steps; i++) f.session.appendMessage(assistantMsg("Step", 24 + i));
+      f.session.appendMessage(msg({
+        ...measured(tokens, "toolUse"), content: [{ type: "toolCall", id: "fold", name: "compress", arguments: {} }],
+      }));
+      expect((await f.compress("fold", "m1", "m2")).details).toMatchObject({ ok: true, alias: "b1" });
+      f.session.appendMessage(toolResultMsg({ toolCallId: "fold", toolName: "compress", text: "ok", timestamp: 30 }));
+      const file = f.session.getSessionFile()!;
+      const before = readFileSync(file, "utf8");
+      const stale = f.hook();
+      expect(stale.map(textOf).join(" ")).toContain("[DCP Block #b1");
+      expect(reminders(stale)).toEqual([]);
+      expect(f.hook()).toEqual(stale);
+      expect(f.attempts).toBe(1); // only the block
+      expect(readFileSync(file, "utf8")).toBe(before);
+
+      // Same reported value, but a new sample (timestamps need not advance).
+      const fresh = f.session.appendMessage(measured(tokens));
+      expect(reminders(f.hook())).toHaveLength(1);
+      expect(f.events()).toMatchObject([{ trigger, afterEntryId: fresh }]);
+    } finally { f.cleanup(); }
+  });
+
+  it("rebuilds freshness on resume and /tree; only a retained successful sample counts", () => run((f) => {
+    const { u1, a1 } = history(f.session);
+    const before = f.session.appendMessage(assistantMsg("Remaining work. ".repeat(600), 24));
+    fold(f.session, [u1, a1]);
+    const folded = f.session.getLeafId()!;
+    f.session = SessionManager.open(f.session.getSessionFile()!, f.session.getSessionDir());
+    f.session.appendMessage(assistantMsg("no usage", 26));
+    f.session.appendMessage(measured(0));
+    f.session.appendMessage(measured(210_000, "error"));
+    f.session.appendMessage(measured(210_000, "aborted"));
+    const omitted = f.session.appendMessage(measured(210_000));
+    f.session.appendContextEdit(omitted, null);
+    f.session.appendMessage(userMsg("New request", 27));
+    expect(reminders(f.hook())).toEqual([]);
+    expect(f.attempts).toBe(0);
+    f.tree(before);
+    expect(reminders(f.hook())).toHaveLength(1);
+    f.tree(folded);
+    expect(reminders(f.hook())).toEqual([]);
+    f.session.appendMessage(msg({ ...assistantMsg("fresh"), usage: { totalTokens: 210_000 } }));
+    expect(reminders(f.hook())).toHaveLength(1);
+  }));
+
+  it("stays quiet across consecutive folds and accepts a low fresh reading before later growth", () => run((f) => {
+    const { u1, a1 } = history(f.session);
+    f.session.appendMessage(assistantMsg("Remaining work. ".repeat(600), 24));
+    fold(f.session, [u1, a1]);
+    f.session.appendCustomEntry(DCP_CUSTOM_TYPE, {
+      version: 1, blockId: "another-fold", title: "Combined", summary: "Finished", priority: 3, depth: 1,
+      children: [{ kind: "block", id: "a-fold" }], coveredMessageCount: 2,
+      estimatedSavedChars: 500, createdAt: 99,
+    });
+    f.session.appendMessage(userMsg("Continue", 25));
+    expect(reminders(f.hook())).toEqual([]);
+    f.usage = 5_000;
+    f.session.appendMessage(measured(5_000));
+    expect(reminders(f.hook())).toEqual([]);
+    expect(f.attempts).toBe(0);
+    f.usage = 120_000;
+    f.session.appendMessage(measured(120_000));
+    expect(reminders(f.hook())).toHaveLength(1);
+    expect(f.events()[0].trigger).toBe("soft");
+  }));
+
+  it("re-arms soft pressure after replacing one block with one, preserving surviving reminders", async () => {
+    const f = fixture();
+    try {
+      f.usage = 120_000;
+      const { u1, a1 } = history(f.session);
+      fold(f.session, [u1, a1]);
+      f.session.appendMessage(measured(120_000));
+      f.session.appendMessage(assistantMsg("Remaining work. ".repeat(600), 24));
+      const [old] = reminders(f.hook());
+      expect(old).toBeDefined();
+      f.session.appendMessage(msg({ ...measured(120_000, "toolUse"),
+        content: [{ type: "toolCall", id: "refold", name: "compress", arguments: {} }],
+      }));
+      expect((await f.compress("refold", "b1", "m3")).details).toMatchObject({ ok: true, alias: "b2" });
+      f.session.appendMessage(toolResultMsg({ toolCallId: "refold", toolName: "compress", text: "ok", timestamp: 30 }));
+      expect(reminders(f.hook())).toEqual([old]);
+      f.session.appendMessage(measured(120_000));
+      expect(reminders(f.hook())).toHaveLength(2);
+      expect(f.events().map((event) => event.trigger)).toEqual(["soft", "soft"]);
+    } finally { f.cleanup(); }
+  });
+});
+
 describe("context_with_system: durable pressure reminders", () => {
   it("aligns interior omissions and latest replacements without reassigning raw aliases", () => run((f) => {
     const { a1 } = history(f.session);

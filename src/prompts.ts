@@ -17,9 +17,10 @@ export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working
 
 /** Optional enhancement, advertised only when enabled. */
 export const DCP_INLINE_REFERENCE_PROMPT = [
-  "In `compress.summary`, embed visible text from the selected range with ![[m12]] (message) or ![[b3]] (block summary).",
+  "In `compress.summary`, embed visible text from the selected range with ![[m12]] (message), ![[m12.text]] (prose only, excluding tool calls), or ![[b3]] (block summary).",
   "When the user’s exact wording matters, prefer User: ![[m12]] over retyping instructions or paraphrasing them across summaries.",
   "For details that need to stay exact and follow a predictable pattern, use JavaScript RegExp: ![[match(m18, /^FAIL.*$/gm)]] keeps only lines starting with FAIL.",
+  "When calling `compress` from codemode with Markdown or backticks, write the full summary (not just a preamble) as visible assistant text immediately before the call and pass `summary: \"![[self]]\"`.",
 ].join("\n");
 
 /** Two-tier pressure level: a soft fold-now hint, or a ceiling stop-and-compress warning. */
@@ -42,6 +43,10 @@ export interface PressurePromptContext {
   /** Full snapshot including its heading line, rendered with the advisory heading. */
   idSpaceSnapshot: string;
   pressure?: PressurePromptPolicy;
+  /** When true, append a concise just-in-time hint for `![[self]]` in codemode. */
+  inlineReferencesEnabled?: boolean;
+  /** When false, suppresses the codemode-specific `![[self]]` hint (defaults to true when omitted). */
+  codemodeActive?: boolean;
 }
 
 const SOFT_ACTION = "Consider folding completed ranges with `compress` using the IDs below.";
@@ -58,7 +63,7 @@ export const DEFAULT_PRESSURE_PROMPTS: PressurePromptPolicy = {
 /**
  * Formats the `<dcp-system-reminder>` payload for a pressure nudge.
  *
- * Both sides of the fraction are configured budgets: the live usage over the ceiling. The model's
+ * The fraction shows reported usage over the configured ceiling. The model's
  * hard context window is never quoted, because mixing it with the budgets is what produced
  * contradictions like "MAX CONTEXT LIMIT REACHED (23%)" on a 1M-token model whose budget is 200k.
  */
@@ -84,11 +89,16 @@ export function formatPressureNudge(ctx: PressurePromptContext): string {
     action = pressure.softAction;
   }
 
+  const selfHint =
+    ctx.inlineReferencesEnabled && ctx.codemodeActive !== false
+      ? '\nTip: In codemode, write your full summary as visible text right before calling `compress` and pass `summary: "![[self]]"`.'
+      : "";
+
   // The snapshot carries its own heading, supplied by the caller via
   // `renderIdSpaceSnapshot(..., { heading: "--- Current ID Space ---" })`.
   return `<dcp-system-reminder>
 ${header}
-${action}
+${action}${selfHint}
 
 ${ctx.idSpaceSnapshot}
 </dcp-system-reminder>`;

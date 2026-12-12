@@ -3,7 +3,7 @@ import {
   Key, Markdown, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth,
   wrapTextWithAnsi, type Component,
 } from "@earendil-works/pi-tui";
-import { renderIdSpaceSnapshot } from "./id-space.ts";
+import { renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./id-space.ts";
 import { buildBlockPlaceholderText } from "./projector.ts";
 import type { DcpRuntimeState } from "./types.ts";
 
@@ -22,7 +22,7 @@ export interface BrowserSnapshot {
 }
 
 /** The branch tree is the only source of history; never reconstruct summaries from tool calls. */
-export function buildBrowserSnapshot(state: DcpRuntimeState, enabled = true): BrowserSnapshot {
+export function buildBrowserSnapshot(state: DcpRuntimeState, enabled = true, options: IdSpaceRenderOptions = {}): BrowserSnapshot {
   const active = new Set(state.timelineSlots.flatMap(slot => slot.kind === "block" ? [slot.blockId] : []));
   const topics = [...state.blocksById.values()].reverse().map(block => {
     const parentId = state.parentBlockOf.get(block.blockId);
@@ -34,7 +34,7 @@ export function buildBrowserSnapshot(state: DcpRuntimeState, enabled = true): Br
       markdown: buildBlockPlaceholderText(block),
     };
   });
-  return { idSpace: renderIdSpaceSnapshot(state), topics, enabled };
+  return { idSpace: renderIdSpaceSnapshot(state, options), topics, enabled };
 }
 
 // Content from history is data, not terminal control sequences. Keep Markdown,
