@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { assistantMsg, msg, textOf, userMsg } from "./helpers.ts";
+import * as configModule from "../src/config.ts";
 import {
   DEFAULT_PI_DCP_CONFIG,
   isDcpEnabledForModel,
@@ -20,7 +21,7 @@ import {
   resolveContextTokenLimit,
 } from "../src/nudges.ts";
 import { planContextProjection, projectContextMessages } from "../src/projector.ts";
-import { DCP_SYSTEM_PROMPT, DEFAULT_PRESSURE_PROMPTS, formatPressureNudge } from "../src/prompts.ts";
+import { DCP_INLINE_REFERENCE_PROMPT, DCP_SYSTEM_PROMPT, DEFAULT_PRESSURE_PROMPTS, formatPressureNudge } from "../src/prompts.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
 
@@ -291,7 +292,7 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
 });
 
 describe("index.ts hooks: before_agent_start & message_end", () => {
-  it("injects/clears sections.dcp on before_agent_start and strips assistant echo on message_end", async () => {
+  it.each([false, true])("injects/clears sections.dcp (inlineReferences: %s) and strips assistant echo", async (enabled) => {
     const listeners = new Map<string, Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>>();
     let activeTools = ["compress", "read"];
 
@@ -308,7 +309,14 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
       },
     } as unknown as ExtensionAPI;
 
-    piDcpExtension(api);
+    const loadConfig = vi.spyOn(configModule, "loadPiDcpConfig").mockReturnValue({
+      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled },
+    });
+    try {
+      piDcpExtension(api);
+    } finally {
+      loadConfig.mockRestore();
+    }
 
     const ctx = {
       cwd: os.tmpdir(),
@@ -321,7 +329,9 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
     const beforeStart = listeners.get("before_agent_start")?.[0];
     expect(beforeStart).toBeDefined();
     await beforeStart!({ systemPromptOptions: { sections } }, ctx);
-    expect(sections.dcp).toBe(DCP_SYSTEM_PROMPT);
+    expect(sections.dcp).toBe(enabled
+      ? `${DCP_SYSTEM_PROMPT}\n\n${DCP_INLINE_REFERENCE_PROMPT}`
+      : DCP_SYSTEM_PROMPT);
 
     // Removes sections.dcp when compress tool is deactivated
     activeTools = ["read"];
