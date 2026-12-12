@@ -80,13 +80,15 @@ class RegexRunner {
 }
 
 function sourceId(expr: InlineExpr): string {
-  return expr.kind === "ref" ? expr.id : sourceId(expr.source);
+  if (expr.kind === "ref") return expr.field ? `${expr.id}.${expr.field}` : expr.id;
+  return sourceId(expr.source);
 }
 
 async function evaluate(expr: InlineExpr, scope: ReadonlyMap<string, string>,
   runner: RegexRunner, maxChars: number): Promise<Evaluation> {
   if (expr.kind === "ref") {
-    const text = scope.get(expr.id);
+    const key = expr.field ? `${expr.id}.${expr.field}` : expr.id;
+    const text = scope.get(key);
     return text === undefined ? { code: "unresolved" } : { text };
   }
   const input = await evaluate(expr.source, scope, runner, maxChars);

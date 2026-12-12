@@ -911,4 +911,33 @@ describe("inlineReferences config", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("includes the just-in-time ![[self]] hint in pressure nudges only when inlineReferences.enabled is true", () => {
+    const base = {
+      triggerKind: "soft" as const,
+      rawTokens: 120_000,
+      softTarget: 100_000,
+      ceiling: 200_000,
+      idSpaceSnapshot: "snapshot",
+    };
+    expect(formatPressureNudge(base)).not.toContain("![[self]]");
+    expect(formatPressureNudge({ ...base, inlineReferencesEnabled: false })).not.toContain("![[self]]");
+    expect(formatPressureNudge({ ...base, inlineReferencesEnabled: true })).toContain('summary: "![[self]]"');
+
+    const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
+    const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
+    const contextUsage = { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
+    const offPlan = planContextProjection(messages, state, DEFAULT_PI_DCP_CONFIG, {
+      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+    });
+    expect(offPlan.pendingNudge?.text).not.toContain("![[self]]");
+
+    const onPlan = planContextProjection(messages, state, {
+      ...DEFAULT_PI_DCP_CONFIG,
+      inlineReferences: { enabled: true },
+    }, {
+      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+    });
+    expect(onPlan.pendingNudge?.text).toContain('summary: "![[self]]"');
+  });
 });

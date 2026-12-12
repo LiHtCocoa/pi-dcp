@@ -82,5 +82,42 @@ describe("CommonMark inline embeds", () => {
       { kind: "message", alias: "m2", entryId: "new-branch", msgIdx: 1 },
     ]);
     expect([...scope]).toEqual([["m1", "visible"]]);
+
+    // When proseText is present, buildInlineScope exposes `${alias}.text` alongside `${alias}`
+    const withProse = new Map([
+      ["m1", { kind: "message" as const, id: "entry-one", text: 'note\n[toolCall:bash] {"cmd":"ls"}', proseText: "note" }],
+      ["m2", { kind: "message" as const, id: "entry-two", text: '[toolCall:bash] {"cmd":"pwd"}' }],
+    ]);
+    const proseScope = buildInlineScope(withProse, [
+      { kind: "message", alias: "m1", entryId: "entry-one", msgIdx: 0 },
+      { kind: "message", alias: "m2", entryId: "entry-two", msgIdx: 1 },
+    ]);
+    expect([...proseScope]).toEqual([
+      ["m1", 'note\n[toolCall:bash] {"cmd":"ls"}'],
+      ["m1.text", "note"],
+      ["m2", '[toolCall:bash] {"cmd":"pwd"}'],
+    ]);
+  });
+
+  it("supports .text prose projection and rejects unknown property suffixes", async () => {
+    expect(parseExpression("m12.text")).toEqual({ kind: "ref", id: "m12", field: "text" });
+    expect(parseExpression("b3.text")).toEqual({ kind: "ref", id: "b3", field: "text" });
+    expect(parseExpression("m12.unknown")).toBeUndefined();
+    expect(parseExpression("self")).toBeUndefined();
+
+    const proseScope = new Map([
+      ["m1", 'FAIL alpha\n[toolCall:bash] {"cmd":"FAIL beta"}'],
+      ["m1.text", "FAIL alpha"],
+      ["m2", '[toolCall:bash] {"cmd":"pwd"}'],
+    ]);
+    const res = await materializeSummary(
+      "![[m1.text]] | ![[match(m1.text, /^FAIL.*$/gm)]] | ![[m2.text]] | ![[m1.other]]",
+      proseScope
+    );
+    expect(res.text).toBe("FAIL alpha | FAIL alpha | ![[m2.text]] | ![[m1.other]]");
+    expect(res.diagnostics).toEqual([
+      { code: "unresolved", id: "m2.text" },
+      { code: "invalid_expression" },
+    ]);
   });
 });

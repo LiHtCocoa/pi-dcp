@@ -169,6 +169,8 @@ export interface VisibleContextBlock {
   kind: "message" | "block";
   id: string;
   text: string;
+  /** Visible `text` content blocks only (excludes `[toolCall:...]` JSON). */
+  proseText?: string;
 }
 
 export interface PiDcpConfig {

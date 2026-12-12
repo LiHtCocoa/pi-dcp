@@ -115,6 +115,16 @@ function visibleMessageText(message: StandardAgentMessage): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
+/** Visible prose text only (excludes structured `[toolCall:...]` blocks). */
+function visibleMessageProseText(message: StandardAgentMessage): string | undefined {
+  if (typeof message.content === "string") return message.content;
+  const parts: string[] = [];
+  for (const block of message.content) {
+    if (block.type === "text") parts.push(block.text);
+  }
+  return parts.length ? parts.join("\n") : undefined;
+}
+
 export function buildBlockPlaceholderText(block: HydratedDcpBlock): string {
   return `[DCP Block #${block.alias} | depth:${block.depth} | priority:${block.priority} | covers ${block.coveredMessageCount} msgs | ${block.title}]\n${block.summary}`;
 }
@@ -570,10 +580,25 @@ export function planContextProjection(
       if (item.kind === "synthetic_block") {
         const id = state.blockAliasToId.get(item.alias);
         const block = id && state.blocksById.get(id);
-        if (block) visibleBlocks.set(item.alias, { kind: "block", id: block.blockId, text: block.summary });
+        if (block) {
+          visibleBlocks.set(item.alias, {
+            kind: "block",
+            id: block.blockId,
+            text: block.summary,
+            proseText: block.summary,
+          });
+        }
       } else if (item.kind === "active_message" && item.message.role === "user") {
         const text = visibleMessageText(item.message);
-        if (text !== undefined) visibleBlocks.set(item.alias, { kind: "message", id: item.entryId, text });
+        if (text !== undefined) {
+          const proseText = visibleMessageProseText(item.message);
+          visibleBlocks.set(item.alias, {
+            kind: "message",
+            id: item.entryId,
+            text,
+            ...(proseText !== undefined ? { proseText } : {}),
+          });
+        }
       }
     }
   }
@@ -614,7 +639,15 @@ export function planContextProjection(
     for (const item of stage2) {
       if (item.kind !== "active_message" || item.message.role === "user") continue;
       const text = visibleMessageText(item.message);
-      if (text !== undefined) visibleBlocks.set(item.alias, { kind: "message", id: item.entryId, text });
+      if (text !== undefined) {
+        const proseText = visibleMessageProseText(item.message);
+        visibleBlocks.set(item.alias, {
+          kind: "message",
+          id: item.entryId,
+          text,
+          ...(proseText !== undefined ? { proseText } : {}),
+        });
+      }
     }
   }
 

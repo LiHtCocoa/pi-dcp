@@ -156,16 +156,36 @@ class MockPiRuntime {
   async callTool(
     name: string,
     params: AnyRecord,
-    toolCallId = `tc_${this.nextId++}`
+    toolCallId = `tc_${this.nextId++}`,
+    options?: {
+      assistantBlocks?: unknown[];
+      parentToolCallId?: string;
+    }
   ): Promise<ToolCallResult> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Tool not registered: ${name}`);
 
-    // Simulate Pi persisting the assistant toolCall before tool execution
+    const transcriptCallId = options?.parentToolCallId ?? toolCallId;
+    const content = options?.assistantBlocks ?? [
+      { type: "toolCall", id: transcriptCallId, name: options?.parentToolCallId ? "codemode" : name, arguments: params },
+    ];
+    // Simulate Pi persisting the assistant turn before tool execution
     this.appendMessage({
       role: "assistant",
-      content: [{ type: "toolCall", id: toolCallId, name, arguments: params }],
+      content,
     } as unknown as AgentMessage);
+
+    for (const h of this.listeners.get("tool_call") ?? []) {
+      await h(
+        {
+          toolName: name,
+          toolCallId,
+          parentToolCallId: options?.parentToolCallId,
+          input: params,
+        },
+        this.ctx
+      );
+    }
 
     // SAFETY: this.ctx implements the hook-facing surface; tool execution in the
     // harness never touches the extra tools/executeTool members.
@@ -323,6 +343,180 @@ describe("inline references: real compress integration", () => {
       expect(disabled.isError).toBeFalsy();
       expect(disabled.details?.inlineDiagnostics).toBeUndefined();
       expect(rawBlocks()[0].summary).toBe("![[m2]]");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports ![[mN.text]] and ![[self]] across direct/codemode calls, echo stripping, composition, and failure boundaries", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-self-"));
+    try {
+      fs.mkdirSync(path.join(dir, ".pi"));
+      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: true } }));
+      const runtime = new MockPiRuntime(dir);
+      piDcpExtension(runtime.api);
+      await runtime.emitSessionStart();
+
+      runtime.appendMessage({ role: "user", content: "Keep exact constraints", timestamp: 1 } as AgentMessage);
+      runtime.appendMessage({
+        role: "assistant",
+        content: [
+          { type: "text", text: "Root cause in `query.py`" },
+          { type: "toolCall", id: "tc_prev", name: "codemode", arguments: { code: "console.log('giant script')" } },
+        ],
+        timestamp: 2,
+      } as unknown as AgentMessage);
+      const checkpoint = runtime.appendMessage({
+        role: "toolResult",
+        toolCallId: "tc_prev",
+        toolName: "codemode",
+        content: [{ type: "text", text: "ok" }],
+        isError: false,
+        timestamp: 3,
+      } as unknown as AgentMessage);
+
+      const rawBlocks = () => runtime.sessionManager.getBranch().filter(
+        (e): e is Extract<SessionEntry, { type: "custom" }> => e.type === "custom" && e.customType === "pi-dcp:block"
+      ).map(e => e.data as { summary: string });
+
+      // 1. Direct ![[self]] with Markdown backticks + echo stripping + single-pass ![[m1]] & ![[m2.text]] composition + non-recursive ![[self]]
+      await runtime.runContextHook();
+      const selfBody = [
+        "User: ![[m1]]",
+        "Note: ![[m2.text]]",
+        "```ts",
+        "const x = `keep ${backticks}`;",
+        "```",
+        "Literal self: ![[self]]",
+        "@m99@",
+      ].join("\n");
+      const direct = await runtime.callTool(
+        "compress",
+        { startId: "m1", endId: "m3", title: "direct self", summary: " ![[self]] " },
+        "tc_direct",
+        {
+          assistantBlocks: [
+            { type: "thinking", thinking: "internal reasoning" },
+            { type: "text", text: selfBody },
+            { type: "toolCall", id: "tc_direct", name: "compress", arguments: {} },
+          ],
+        }
+      );
+      expect(direct.isError).toBeFalsy();
+      expect(direct.details?.inlineDiagnostics).toEqual([{ code: "invalid_expression" }]);
+      expect(rawBlocks()[0].summary).toBe([
+        "User: Keep exact constraints",
+        "Note: Root cause in `query.py`",
+        "```ts",
+        "const x = `keep ${backticks}`;",
+        "```",
+        "Literal self: ![[self]]",
+      ].join("\n"));
+      expect(rawBlocks()[0].summary).not.toContain("giant script");
+      expect(rawBlocks()[0].summary).not.toContain("@m99@");
+
+      // 2. Nested codemode call (parentToolCallId maps executionId -> assistant codemode toolCall)
+      await runtime.navigateTree(checkpoint.id);
+      await runtime.runContextHook();
+      const nested = await runtime.callTool(
+        "compress",
+        { startId: "m1", endId: "m3", title: "nested self", summary: "![[self]]" },
+        "tc_inner_compress",
+        {
+          parentToolCallId: "tc_outer_cm",
+          assistantBlocks: [
+            { type: "text", text: "Earlier text not adjacent" },
+            { type: "toolCall", id: "tc_other", name: "read", arguments: {} },
+            { type: "text", text: "Adjacent codemode summary with `code`" },
+            { type: "toolCall", id: "tc_outer_cm", name: "codemode", arguments: { code: "tools.compress(...)" } },
+          ],
+        }
+      );
+      expect(nested.isError).toBeFalsy();
+      expect(rawBlocks()[0].summary).toBe("Adjacent codemode summary with `code`");
+
+      // 3. Failure boundaries: missing text, whitespace-only, thinking between text & call, toolCall between text & call, duplicate ID
+      const badCases: Array<{ label: string; blocks: unknown[]; callId: string; expectedMsg: string }> = [
+        {
+          label: "missing text",
+          callId: "tc_bad_1",
+          expectedMsg: "Missing visible assistant text",
+          blocks: [{ type: "toolCall", id: "tc_bad_1", name: "compress", arguments: {} }],
+        },
+        {
+          label: "whitespace-only text",
+          callId: "tc_bad_2",
+          expectedMsg: "Missing visible assistant text",
+          blocks: [
+            { type: "text", text: "   \n\t  " },
+            { type: "toolCall", id: "tc_bad_2", name: "compress", arguments: {} },
+          ],
+        },
+        {
+          label: "thinking between text and toolCall",
+          callId: "tc_bad_3",
+          expectedMsg: "Missing visible assistant text",
+          blocks: [
+            { type: "text", text: "Summary" },
+            { type: "thinking", thinking: "intervening" },
+            { type: "toolCall", id: "tc_bad_3", name: "compress", arguments: {} },
+          ],
+        },
+        {
+          label: "another toolCall between text and toolCall",
+          callId: "tc_bad_4",
+          expectedMsg: "Missing visible assistant text",
+          blocks: [
+            { type: "text", text: "Summary" },
+            { type: "toolCall", id: "tc_mid", name: "read", arguments: {} },
+            { type: "toolCall", id: "tc_bad_4", name: "compress", arguments: {} },
+          ],
+        },
+        {
+          label: "duplicate toolCall id",
+          callId: "tc_bad_5",
+          expectedMsg: "[DCP",
+          blocks: [
+            { type: "text", text: "Summary A" },
+            { type: "toolCall", id: "tc_bad_5", name: "compress", arguments: {} },
+            { type: "text", text: "Summary B" },
+            { type: "toolCall", id: "tc_bad_5", name: "compress", arguments: {} },
+          ],
+        },
+      ];
+      for (const tc of badCases) {
+        await runtime.navigateTree(checkpoint.id);
+        await runtime.runContextHook();
+        const res = await runtime.callTool(
+          "compress",
+          { startId: "m1", endId: "m3", title: tc.label, summary: "![[self]]" },
+          tc.callId,
+          { assistantBlocks: tc.blocks }
+        );
+        expect(res.isError, tc.label).toBe(true);
+        expect(res.content[0].text, tc.label).toContain(tc.expectedMsg);
+        expect(rawBlocks(), tc.label).toHaveLength(0);
+      }
+
+      // 4. Explicit rejection when inlineReferences.enabled is false (never persists literal "![[self]]")
+      await runtime.navigateTree(checkpoint.id);
+      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: false } }));
+      await runtime.emitSessionStart();
+      await runtime.runContextHook();
+      const disabledSelf = await runtime.callTool(
+        "compress",
+        { startId: "m1", endId: "m3", title: "disabled self", summary: "![[self]]" },
+        "tc_dis",
+        {
+          assistantBlocks: [
+            { type: "text", text: "Should not be used" },
+            { type: "toolCall", id: "tc_dis", name: "compress", arguments: {} },
+          ],
+        }
+      );
+      expect(disabledSelf.isError).toBe(true);
+      expect(disabledSelf.content[0].text).toContain("inlineReferences.enabled");
+      expect(rawBlocks()).toHaveLength(0);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

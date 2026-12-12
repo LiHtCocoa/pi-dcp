@@ -122,10 +122,45 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     });
     expect(plan.messages).toEqual(projected);
     expect([...plan.visibleBlocks!]).toEqual([
-      ["b1", { kind: "block", id: "blk_1", text: "Did task 1" }],
-      ["b2", { kind: "block", id: "blk_2", text: "Did task 2" }],
-      ["m5", { kind: "message", id: "e5", text: "u3 active" }],
+      ["b1", { kind: "block", id: "blk_1", text: "Did task 1", proseText: "Did task 1" }],
+      ["b2", { kind: "block", id: "blk_2", text: "Did task 2", proseText: "Did task 2" }],
+      ["m5", { kind: "message", id: "e5", text: "u3 active", proseText: "u3 active" }],
     ]);
+
+    // Mixed assistant text + toolCall separates proseText from full text; toolCall-only omits proseText
+    const mixedMsgs: AgentMessage[] = [
+      userMsg("run"),
+      msg({
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking logs" },
+          { type: "toolCall", id: "tc_1", name: "bash", arguments: { command: "ls" } },
+        ],
+      }),
+      msg({
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "tc_2", name: "bash", arguments: { command: "pwd" } },
+        ],
+      }),
+    ];
+    const mixedEntries = mixedMsgs.map((m, i) => makeMsgEntry(`em${i + 1}`, m));
+    const mixedState = buildRuntimeStateFromBranch(mixedEntries, "em3");
+    const mixedPlan = planContextProjection(mixedMsgs, mixedState, {
+      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },
+    });
+    expect(mixedPlan.visibleBlocks?.get("m2")).toEqual({
+      kind: "message",
+      id: "em2",
+      text: 'Checking logs\n[toolCall:bash] {"command":"ls"}',
+      proseText: "Checking logs",
+    });
+    expect(mixedPlan.visibleBlocks?.get("m3")).toEqual({
+      kind: "message",
+      id: "em3",
+      text: '[toolCall:bash] {"command":"pwd"}',
+    });
+    expect(mixedPlan.visibleBlocks?.get("m3")?.proseText).toBeUndefined();
     expect(planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG).visibleBlocks).toBeUndefined();
     expect(planContextProjection([], state, {
       ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },

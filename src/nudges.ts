@@ -418,6 +418,7 @@ export function createNudgeEvent(
       ceiling: resolvedMax ?? contextWindow,
       assistantSteps,
       pressure: resolveModelPolicy(config, modelKey).prompts.pressure,
+      inlineReferencesEnabled: config.inlineReferences.enabled,
       idSpaceSnapshot: renderIdSpaceSnapshot(state, {
         includePriority: true,
         heading: "--- Current ID Space ---",

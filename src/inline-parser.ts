@@ -8,7 +8,7 @@ declare module "micromark-util-types" {
 }
 
 export type InlineExpr =
-  | { kind: "ref"; id: string }
+  | { kind: "ref"; id: string; field?: "text" }
   | { kind: "match"; source: InlineExpr; pattern: string; flags: string };
 
 export interface InlineToken {
@@ -93,10 +93,10 @@ export function parseExpression(source: string): InlineExpr | undefined {
   function expression(depth: number): InlineExpr | undefined {
     if (depth > MAX_DEPTH) return undefined;
     skip();
-    const id = /^[mb]\d+/.exec(source.slice(i));
+    const id = /^([mb]\d+)(\.text)?/.exec(source.slice(i));
     if (id) {
       i += id[0].length;
-      return { kind: "ref", id: id[0] };
+      return id[2] ? { kind: "ref", id: id[1], field: "text" } : { kind: "ref", id: id[1] };
     }
     if (!eat("match") || !eat("(")) return undefined;
     const inner = expression(depth + 1);

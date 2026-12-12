@@ -50,7 +50,7 @@ export const CompressParams = Type.Object({
   }),
   summary: Type.String({
     description:
-      "Self-contained On-policy summary preserving key decisions, exact file paths, symbol names, verified facts, and unresolved constraints.",
+      'Self-contained On-policy summary preserving key decisions, exact file paths, symbol names, verified facts, and unresolved constraints. When inline references are enabled, you may pass "![[self]]" to reuse your visible assistant text written immediately before this call (avoids backtick/quote escaping in codemode).',
   }),
   priority: Type.Optional(
     Type.Number({
@@ -80,9 +80,42 @@ export function buildInlineScope(
   for (const slot of slots) {
     const visible = blocks.get(slot.alias);
     const id = slot.kind === "message" ? slot.entryId : slot.blockId;
-    if (visible?.kind === slot.kind && visible.id === id) scope.set(slot.alias, visible.text);
+    if (visible?.kind === slot.kind && visible.id === id) {
+      scope.set(slot.alias, visible.text);
+      if (visible.proseText !== undefined) {
+        scope.set(`${slot.alias}.text`, visible.proseText);
+      }
+    }
   }
   return scope;
+}
+
+/**
+ * Resolve `summary: "![[self]]"` to the immediately preceding visible assistant text
+ * block in the active turn (after echo stripping), requiring a unique matching toolCall.
+ */
+function resolveSelfSummaryText(
+  state: DcpRuntimeState,
+  activeTurnStartSlotIdx: number,
+  toolCallId: string
+): string | undefined {
+  const slot = state.timelineSlots[activeTurnStartSlotIdx];
+  const msg = slot?.kind === "message" ? state.orderedMessages[slot.msgIdx]?.message : undefined;
+  if (!msg || msg.role !== "assistant") return undefined;
+  const parts = stripAssistantMessageEcho(msg).content;
+  if (!Array.isArray(parts)) return undefined;
+  const callIndices: number[] = [];
+  for (let idx = 0; idx < parts.length; idx++) {
+    const block = parts[idx];
+    if (block?.type === "toolCall" && block.id === toolCallId) {
+      callIndices.push(idx);
+    }
+  }
+  if (callIndices.length !== 1) return undefined;
+  const callIdx = callIndices[0];
+  const prev = callIdx > 0 ? parts[callIdx - 1] : undefined;
+  if (prev?.type !== "text" || !prev.text.trim()) return undefined;
+  return prev.text;
 }
 
 function sameRange(a: readonly TimelineSlot[], b: readonly TimelineSlot[]): boolean {
@@ -347,10 +380,34 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       }
 
       const trimmedTitle = params.title.trim().slice(0, 80);
+      const isSelfRef = params.summary.trim() === "![[self]]";
+      let summarySource = params.summary;
       let trimmedSummary = params.summary.trim();
       let inlineDiagnostics: InlineDiagnostic[] = [];
       let marginalSavedChars: number | undefined;
-      if (config.inlineReferences.enabled && isEnabledForCtx(ctx) && params.summary.includes("![[")) {
+      if (isSelfRef) {
+        if (!config.inlineReferences.enabled || !isEnabledForCtx(ctx)) {
+          return {
+            content: [{ type: "text", text: "[DCP] `![[self]]` requires `inlineReferences.enabled`. Pass a literal summary instead." }],
+            details: { ok: false },
+            isError: true,
+          };
+        }
+        const resolvedSelf = resolveSelfSummaryText(state, activeTurnStartSlotIdx, toolCallId);
+        if (resolvedSelf === undefined) {
+          return {
+            content: [{
+              type: "text",
+              text: "[DCP] Missing visible assistant text immediately before this tool call for `![[self]]`. Write the full summary right before calling compress, or pass a literal summary.",
+            }],
+            details: { ok: false },
+            isError: true,
+          };
+        }
+        summarySource = resolvedSelf;
+        trimmedSummary = resolvedSelf.trim();
+      }
+      if (config.inlineReferences.enabled && isEnabledForCtx(ctx) && summarySource.includes("![[")) {
         const snapshot = visibleSnapshot;
         const sessionId = ctx.sessionManager.getSessionId();
         const epoch = branchEpoch;
@@ -365,13 +422,13 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
           // Lazy-load Markdown only when the feature is used. Parse before trimming so
           // indented code and the exact replacement text keep their original semantics.
           const { materializeSummary } = await import("./inline.ts");
-          const result = await materializeSummary(params.summary, scope, _signal);
-          trimmedSummary = result.text;
+          const result = await materializeSummary(summarySource, scope, _signal);
+          trimmedSummary = isSelfRef ? result.text.trim() : result.text;
           inlineDiagnostics = result.diagnostics;
         } catch {
           // An enhancement failure never rejects an otherwise valid compression.
           inlineDiagnostics = [{ code: "evaluation_failed" }];
-          trimmedSummary = params.summary;
+          trimmedSummary = isSelfRef ? summarySource.trim() : summarySource;
         }
 
         // Worker evaluation introduced an await into the previously synchronous
@@ -403,8 +460,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
             isError: true,
           };
         }
-        if (scope.size === selected.length) {
-          marginalSavedChars = [...scope.values()].reduce((sum, text) => sum + text.length, 0)
+        if (selected.every(slot => scope.has(slot.alias))) {
+          marginalSavedChars = selected.reduce((sum, slot) => sum + scope.get(slot.alias)!.length, 0)
             - trimmedTitle.length - trimmedSummary.length;
         }
       }
