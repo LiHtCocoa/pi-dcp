@@ -702,6 +702,34 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
 });
 
 describe("static model role policies", () => {
+  it("prefers exact roles, then the first valid matching regex", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-regex-"));
+    try {
+      const globalConfigPath = path.join(dir, "global.json");
+      const projectConfigPath = path.join(dir, "project.json");
+      fs.writeFileSync(globalConfigPath, JSON.stringify({
+        modelRoles: { "regex:[": "other", "regex:": "other", "regex:-astra$": "first",
+          "regex:^a/": "other", "a/special-astra": "other" },
+        roles: {
+          first: { prompts: { pressure: { softAction: "first" } } },
+          other: { prompts: { pressure: { softAction: "other" } } },
+        },
+      }));
+      const { config, warnings } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      expect(warnings.filter(w => w.includes("invalid or empty regex"))).toHaveLength(2);
+      const action = (key: string) => resolveModelPolicy(config, key).prompts.pressure.softAction;
+      expect(action("a/special-astra")).toBe("other");
+      expect(action("a/new-astra")).toBe("first");
+      expect(action("a/new")).toBe("other");
+      expect(resolveModelPolicy(config, "b/new")).toBe(config);
+      fs.writeFileSync(projectConfigPath, JSON.stringify({ modelRoles: { "regex:-astra$": null } }));
+      const project = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      expect(resolveModelPolicy(project.config, "a/new-astra").prompts.pressure.softAction).toBe("other");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("resolves complete policies only for explicitly mapped provider/model keys", () => {
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,

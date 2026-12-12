@@ -306,10 +306,13 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 通过精确的 `provider/modelId` 键将模型绑定到角色。角色只配置已有的上下文上下阈值和压力提醒文案，其他配置及触发机制沿用全局。
 
+也可用 `regex:` 前缀对完整的 `provider/modelId` 应用 JavaScript 正则（不带分隔符或标志）。精确键优先，否则取合并后声明顺序中的首个匹配。需要全串匹配时使用 `^` 和 `$`。空或无效的表达式会告警并跳过。
+
 ```json
 {
   "modelRoles": {
     "openai/gpt-5": "planner",
+    "regex:^openai/gpt-.*$": "worker",
     "anthropic/claude-sonnet-4": "worker"
   },
   "roles": {

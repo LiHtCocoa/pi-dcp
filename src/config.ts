@@ -195,7 +195,7 @@ function parsePressure(value: unknown): Partial<PressurePromptPolicy> {
 function mergeModelRoles(base: Record<string, string>, value: unknown): Record<string, string> {
   const result: Record<string, string> = Object.assign(Object.create(null), base);
   for (const [key, role] of Object.entries(asObject(value))) {
-    if (!/^[^/\s]+\/\S+$/.test(key)) continue;
+    if (!key.startsWith("regex:") && !/^[^/\s]+\/\S+$/.test(key)) continue;
     if (role === null) delete result[key];
     else if (typeof role === "string" && role.trim()) result[key] = role.trim();
   }
@@ -238,15 +238,33 @@ function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown, warning
   return result;
 }
 
+function modelPattern(key: string): RegExp | undefined {
+  const source = key.slice("regex:".length);
+  if (!source) return undefined;
+  try {
+    return new RegExp(source);
+  } catch {
+    return undefined;
+  }
+}
+
+function findRole(mapping: Record<string, string>, model: string): string | undefined {
+  if (Object.hasOwn(mapping, model)) return mapping[model];
+  for (const [key, role] of Object.entries(mapping)) {
+    if (key.startsWith("regex:") && modelPattern(key)?.test(model)) return role;
+  }
+  return undefined;
+}
+
 /**
  * Resolve the static pressure policy for a model. Only explicitly mapped models
  * receive a role; unknown roles and unmapped models retain the base configuration.
  * Role limits use the existing per-model threshold resolution path.
  */
 export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDcpConfig {
-  if (!modelKey || !Object.hasOwn(config.modelRoles, modelKey)) return config;
-  const name = config.modelRoles[modelKey];
-  if (!Object.hasOwn(config.roles, name)) return config;
+  if (!modelKey) return config;
+  const name = findRole(config.modelRoles, modelKey);
+  if (!name || !Object.hasOwn(config.roles, name)) return config;
   const role = config.roles[name];
   const min = role.contextLimits?.minContextLimit;
   const max = role.contextLimits?.maxContextLimit;
@@ -434,6 +452,10 @@ export function loadPiDcpConfigWithWarnings(options: LoadConfigOptions = {}): Lo
   }
 
   for (const [modelKey, role] of Object.entries(config.modelRoles)) {
+    if (modelKey.startsWith("regex:") && !modelPattern(modelKey)) {
+      warnings.push(`modelRoles[${modelKey}] has an invalid or empty regex; ignoring it.`);
+      continue;
+    }
     if (!Object.hasOwn(config.roles, role)) {
       warnings.push(`modelRoles[${modelKey}] references unknown role "${role}"; using global configuration.`);
     }
