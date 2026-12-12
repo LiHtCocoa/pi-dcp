@@ -403,7 +403,7 @@ describe("inline references: real compress integration", () => {
         }
       );
       expect(direct.isError).toBeFalsy();
-      expect(direct.details?.inlineDiagnostics).toEqual([{ code: "invalid_expression" }]);
+      expect(direct.details?.inlineDiagnostics).toEqual([{ code: "unresolved", id: "self" }]);
       expect(rawBlocks()[0].summary).toBe([
         "User: Keep exact constraints",
         "Note: Root cause in `query.py`",
@@ -414,6 +414,48 @@ describe("inline references: real compress integration", () => {
       ].join("\n"));
       expect(rawBlocks()[0].summary).not.toContain("giant script");
       expect(rawBlocks()[0].summary).not.toContain("@m99@");
+
+      // 1b. Composed summary mixing prose, ![[m1]], ![[self]], and ![[match(self, ...)]]
+      await runtime.navigateTree(checkpoint.id);
+      await runtime.runContextHook();
+      const mixed = await runtime.callTool(
+        "compress",
+        {
+          startId: "m1",
+          endId: "m3",
+          title: "mixed self",
+          summary: "User: ![[m1]]\n\n![[self]]\n\nKey line: ![[match(self, /^Fix:.*$/m)]]",
+        },
+        "tc_mixed",
+        {
+          assistantBlocks: [
+            { type: "text", text: "Notes from ![[m2.text]]\nFix: guard `null` in `query.py`" },
+            { type: "toolCall", id: "tc_mixed", name: "compress", arguments: {} },
+          ],
+        }
+      );
+      expect(mixed.isError).toBeFalsy();
+      expect(mixed.details?.inlineDiagnostics).toBeUndefined();
+      expect(rawBlocks()[0].summary).toBe([
+        "User: Keep exact constraints",
+        "",
+        "Notes from Root cause in `query.py`",
+        "Fix: guard `null` in `query.py`",
+        "",
+        "Key line: Fix: guard `null` in `query.py`",
+      ].join("\n"));
+
+      // 1c. Escaped/code-span `![[self]]` is literal Markdown and does not require preceding text
+      await runtime.navigateTree(checkpoint.id);
+      await runtime.runContextHook();
+      const codeSpanSelf = await runtime.callTool(
+        "compress",
+        { startId: "m1", endId: "m3", title: "code span self", summary: "Use `![[self]]` in docs" },
+        "tc_codespan",
+        { assistantBlocks: [{ type: "toolCall", id: "tc_codespan", name: "compress", arguments: {} }] }
+      );
+      expect(codeSpanSelf.isError).toBeFalsy();
+      expect(rawBlocks()[0].summary).toBe("Use `![[self]]` in docs");
 
       // 2. Nested codemode call (parentToolCallId maps executionId -> assistant codemode toolCall)
       await runtime.navigateTree(checkpoint.id);
@@ -498,14 +540,14 @@ describe("inline references: real compress integration", () => {
         expect(rawBlocks(), tc.label).toHaveLength(0);
       }
 
-      // 4. Explicit rejection when inlineReferences.enabled is false (never persists literal "![[self]]")
+      // 4. Explicit rejection when inlineReferences.enabled is false (pure or mixed, never persists literal "![[self]]"; code spans still pass)
       await runtime.navigateTree(checkpoint.id);
       fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: false } }));
       await runtime.emitSessionStart();
       await runtime.runContextHook();
       const disabledSelf = await runtime.callTool(
         "compress",
-        { startId: "m1", endId: "m3", title: "disabled self", summary: "![[self]]" },
+        { startId: "m1", endId: "m3", title: "disabled self", summary: "Prefix\n![[self]]" },
         "tc_dis",
         {
           assistantBlocks: [
@@ -517,6 +559,17 @@ describe("inline references: real compress integration", () => {
       expect(disabledSelf.isError).toBe(true);
       expect(disabledSelf.content[0].text).toContain("inlineReferences.enabled");
       expect(rawBlocks()).toHaveLength(0);
+
+      await runtime.navigateTree(checkpoint.id);
+      await runtime.runContextHook();
+      const disabledCodeSpan = await runtime.callTool(
+        "compress",
+        { startId: "m1", endId: "m3", title: "disabled code span", summary: "Literal `![[self]]`" },
+        "tc_dis_code",
+        { assistantBlocks: [{ type: "toolCall", id: "tc_dis_code", name: "compress", arguments: {} }] }
+      );
+      expect(disabledCodeSpan.isError).toBeFalsy();
+      expect(rawBlocks()[0].summary).toBe("Literal `![[self]]`");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

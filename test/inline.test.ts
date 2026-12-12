@@ -99,22 +99,31 @@ describe("CommonMark inline embeds", () => {
     ]);
   });
 
-  it("supports .text prose projection and rejects unknown property suffixes", async () => {
+  it("supports .text prose projection and self expressions while rejecting unknown suffixes", async () => {
     expect(parseExpression("m12.text")).toEqual({ kind: "ref", id: "m12", field: "text" });
     expect(parseExpression("b3.text")).toEqual({ kind: "ref", id: "b3", field: "text" });
+    expect(parseExpression("self")).toEqual({ kind: "ref", id: "self" });
+    expect(parseExpression("match(self, /^Keep.*$/gm)")).toEqual({
+      kind: "match",
+      source: { kind: "ref", id: "self" },
+      pattern: "^Keep.*$",
+      flags: "gm",
+    });
     expect(parseExpression("m12.unknown")).toBeUndefined();
-    expect(parseExpression("self")).toBeUndefined();
+    expect(parseExpression("self.text")).toBeUndefined();
+    expect(parseExpression("self2")).toBeUndefined();
 
     const proseScope = new Map([
       ["m1", 'FAIL alpha\n[toolCall:bash] {"cmd":"FAIL beta"}'],
       ["m1.text", "FAIL alpha"],
       ["m2", '[toolCall:bash] {"cmd":"pwd"}'],
+      ["self", "Drop preamble\nKeep line"],
     ]);
     const res = await materializeSummary(
-      "![[m1.text]] | ![[match(m1.text, /^FAIL.*$/gm)]] | ![[m2.text]] | ![[m1.other]]",
+      "![[m1.text]] | ![[match(m1.text, /^FAIL.*$/gm)]] | ![[match(self, /^Keep.*$/m)]] | ![[m2.text]] | ![[m1.other]]",
       proseScope
     );
-    expect(res.text).toBe("FAIL alpha | FAIL alpha | ![[m2.text]] | ![[m1.other]]");
+    expect(res.text).toBe("FAIL alpha | FAIL alpha | Keep line | ![[m2.text]] | ![[m1.other]]");
     expect(res.diagnostics).toEqual([
       { code: "unresolved", id: "m2.text" },
       { code: "invalid_expression" },

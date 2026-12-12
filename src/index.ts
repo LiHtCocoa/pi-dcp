@@ -380,58 +380,91 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       }
 
       const trimmedTitle = params.title.trim().slice(0, 80);
-      const isSelfRef = params.summary.trim() === "![[self]]";
-      let summarySource = params.summary;
       let trimmedSummary = params.summary.trim();
       let inlineDiagnostics: InlineDiagnostic[] = [];
       let marginalSavedChars: number | undefined;
-      if (isSelfRef) {
-        if (!config.inlineReferences.enabled || !isEnabledForCtx(ctx)) {
+
+      const sessionId = ctx.sessionManager.getSessionId();
+      const epoch = branchEpoch;
+      const selected = validation.slots;
+      let didAwait = false;
+      let rangeScope: ReadonlyMap<string, string> | undefined;
+
+      // Detect active (non-code, non-escaped) `![[self]]` or `![[match(self, ...)]]` embeds.
+      let hasActiveSelfRef = false;
+      let resolvedSelf: string | undefined;
+      if (params.summary.includes("![[") && params.summary.includes("self")) {
+        didAwait = true;
+        const { parseInline, exprReferencesId } = await import("./inline-parser.ts");
+        if (epoch !== branchEpoch || sessionId !== ctx.sessionManager.getSessionId()) {
           return {
-            content: [{ type: "text", text: "[DCP] `![[self]]` requires `inlineReferences.enabled`. Pass a literal summary instead." }],
+            content: [{ type: "text", text: "[DCP] Session or branch changed during compression; no block was written." }],
             details: { ok: false },
             isError: true,
           };
         }
-        const resolvedSelf = resolveSelfSummaryText(state, activeTurnStartSlotIdx, toolCallId);
-        if (resolvedSelf === undefined) {
-          return {
-            content: [{
-              type: "text",
-              text: "[DCP] Missing visible assistant text immediately before this tool call for `![[self]]`. Write the full summary right before calling compress, or pass a literal summary.",
-            }],
-            details: { ok: false },
-            isError: true,
-          };
+        hasActiveSelfRef = parseInline(params.summary).some(t => exprReferencesId(t.expr, "self"));
+        if (hasActiveSelfRef) {
+          if (!config.inlineReferences.enabled || !isEnabledForCtx(ctx)) {
+            return {
+              content: [{ type: "text", text: "[DCP] `![[self]]` requires `inlineReferences.enabled`. Pass a literal summary instead." }],
+              details: { ok: false },
+              isError: true,
+            };
+          }
+          resolvedSelf = resolveSelfSummaryText(state, activeTurnStartSlotIdx, toolCallId);
+          if (resolvedSelf === undefined) {
+            return {
+              content: [{
+                type: "text",
+                text: "[DCP] Missing visible assistant text immediately before this tool call for `![[self]]`. Write the full summary right before calling compress, or pass a literal summary.",
+              }],
+              details: { ok: false },
+              isError: true,
+            };
+          }
         }
-        summarySource = resolvedSelf;
-        trimmedSummary = resolvedSelf.trim();
       }
-      if (config.inlineReferences.enabled && isEnabledForCtx(ctx) && summarySource.includes("![[")) {
+
+      if (config.inlineReferences.enabled && isEnabledForCtx(ctx) && params.summary.includes("![[")) {
         const snapshot = visibleSnapshot;
-        const sessionId = ctx.sessionManager.getSessionId();
-        const epoch = branchEpoch;
         const inBranch = snapshot?.leafId === null || ctx.sessionManager.getBranch().some(e => e.id === snapshot?.leafId);
-        const scope = buildInlineScope(
+        rangeScope = buildInlineScope(
           snapshot?.sessionId === sessionId && snapshot.modelKey === getModelKey(ctx) && inBranch
             ? snapshot.blocks : undefined,
-          validation.slots
+          selected
         );
-        const selected = validation.slots;
+        const isPureSelfRef = params.summary.trim() === "![[self]]";
+        didAwait = true;
         try {
           // Lazy-load Markdown only when the feature is used. Parse before trimming so
           // indented code and the exact replacement text keep their original semantics.
           const { materializeSummary } = await import("./inline.ts");
-          const result = await materializeSummary(summarySource, scope, _signal);
-          trimmedSummary = isSelfRef ? result.text.trim() : result.text;
-          inlineDiagnostics = result.diagnostics;
+          let evalScope: ReadonlyMap<string, string> = rangeScope;
+          if (hasActiveSelfRef && resolvedSelf !== undefined) {
+            let selfText = resolvedSelf.trim();
+            if (resolvedSelf.includes("![[")) {
+              // Single non-recursive pass over newly authored assistant text; `self` is absent from rangeScope.
+              const selfResult = await materializeSummary(resolvedSelf, rangeScope, _signal);
+              selfText = selfResult.text.trim();
+              inlineDiagnostics.push(...selfResult.diagnostics);
+            }
+            const nextScope = new Map(rangeScope);
+            nextScope.set("self", selfText);
+            evalScope = nextScope;
+          }
+          const result = await materializeSummary(params.summary, evalScope, _signal);
+          trimmedSummary = isPureSelfRef ? result.text.trim() : result.text;
+          inlineDiagnostics = [...inlineDiagnostics, ...result.diagnostics].slice(0, 64);
         } catch {
           // An enhancement failure never rejects an otherwise valid compression.
           inlineDiagnostics = [{ code: "evaluation_failed" }];
-          trimmedSummary = isSelfRef ? summarySource.trim() : summarySource;
+          trimmedSummary = isPureSelfRef && resolvedSelf !== undefined ? resolvedSelf.trim() : params.summary;
         }
+      }
 
-        // Worker evaluation introduced an await into the previously synchronous
+      if (didAwait) {
+        // Dynamic imports / worker evaluation introduced awaits into the previously synchronous
         // transaction. Never append to a different branch or a changed range.
         if (epoch !== branchEpoch || sessionId !== ctx.sessionManager.getSessionId()) {
           return {
@@ -460,8 +493,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
             isError: true,
           };
         }
-        if (selected.every(slot => scope.has(slot.alias))) {
-          marginalSavedChars = selected.reduce((sum, slot) => sum + scope.get(slot.alias)!.length, 0)
+        if (rangeScope && selected.every(slot => rangeScope!.has(slot.alias))) {
+          marginalSavedChars = selected.reduce((sum, slot) => sum + rangeScope!.get(slot.alias)!.length, 0)
             - trimmedTitle.length - trimmedSummary.length;
         }
       }
