@@ -30,7 +30,7 @@ export interface ResolvedContextLimits {
  */
 export function resolveContextTokenLimit(
   value: ContextLimitValue | undefined,
-  contextWindow: number | undefined
+  contextWindow: number | undefined,
 ): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value === "number") {
@@ -58,7 +58,7 @@ export function resolveContextTokenLimit(
 export function resolveContextLimits(
   limits: PiDcpConfig["contextLimits"],
   contextUsage: DcpContextUsage | undefined,
-  modelKey?: string
+  modelKey?: string,
 ): ResolvedContextLimits {
   const contextWindow =
     contextUsage && Number.isFinite(contextUsage.contextWindow) && contextUsage.contextWindow > 0
@@ -68,7 +68,7 @@ export function resolveContextLimits(
   const resolveOne = (
     perModel: Record<string, ContextLimitValue>,
     globalLimit: ContextLimitValue | undefined,
-    fallbackPercent: number
+    fallbackPercent: number,
   ): number | undefined => {
     if (modelKey && perModel[modelKey] !== undefined) {
       const resolved = resolveContextTokenLimit(perModel[modelKey], contextWindow);
@@ -119,7 +119,7 @@ export function evaluateContextThresholds(
   limits: PiDcpConfig["contextLimits"],
   state: DcpRuntimeState,
   contextUsage: DcpContextUsage | undefined,
-  modelKey?: string
+  modelKey?: string,
 ): { overMinLimit: boolean; overMaxLimit: boolean } {
   if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
     return { overMinLimit: false, overMaxLimit: false };
@@ -180,7 +180,7 @@ export class DcpNudgeTracker {
   recordTrigger(
     usage: DcpContextUsage,
     topBlockCount: number,
-    assistantStepsSinceUser?: number
+    assistantStepsSinceUser?: number,
   ): void {
     if (usage.tokens == null) return;
     this.baseline = {
@@ -221,7 +221,7 @@ export class DcpNudgeTracker {
     usage: DcpContextUsage,
     topBlockCount: number,
     resolvedMin: number | undefined,
-    assistantStepsSinceUser?: number
+    assistantStepsSinceUser?: number,
   ): void {
     if (
       assistantStepsSinceUser !== undefined &&
@@ -266,7 +266,7 @@ export function evaluateContextPressure(
   tracker: DcpNudgeTracker,
   assistantStepsSinceUser: number,
   modelKey?: string,
-  validationOptions?: ValidationOptions
+  validationOptions?: ValidationOptions,
 ): PressureEvaluation {
   const metrics = computeIdSpaceMetrics(state, validationOptions);
   const rawTokens = contextUsage?.tokens ?? 0;
@@ -285,7 +285,13 @@ export function evaluateContextPressure(
     gatedByLowYield: false,
   };
 
-  if (!limits.enabled || !contextUsage || contextUsage.tokens == null || !Number.isFinite(rawTokens) || rawTokens < 0) {
+  if (
+    !limits.enabled ||
+    !contextUsage ||
+    contextUsage.tokens == null ||
+    !Number.isFinite(rawTokens) ||
+    rawTokens < 0
+  ) {
     return base;
   }
 
@@ -334,8 +340,10 @@ export function evaluateContextPressure(
   const percent = resolved.usagePercent;
 
   const iterationSteps = watermark.getIterationSteps();
-  const iterationDue = assistantStepsSinceUser >= limits.iterationNudgeThreshold &&
-    (iterationSteps === null || assistantStepsSinceUser - iterationSteps >= limits.iterationNudgeThreshold);
+  const iterationDue =
+    assistantStepsSinceUser >= limits.iterationNudgeThreshold &&
+    (iterationSteps === null ||
+      assistantStepsSinceUser - iterationSteps >= limits.iterationNudgeThreshold);
 
   const baseline = watermark.getBaseline();
   if (baseline === null) {
@@ -349,7 +357,8 @@ export function evaluateContextPressure(
   const deltaTokens = rawTokens - baseline.tokens;
   const deltaPercent = percent - baseline.percent;
   const grewByStep =
-    (stepTokens > 0 && deltaTokens >= stepTokens) || (stepPercent > 0 && deltaPercent >= stepPercent);
+    (stepTokens > 0 && deltaTokens >= stepTokens) ||
+    (stepPercent > 0 && deltaPercent >= stepPercent);
 
   if (grewByStep) {
     return { ...resolved, level: "soft", triggerKind: "soft" };
@@ -370,7 +379,7 @@ export function evaluateNudgePressure(
   config: PiDcpConfig,
   tracker: DcpNudgeTracker,
   usage: DcpContextUsage,
-  modelKey?: string
+  modelKey?: string,
 ): NudgePressure {
   let assistantSteps = 0;
   for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
@@ -379,7 +388,14 @@ export function evaluateNudgePressure(
     if (node.role === "assistant") assistantSteps++;
   }
   const policy = resolveModelPolicy(config, modelKey);
-  const evaluation = evaluateContextPressure(policy.contextLimits, state, usage, tracker, assistantSteps, modelKey);
+  const evaluation = evaluateContextPressure(
+    policy.contextLimits,
+    state,
+    usage,
+    tracker,
+    assistantSteps,
+    modelKey,
+  );
   return { evaluation, assistantSteps };
 }
 
@@ -391,9 +407,10 @@ export function createNudgeEvent(
   { evaluation, assistantSteps }: NudgePressure,
   createdAt: number,
   modelKey?: string,
-  codemodeActive?: boolean
+  codemodeActive?: boolean,
 ): DcpNudgeEventV1 | undefined {
-  const { triggerKind, rawTokens, resolvedMin, resolvedMax, contextWindow, usagePercent, metrics } = evaluation;
+  const { triggerKind, rawTokens, resolvedMin, resolvedMax, contextWindow, usagePercent, metrics } =
+    evaluation;
   if (triggerKind === "none") return undefined;
   const policy = resolveModelPolicy(config, modelKey);
   const requestKey = `context-pressure:${afterEntryId}`;
@@ -439,8 +456,13 @@ export function commitNudgePressure(
   tracker: DcpNudgeTracker,
   usage: DcpContextUsage,
   { evaluation, assistantSteps }: NudgePressure,
-  emitted: boolean
+  emitted: boolean,
 ): void {
-  tracker.syncWithState(usage, evaluation.metrics.topBlockCount, evaluation.resolvedMin, assistantSteps);
+  tracker.syncWithState(
+    usage,
+    evaluation.metrics.topBlockCount,
+    evaluation.resolvedMin,
+    assistantSteps,
+  );
   if (emitted) tracker.recordTrigger(usage, evaluation.metrics.topBlockCount, assistantSteps);
 }

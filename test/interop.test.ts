@@ -32,7 +32,10 @@ class MockPiRuntime {
   private leafId: string | null = null;
   private tools = new Map<string, ToolDefinition<AnyRecord, AnyRecord>>();
   private commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
-  private listeners = new Map<string, Array<(event: AnyRecord, ctx: ExtensionContext) => unknown>>();
+  private listeners = new Map<
+    string,
+    Array<(event: AnyRecord, ctx: ExtensionContext) => unknown>
+  >();
   private nextId = 1;
   public statusText: string | undefined;
   public activeTools: string[] | undefined;
@@ -82,7 +85,8 @@ class MockPiRuntime {
 
     // SAFETY: only the registration surface the extensions under test use is implemented.
     this.api = {
-      getActiveTools: () => (this.activeTools ? [...this.activeTools] : ["read", "bash", "compress"]),
+      getActiveTools: () =>
+        this.activeTools ? [...this.activeTools] : ["read", "bash", "compress"],
       registerCommand: (name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
         this.commands.set(name, options);
       },
@@ -182,14 +186,19 @@ class MockPiRuntime {
     options?: {
       assistantBlocks?: unknown[];
       parentToolCallId?: string;
-    }
+    },
   ): Promise<ToolCallResult> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Tool not registered: ${name}`);
 
     const transcriptCallId = options?.parentToolCallId ?? toolCallId;
     const content = options?.assistantBlocks ?? [
-      { type: "toolCall", id: transcriptCallId, name: options?.parentToolCallId ? "codemode" : name, arguments: params },
+      {
+        type: "toolCall",
+        id: transcriptCallId,
+        name: options?.parentToolCallId ? "codemode" : name,
+        arguments: params,
+      },
     ];
     // Simulate Pi persisting the assistant turn before tool execution
     this.appendMessage({
@@ -205,7 +214,7 @@ class MockPiRuntime {
           parentToolCallId: options?.parentToolCallId,
           input: params,
         },
-        this.ctx
+        this.ctx,
       );
     }
 
@@ -235,7 +244,9 @@ class MockPiRuntime {
         event = {
           ...event,
           content: patch.content ?? event.content,
-          details: (patch.details !== undefined ? patch.details : event.details) as AnyRecord | undefined,
+          details: (patch.details !== undefined ? patch.details : event.details) as
+            | AnyRecord
+            | undefined,
           isError: patch.isError !== undefined ? patch.isError : event.isError,
         };
       }
@@ -280,9 +291,9 @@ const siblingEntry = path.join(siblingRoot, "src", "index.ts");
 const hasSibling = fs.existsSync(siblingEntry);
 
 async function loadSessionSearchExtension(): Promise<(pi: ExtensionAPI) => void> {
-  const mod = (await import(
-    /* @vite-ignore */ pathToFileURL(siblingEntry).href
-  )) as { default: (pi: ExtensionAPI) => void };
+  const mod = (await import(/* @vite-ignore */ pathToFileURL(siblingEntry).href)) as {
+    default: (pi: ExtensionAPI) => void;
+  };
   return mod.default;
 }
 
@@ -316,51 +327,88 @@ describe("inline references: real compress integration", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-inline-"));
     try {
       fs.mkdirSync(path.join(dir, ".pi"));
-      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: true } }));
+      fs.writeFileSync(
+        path.join(dir, ".pi", "pi-dcp.json"),
+        JSON.stringify({ inlineReferences: { enabled: true } }),
+      );
       const runtime = new MockPiRuntime(dir);
       piDcpExtension(runtime.api);
       await runtime.emitSessionStart();
-      runtime.appendMessage({ role: "user", content: "original instruction", timestamp: 1 } as AgentMessage);
-      runtime.appendMessage({ role: "assistant", content: [{ type: "text", text: "FAIL parser\n![[m1]]" }], timestamp: 2 } as unknown as AgentMessage);
-      const fork = runtime.appendMessage({ role: "user", content: "outside", timestamp: 3 } as AgentMessage);
+      runtime.appendMessage({
+        role: "user",
+        content: "original instruction",
+        timestamp: 1,
+      } as AgentMessage);
+      runtime.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "FAIL parser\n![[m1]]" }],
+        timestamp: 2,
+      } as unknown as AgentMessage);
+      const fork = runtime.appendMessage({
+        role: "user",
+        content: "outside",
+        timestamp: 3,
+      } as AgentMessage);
       await runtime.runContextHook();
 
       const first = await runtime.callTool("compress", {
-        startId: "m1", endId: "m2", title: "first",
+        startId: "m1",
+        endId: "m2",
+        title: "first",
         summary: "![[m2]] | ![[match(m2, /FAIL.*/ )]] | ![[match(m2, /missing/)]] | ![[m3]]",
       });
       expect(first.isError).toBeFalsy();
       expect(first.details?.inlineDiagnostics).toEqual([
-        { code: "no_match", id: "m2" }, { code: "unresolved", id: "m3" },
+        { code: "no_match", id: "m2" },
+        { code: "unresolved", id: "m3" },
       ]);
-      const rawBlocks = () => runtime.sessionManager.getBranch().filter(
-        (e): e is Extract<SessionEntry, { type: "custom" }> => e.type === "custom" && e.customType === "pi-dcp:block"
-      ).map(e => e.data as { version: number; summary: string });
+      const rawBlocks = () =>
+        runtime.sessionManager
+          .getBranch()
+          .filter(
+            (e): e is Extract<SessionEntry, { type: "custom" }> =>
+              e.type === "custom" && e.customType === "pi-dcp:block",
+          )
+          .map((e) => e.data as { version: number; summary: string });
       expect(rawBlocks()[0]).toMatchObject({
-        version: 1, summary: "FAIL parser\n![[m1]] | FAIL parser |  | ![[m3]]",
+        version: 1,
+        summary: "FAIL parser\n![[m1]] | FAIL parser |  | ![[m3]]",
       });
       await runtime.runContextHook();
       const merged = await runtime.callTool("compress", {
-        startId: "b1", endId: "m3", title: "merged",
+        startId: "b1",
+        endId: "m3",
+        title: "merged",
         summary: "![[b1]] / ![[m3]]",
       });
       expect(merged.isError).toBeFalsy();
-      expect(rawBlocks()[1].summary).toBe("FAIL parser\n![[m1]] | FAIL parser |  | ![[m3]] / outside");
+      expect(rawBlocks()[1].summary).toBe(
+        "FAIL parser\n![[m1]] | FAIL parser |  | ![[m3]] / outside",
+      );
 
       // Restore a branch, but deliberately do not project it. A stale alias cannot be used.
       await runtime.navigateTree(fork.id);
       const withoutSnapshot = await runtime.callTool("compress", {
-        startId: "m1", endId: "m2", title: "new branch", summary: "![[m2]]",
+        startId: "m1",
+        endId: "m2",
+        title: "new branch",
+        summary: "![[m2]]",
       });
       expect(withoutSnapshot.isError).toBeFalsy();
       expect(rawBlocks()[0].summary).toBe("![[m2]]");
 
       await runtime.navigateTree(fork.id);
-      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: false } }));
+      fs.writeFileSync(
+        path.join(dir, ".pi", "pi-dcp.json"),
+        JSON.stringify({ inlineReferences: { enabled: false } }),
+      );
       await runtime.emitSessionStart();
       await runtime.runContextHook();
       const disabled = await runtime.callTool("compress", {
-        startId: "m1", endId: "m2", title: "disabled", summary: "![[m2]]",
+        startId: "m1",
+        endId: "m2",
+        title: "disabled",
+        summary: "![[m2]]",
       });
       expect(disabled.isError).toBeFalsy();
       expect(disabled.details?.inlineDiagnostics).toBeUndefined();
@@ -374,17 +422,29 @@ describe("inline references: real compress integration", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-self-"));
     try {
       fs.mkdirSync(path.join(dir, ".pi"));
-      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: true } }));
+      fs.writeFileSync(
+        path.join(dir, ".pi", "pi-dcp.json"),
+        JSON.stringify({ inlineReferences: { enabled: true } }),
+      );
       const runtime = new MockPiRuntime(dir);
       piDcpExtension(runtime.api);
       await runtime.emitSessionStart();
 
-      runtime.appendMessage({ role: "user", content: "Keep exact constraints", timestamp: 1 } as AgentMessage);
+      runtime.appendMessage({
+        role: "user",
+        content: "Keep exact constraints",
+        timestamp: 1,
+      } as AgentMessage);
       runtime.appendMessage({
         role: "assistant",
         content: [
           { type: "text", text: "Root cause in `query.py`" },
-          { type: "toolCall", id: "tc_prev", name: "codemode", arguments: { code: "console.log('giant script')" } },
+          {
+            type: "toolCall",
+            id: "tc_prev",
+            name: "codemode",
+            arguments: { code: "console.log('giant script')" },
+          },
         ],
         timestamp: 2,
       } as unknown as AgentMessage);
@@ -397,9 +457,14 @@ describe("inline references: real compress integration", () => {
         timestamp: 3,
       } as unknown as AgentMessage);
 
-      const rawBlocks = () => runtime.sessionManager.getBranch().filter(
-        (e): e is Extract<SessionEntry, { type: "custom" }> => e.type === "custom" && e.customType === "pi-dcp:block"
-      ).map(e => e.data as { summary: string });
+      const rawBlocks = () =>
+        runtime.sessionManager
+          .getBranch()
+          .filter(
+            (e): e is Extract<SessionEntry, { type: "custom" }> =>
+              e.type === "custom" && e.customType === "pi-dcp:block",
+          )
+          .map((e) => e.data as { summary: string });
 
       // 1. Direct ![[self]] with Markdown backticks + echo stripping + single-pass ![[m1]] & ![[m2.text]] composition + non-recursive ![[self]]
       await runtime.runContextHook();
@@ -422,18 +487,20 @@ describe("inline references: real compress integration", () => {
             { type: "text", text: selfBody },
             { type: "toolCall", id: "tc_direct", name: "compress", arguments: {} },
           ],
-        }
+        },
       );
       expect(direct.isError).toBeFalsy();
       expect(direct.details?.inlineDiagnostics).toEqual([{ code: "unresolved", id: "self" }]);
-      expect(rawBlocks()[0].summary).toBe([
-        "User: Keep exact constraints",
-        "Note: Root cause in `query.py`",
-        "```ts",
-        "const x = `keep ${backticks}`;",
-        "```",
-        "Literal self: ![[self]]",
-      ].join("\n"));
+      expect(rawBlocks()[0].summary).toBe(
+        [
+          "User: Keep exact constraints",
+          "Note: Root cause in `query.py`",
+          "```ts",
+          "const x = `keep ${backticks}`;",
+          "```",
+          "Literal self: ![[self]]",
+        ].join("\n"),
+      );
       expect(rawBlocks()[0].summary).not.toContain("giant script");
       expect(rawBlocks()[0].summary).not.toContain("@m99@");
 
@@ -454,18 +521,20 @@ describe("inline references: real compress integration", () => {
             { type: "text", text: "Notes from ![[m2.text]]\nFix: guard `null` in `query.py`" },
             { type: "toolCall", id: "tc_mixed", name: "compress", arguments: {} },
           ],
-        }
+        },
       );
       expect(mixed.isError).toBeFalsy();
       expect(mixed.details?.inlineDiagnostics).toBeUndefined();
-      expect(rawBlocks()[0].summary).toBe([
-        "User: Keep exact constraints",
-        "",
-        "Notes from Root cause in `query.py`",
-        "Fix: guard `null` in `query.py`",
-        "",
-        "Key line: Fix: guard `null` in `query.py`",
-      ].join("\n"));
+      expect(rawBlocks()[0].summary).toBe(
+        [
+          "User: Keep exact constraints",
+          "",
+          "Notes from Root cause in `query.py`",
+          "Fix: guard `null` in `query.py`",
+          "",
+          "Key line: Fix: guard `null` in `query.py`",
+        ].join("\n"),
+      );
 
       // 1c. Escaped/code-span `![[self]]` is literal Markdown and does not require preceding text
       await runtime.navigateTree(checkpoint.id);
@@ -474,7 +543,11 @@ describe("inline references: real compress integration", () => {
         "compress",
         { startId: "m1", endId: "m3", title: "code span self", summary: "Use `![[self]]` in docs" },
         "tc_codespan",
-        { assistantBlocks: [{ type: "toolCall", id: "tc_codespan", name: "compress", arguments: {} }] }
+        {
+          assistantBlocks: [
+            { type: "toolCall", id: "tc_codespan", name: "compress", arguments: {} },
+          ],
+        },
       );
       expect(codeSpanSelf.isError).toBeFalsy();
       expect(rawBlocks()[0].summary).toBe("Use `![[self]]` in docs");
@@ -492,15 +565,25 @@ describe("inline references: real compress integration", () => {
             { type: "text", text: "Earlier text not adjacent" },
             { type: "toolCall", id: "tc_other", name: "read", arguments: {} },
             { type: "text", text: "Adjacent codemode summary with `code`" },
-            { type: "toolCall", id: "tc_outer_cm", name: "codemode", arguments: { code: "tools.compress(...)" } },
+            {
+              type: "toolCall",
+              id: "tc_outer_cm",
+              name: "codemode",
+              arguments: { code: "tools.compress(...)" },
+            },
           ],
-        }
+        },
       );
       expect(nested.isError).toBeFalsy();
       expect(rawBlocks()[0].summary).toBe("Adjacent codemode summary with `code`");
 
       // 3. Failure boundaries: missing text, whitespace-only, thinking between text & call, toolCall between text & call, duplicate ID
-      const badCases: Array<{ label: string; blocks: unknown[]; callId: string; expectedMsg: string }> = [
+      const badCases: Array<{
+        label: string;
+        blocks: unknown[];
+        callId: string;
+        expectedMsg: string;
+      }> = [
         {
           label: "missing text",
           callId: "tc_bad_1",
@@ -555,7 +638,7 @@ describe("inline references: real compress integration", () => {
           "compress",
           { startId: "m1", endId: "m3", title: tc.label, summary: "![[self]]" },
           tc.callId,
-          { assistantBlocks: tc.blocks }
+          { assistantBlocks: tc.blocks },
         );
         expect(res.isError, tc.label).toBe(true);
         expect(res.content[0].text, tc.label).toContain(tc.expectedMsg);
@@ -564,7 +647,10 @@ describe("inline references: real compress integration", () => {
 
       // 4. Explicit rejection when inlineReferences.enabled is false (pure or mixed, never persists literal "![[self]]"; code spans still pass)
       await runtime.navigateTree(checkpoint.id);
-      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ inlineReferences: { enabled: false } }));
+      fs.writeFileSync(
+        path.join(dir, ".pi", "pi-dcp.json"),
+        JSON.stringify({ inlineReferences: { enabled: false } }),
+      );
       await runtime.emitSessionStart();
       await runtime.runContextHook();
       const disabledSelf = await runtime.callTool(
@@ -576,7 +662,7 @@ describe("inline references: real compress integration", () => {
             { type: "text", text: "Should not be used" },
             { type: "toolCall", id: "tc_dis", name: "compress", arguments: {} },
           ],
-        }
+        },
       );
       expect(disabledSelf.isError).toBe(true);
       expect(disabledSelf.content[0].text).toContain("inlineReferences.enabled");
@@ -588,7 +674,11 @@ describe("inline references: real compress integration", () => {
         "compress",
         { startId: "m1", endId: "m3", title: "disabled code span", summary: "Literal `![[self]]`" },
         "tc_dis_code",
-        { assistantBlocks: [{ type: "toolCall", id: "tc_dis_code", name: "compress", arguments: {} }] }
+        {
+          assistantBlocks: [
+            { type: "toolCall", id: "tc_dis_code", name: "compress", arguments: {} },
+          ],
+        },
       );
       expect(disabledCodeSpan.isError).toBeFalsy();
       expect(rawBlocks()[0].summary).toBe("Literal `![[self]]`");
@@ -617,7 +707,9 @@ describe.skipIf(!hasSibling)("end-to-end integration: pi-session-search + pi-dcp
       } as unknown as AgentMessage);
       runtime.appendMessage({
         role: "assistant",
-        content: [{ type: "text", text: "Found race condition in TokenRefreshTimeout lock guard." }],
+        content: [
+          { type: "text", text: "Found race condition in TokenRefreshTimeout lock guard." },
+        ],
       } as unknown as AgentMessage);
 
       // Phase 2 conversation (m3..m4)
@@ -745,8 +837,12 @@ describe("standalone: compression UX", () => {
         path.join(tmpDir, ".pi", "pi-dcp.json"),
         JSON.stringify({
           inlineReferences: { enabled: true },
-          contextLimits: { minContextLimit: 50_000, maxContextLimit: 100_000, minCompressibleTokens: 10 },
-        })
+          contextLimits: {
+            minContextLimit: 50_000,
+            maxContextLimit: 100_000,
+            minCompressibleTokens: 10,
+          },
+        }),
       );
 
       const runtime = new MockPiRuntime(tmpDir);
@@ -769,7 +865,9 @@ describe("standalone: compression UX", () => {
       // 2. Assistant toolCall + toolResult pair (m2 -> m3)
       runtime.appendMessage({
         role: "assistant",
-        content: [{ type: "toolCall", id: "tc_read_1", name: "read", arguments: { path: "foo.ts" } }],
+        content: [
+          { type: "toolCall", id: "tc_read_1", name: "read", arguments: { path: "foo.ts" } },
+        ],
         timestamp: 1002,
       } as unknown as AgentMessage);
       runtime.appendMessage({
@@ -807,7 +905,9 @@ describe("standalone: compression UX", () => {
       runtime.activeTools = ["read", "bash", "compress"];
       runtime.contextUsage = { tokens: 70_000, contextWindow: 200_000, percent: 35 };
       const ctxNoCodemode = await runtime.runContextHook();
-      const lastNoCodemode = ctxNoCodemode[ctxNoCodemode.length - 1] as { content: Array<{ text?: string }> };
+      const lastNoCodemode = ctxNoCodemode[ctxNoCodemode.length - 1] as {
+        content: Array<{ text?: string }>;
+      };
       const nudgeNoCodemode = lastNoCodemode.content.map((p) => p.text ?? "").join("");
       expect(nudgeNoCodemode).toContain("<dcp-system-reminder>");
       expect(nudgeNoCodemode).not.toContain("![[self]]");
@@ -823,7 +923,9 @@ describe("standalone: compression UX", () => {
       runtime.activeTools = ["codemode", "compress"];
       runtime.contextUsage = { tokens: 120_000, contextWindow: 200_000, percent: 60 };
       const ctxWithCodemode = await runtime.runContextHook();
-      const lastWithCodemode = ctxWithCodemode[ctxWithCodemode.length - 1] as { content: Array<{ text?: string }> };
+      const lastWithCodemode = ctxWithCodemode[ctxWithCodemode.length - 1] as {
+        content: Array<{ text?: string }>;
+      };
       const nudgeWithCodemode = lastWithCodemode.content.map((p) => p.text ?? "").join("");
       expect(nudgeWithCodemode).toContain("<dcp-system-reminder>");
       expect(nudgeWithCodemode).toContain("Context budget exceeded: 120.0k / 100.0k tokens");
@@ -846,15 +948,20 @@ describe("standalone: compression UX", () => {
               type: "toolCall",
               id: "tc_auto_self",
               name: "compress",
-              arguments: { startId: "m1", endId: "m2", title: "Initial read", summary: "![[self]]" },
+              arguments: {
+                startId: "m1",
+                endId: "m2",
+                title: "Initial read",
+                summary: "![[self]]",
+              },
             },
           ],
-        }
+        },
       );
       expect(autoRes.isError).toBeFalsy();
       expect(autoRes.content[0].text).toContain("Compressed (m1..m3) -> new block #b1");
       expect(autoRes.content[0].text).toContain(
-        "Note: Auto-expanded endId m2 -> m3 to include matching toolResult(s) (m3) and keep toolCall/toolResult pairs atomic."
+        "Note: Auto-expanded endId m2 -> m3 to include matching toolResult(s) (m3) and keep toolCall/toolResult pairs atomic.",
       );
       expect(autoRes.details?.autoExpandedEnd).toEqual({
         requestedEndAlias: "m2",

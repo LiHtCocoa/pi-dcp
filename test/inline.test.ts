@@ -28,45 +28,71 @@ describe("CommonMark inline embeds", () => {
       "",
       "[[m2]]",
     ].join("\r\n");
-    expect(parseInline(source).map(t => source.slice(t.start, t.end))).toEqual([
-      "![[m1]]", "![[b1]]", "![[m1]]",
+    expect(parseInline(source).map((t) => source.slice(t.start, t.end))).toEqual([
+      "![[m1]]",
+      "![[b1]]",
+      "![[m1]]",
     ]);
     const result = await materializeSummary(source, scope);
-    expect(result.text).toBe(source.replace("😀 ![[m1]]", "😀 source ![[m2]]")
-      .replace("> **![[b1]]**", "> **block note**")
-      .replace("- ![[m1]]", "- source ![[m2]]"));
+    expect(result.text).toBe(
+      source
+        .replace("😀 ![[m1]]", "😀 source ![[m2]]")
+        .replace("> **![[b1]]**", "> **block note**")
+        .replace("- ![[m1]]", "- source ![[m2]]"),
+    );
     expect(result.diagnostics).toEqual([]);
   });
 
   it("does not parse inserted text or mutate unresolved and malformed references", async () => {
     const input = "![[m1]] | ![[b1]] | ![[m1]] | ![[m999]] | ![[unknown(m1)]] | ![[m2";
     const result = await materializeSummary(input, scope);
-    expect(result.text).toBe("source ![[m2]] | block note | source ![[m2]] | ![[m999]] | ![[unknown(m1)]] | ![[m2");
-    expect(result.diagnostics).toEqual([{ code: "unresolved", id: "m999" }, { code: "invalid_expression" }]);
+    expect(result.text).toBe(
+      "source ![[m2]] | block note | source ![[m2]] | ![[m999]] | ![[unknown(m1)]] | ![[m2",
+    );
+    expect(result.diagnostics).toEqual([
+      { code: "unresolved", id: "m999" },
+      { code: "invalid_expression" },
+    ]);
   });
 
   it("keeps regex punctuation opaque to Markdown and supports nested matching", async () => {
     const source = String.raw`![[match(m2, /\]\] \//)]] | ![[match(match(m2, /^FAIL.*$/gm), /x|y/g)]]`;
     expect((await materializeSummary(source, scope)).text).toBe("]] / | x\ny");
-    expect(parseExpression("match(m1, /[a/b]+/gi)")).toMatchObject({ pattern: "[a/b]+", flags: "gi" });
+    expect(parseExpression("match(m1, /[a/b]+/gi)")).toMatchObject({
+      pattern: "[a/b]+",
+      flags: "gi",
+    });
   });
 
   it("uses first/full/global matches, and distinguishes no-match from errors", async () => {
-    const source = "![[match(m2, /^FAIL.*$/m)]] | ![[match(m2, /^FAIL.*$/gm)]] | ![[match(m2, /missing/)]] | ![[match(m2, /(/)]] | ![[m1]]";
+    const source =
+      "![[match(m2, /^FAIL.*$/m)]] | ![[match(m2, /^FAIL.*$/gm)]] | ![[match(m2, /missing/)]] | ![[match(m2, /(/)]] | ![[m1]]";
     const result = await materializeSummary(source, scope);
     expect(result.text).toBe("FAIL x | FAIL x\nFAIL y |  | ![[match(m2, /(/)]] | source ![[m2]]");
-    expect(result.diagnostics).toEqual([{ code: "no_match", id: "m2" }, { code: "invalid_regex", id: "m2" }]);
+    expect(result.diagnostics).toEqual([
+      { code: "no_match", id: "m2" },
+      { code: "invalid_regex", id: "m2" },
+    ]);
   });
 
   it("bounds pathological regex execution and continues materializing other embeds", async () => {
     const source = "![[match(m1, /(a+)+$/)]] ![[b1]]";
-    const result = await materializeSummary(source, new Map([["m1", "a".repeat(80_000) + "!"], ["b1", "still works"]]));
+    const result = await materializeSummary(
+      source,
+      new Map([
+        ["m1", "a".repeat(80_000) + "!"],
+        ["b1", "still works"],
+      ]),
+    );
     expect(result.text).toBe("![[match(m1, /(a+)+$/)]] still works");
     expect(result.diagnostics).toContainEqual({ code: "timeout", id: "m1" });
   }, 5_000);
 
   it("retains an oversized embed rather than failing or truncating the summary", async () => {
-    const result = await materializeSummary("![[m1]] tail", new Map([["m1", "x".repeat(2_000_001)]]));
+    const result = await materializeSummary(
+      "![[m1]] tail",
+      new Map([["m1", "x".repeat(2_000_001)]]),
+    );
     expect(result.text).toBe("![[m1]] tail");
     expect(result.diagnostics).toEqual([{ code: "output_limit", id: "m1" }]);
   });
@@ -85,7 +111,15 @@ describe("CommonMark inline embeds", () => {
 
     // When proseText is present, buildInlineScope exposes `${alias}.text` alongside `${alias}`
     const withProse = new Map([
-      ["m1", { kind: "message" as const, id: "entry-one", text: 'note\n[toolCall:bash] {"cmd":"ls"}', proseText: "note" }],
+      [
+        "m1",
+        {
+          kind: "message" as const,
+          id: "entry-one",
+          text: 'note\n[toolCall:bash] {"cmd":"ls"}',
+          proseText: "note",
+        },
+      ],
       ["m2", { kind: "message" as const, id: "entry-two", text: '[toolCall:bash] {"cmd":"pwd"}' }],
     ]);
     const proseScope = buildInlineScope(withProse, [
@@ -121,7 +155,7 @@ describe("CommonMark inline embeds", () => {
     ]);
     const res = await materializeSummary(
       "![[m1.text]] | ![[match(m1.text, /^FAIL.*$/gm)]] | ![[match(self, /^Keep.*$/m)]] | ![[m2.text]] | ![[m1.other]]",
-      proseScope
+      proseScope,
     );
     expect(res.text).toBe("FAIL alpha | FAIL alpha | Keep line | ![[m2.text]] | ![[m1.other]]");
     expect(res.diagnostics).toEqual([

@@ -34,23 +34,23 @@ const tokenizeEmbed: Tokenizer = function (effects, ok, nok) {
   let regex = false;
   let escaped = false;
   let charClass = false;
-  const start: State = code => {
+  const start: State = (code) => {
     if (code !== 33) return nok(code);
     effects.enter("dcpEmbed");
     effects.consume(code);
     return bracketOne;
   };
-  const bracketOne: State = code => {
+  const bracketOne: State = (code) => {
     if (code !== 91) return nok(code);
     effects.consume(code);
     return bracketTwo;
   };
-  const bracketTwo: State = code => {
+  const bracketTwo: State = (code) => {
     if (code !== 91) return nok(code);
     effects.consume(code);
     return body;
   };
-  const body: State = code => {
+  const body: State = (code) => {
     if (code === null || isLineEnd(code) || ++size > MAX_EXPR_CHARS) return nok(code);
     if (regex) {
       if (escaped) escaped = false;
@@ -67,7 +67,7 @@ const tokenizeEmbed: Tokenizer = function (effects, ok, nok) {
     effects.consume(code);
     return code === 93 ? close : body;
   };
-  const close: State = code => {
+  const close: State = (code) => {
     if (code !== 93) return nok(code);
     effects.consume(code);
     effects.exit("dcpEmbed");
@@ -83,7 +83,9 @@ const extension: Extension = {
 /** Parse a closed, bounded expression. Never evaluate JavaScript source. */
 export function parseExpression(source: string): InlineExpr | undefined {
   let i = 0;
-  const skip = () => { while (i < source.length && /\s/.test(source[i])) i++; };
+  const skip = () => {
+    while (i < source.length && /\s/.test(source[i])) i++;
+  };
   const eat = (value: string): boolean => {
     skip();
     if (!source.startsWith(value, i)) return false;
@@ -111,8 +113,14 @@ export function parseExpression(source: string): InlineExpr | undefined {
     let escaped = false;
     while (i < source.length) {
       const c = source[i++];
-      if (escaped) { escaped = false; continue; }
-      if (c === "\\") { escaped = true; continue; }
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (c === "\\") {
+        escaped = true;
+        continue;
+      }
       if (c === "[" && !inClass) inClass = true;
       else if (c === "]" && inClass) inClass = false;
       else if (c === "/" && !inClass) {
@@ -142,7 +150,11 @@ export function parseInline(markdown: string): InlineToken[] {
   const bom = markdown.charCodeAt(0) === 0xfeff ? 1 : 0;
   const input = markdown.slice(bom);
   const chunks = preprocess()(input, undefined, true);
-  const events = postprocess(parse({ extensions: [extension] }).document().write(chunks));
+  const events = postprocess(
+    parse({ extensions: [extension] })
+      .document()
+      .write(chunks),
+  );
   const tokens: InlineToken[] = [];
   for (const [event, token] of events) {
     if (event !== "enter" || token.type !== "dcpEmbed") continue;

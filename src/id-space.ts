@@ -108,13 +108,15 @@ function collapseActiveRanges(slots: TimelineSlot[], state: DcpRuntimeState): Ac
   return ranges;
 }
 
-export function estimateBlockSummaryChars(block: Pick<HydratedDcpBlock, "title" | "summary">): number {
+export function estimateBlockSummaryChars(
+  block: Pick<HydratedDcpBlock, "title" | "summary">,
+): number {
   return block.title.length + block.summary.length + 64;
 }
 
 export function shouldRecommendBlockMerge(
   metrics: Pick<IdSpaceMetrics, "safeTopBlockCount" | "blockSharePercent">,
-  blockMergeDominancePercent = 50
+  blockMergeDominancePercent = 50,
 ): boolean {
   return metrics.safeTopBlockCount >= 2 && metrics.blockSharePercent >= blockMergeDominancePercent;
 }
@@ -125,11 +127,10 @@ export function shouldRecommendBlockMerge(
  */
 export function computeIdSpaceMetrics(
   state: DcpRuntimeState,
-  options: ValidationOptions = {}
+  options: ValidationOptions = {},
 ): IdSpaceMetrics {
   const activeTurnStartSlotIdx =
-    options.activeTurnStartSlotIdx ??
-    findActiveTurnStartSlotIdx(state, options.currentToolCallId);
+    options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
 
   let topBlockCount = 0;
   let safeTopBlockCount = 0;
@@ -264,8 +265,15 @@ function sumSlotChars(state: DcpRuntimeState, startSlotIdx: number, endSlotIdx: 
  */
 function findSafeActiveTailRange(
   state: DcpRuntimeState,
-  activeTurnStartSlotIdx: number
-): { startSlotIdx: number; endSlotIdx: number; startAlias: string; endAlias: string; count: number; tokens: number } | null {
+  activeTurnStartSlotIdx: number,
+): {
+  startSlotIdx: number;
+  endSlotIdx: number;
+  startAlias: string;
+  endAlias: string;
+  count: number;
+  tokens: number;
+} | null {
   const safeSlots = state.timelineSlots.slice(0, activeTurnStartSlotIdx);
   if (safeSlots.length === 0) return null;
 
@@ -283,7 +291,7 @@ function findSafeActiveTailRange(
     state,
     startSlotIdx,
     safeSlots.length - 1,
-    activeTurnStartSlotIdx
+    activeTurnStartSlotIdx,
   );
   if (endSlotIdx < startSlotIdx) return null;
 
@@ -306,12 +314,16 @@ function findValidClosedEndSlot(
   state: DcpRuntimeState,
   startSlotIdx: number,
   candidateEndSlotIdx: number,
-  activeTurnStartSlotIdx: number
+  activeTurnStartSlotIdx: number,
 ): number {
   const startSlot = state.timelineSlots[startSlotIdx];
   if (!startSlot) return -1;
 
-  for (let endIdx = Math.min(candidateEndSlotIdx, activeTurnStartSlotIdx - 1); endIdx >= startSlotIdx; endIdx--) {
+  for (
+    let endIdx = Math.min(candidateEndSlotIdx, activeTurnStartSlotIdx - 1);
+    endIdx >= startSlotIdx;
+    endIdx--
+  ) {
     const endSlot = state.timelineSlots[endIdx];
     if (!endSlot) continue;
     const check = validateCompressRange(state, startSlot.alias, endSlot.alias, {
@@ -331,17 +343,19 @@ function findValidClosedEndSlot(
 export function generateValidPresets(
   state: DcpRuntimeState,
   options: IdSpaceRenderOptions = {},
-  alignedSuggestion?: { startId: string; endId: string; reason: string }
+  alignedSuggestion?: { startId: string; endId: string; reason: string },
 ): CompressPreset[] {
   const activeTurnStartSlotIdx =
-    options.activeTurnStartSlotIdx ??
-    findActiveTurnStartSlotIdx(state, options.currentToolCallId);
+    options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
 
   const safeSlots = state.timelineSlots.slice(0, activeTurnStartSlotIdx);
   if (safeSlots.length === 0) return [];
 
   const metrics = computeIdSpaceMetrics(state, { activeTurnStartSlotIdx });
-  const recommendBlockMerge = shouldRecommendBlockMerge(metrics, options.blockMergeDominancePercent);
+  const recommendBlockMerge = shouldRecommendBlockMerge(
+    metrics,
+    options.blockMergeDominancePercent,
+  );
 
   const presets: CompressPreset[] = [];
   const seenKeys = new Set<string>();
@@ -361,7 +375,7 @@ export function generateValidPresets(
       "Aligned boundary (closes toolCall/toolResult pair)",
       alignedSuggestion.startId,
       alignedSuggestion.endId,
-      alignedSuggestion.reason
+      alignedSuggestion.reason,
     );
   }
 
@@ -394,8 +408,8 @@ export function generateValidPresets(
       firstBlkSlot.alias,
       lastBlkSlot.alias,
       `condenses ${topBlockIndices.length} blocks (~${formatTokenCount(
-        metrics.safeTopBlockTokens
-      )} tokens, ${Math.round(metrics.blockSharePercent)}%) -> depth:${maxDepth + 1}`
+        metrics.safeTopBlockTokens,
+      )} tokens, ${Math.round(metrics.blockSharePercent)}%) -> depth:${maxDepth + 1}`,
     );
   };
 
@@ -419,23 +433,26 @@ export function generateValidPresets(
         state,
         activeStartBeforeUser,
         latestUserSlotIdx - 1,
-        activeTurnStartSlotIdx
+        activeTurnStartSlotIdx,
       );
       if (closedEnd >= activeStartBeforeUser) {
         const startSlot = safeSlots[activeStartBeforeUser];
         const endSlot = safeSlots[closedEnd];
         const count = closedEnd - activeStartBeforeUser + 1;
-        const tokens = estimateTokensFromChars(sumSlotChars(state, activeStartBeforeUser, closedEnd));
+        const tokens = estimateTokensFromChars(
+          sumSlotChars(state, activeStartBeforeUser, closedEnd),
+        );
         let keptBlocks = "";
         if (topBlockIndices.length > 0) {
           keptBlocks = `, keeps ${safeSlots[topBlockIndices[0]].alias}`;
-          if (topBlockIndices.length > 1) keptBlocks += `..${safeSlots[topBlockIndices.at(-1)!].alias}`;
+          if (topBlockIndices.length > 1)
+            keptBlocks += `..${safeSlots[topBlockIndices.at(-1)!].alias}`;
         }
         tryAddPreset(
           "Uncompressed before latest user msg",
           startSlot.alias,
           endSlot.alias,
-          `${count} msg(s), ~${formatTokenCount(tokens)} tokens${keptBlocks}`
+          `${count} msg(s), ~${formatTokenCount(tokens)} tokens${keptBlocks}`,
         );
       }
     }
@@ -448,7 +465,7 @@ export function generateValidPresets(
       "Uncompressed up to safe tail",
       safeTail.startAlias,
       safeTail.endAlias,
-      `${safeTail.count} active msg(s), ~${formatTokenCount(safeTail.tokens)} tokens`
+      `${safeTail.count} active msg(s), ~${formatTokenCount(safeTail.tokens)} tokens`,
     );
   }
 
@@ -458,7 +475,7 @@ export function generateValidPresets(
       state,
       firstSlotIdx,
       latestUserSlotIdx - 1,
-      activeTurnStartSlotIdx
+      activeTurnStartSlotIdx,
     );
     if (lastBeforeUserSlotIdx >= firstSlotIdx) {
       const endSlot = safeSlots[lastBeforeUserSlotIdx];
@@ -481,14 +498,16 @@ export function generateValidPresets(
  */
 export function renderIdSpaceSnapshot(
   state: DcpRuntimeState,
-  options: IdSpaceRenderOptions = {}
+  options: IdSpaceRenderOptions = {},
 ): string {
   const activeTurnStartSlotIdx =
-    options.activeTurnStartSlotIdx ??
-    findActiveTurnStartSlotIdx(state, options.currentToolCallId);
+    options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
   const includePriority = options.includePriority ?? true;
   const metrics = computeIdSpaceMetrics(state, { activeTurnStartSlotIdx });
-  const recommendBlockMerge = shouldRecommendBlockMerge(metrics, options.blockMergeDominancePercent);
+  const recommendBlockMerge = shouldRecommendBlockMerge(
+    metrics,
+    options.blockMergeDominancePercent,
+  );
   const { minCompressibleTokens } = options;
 
   const lines: string[] = [options.heading ?? "--- Valid ID Space (SSOT) ---"];
@@ -509,14 +528,14 @@ export function renderIdSpaceSnapshot(
 
   if (topBlocks.length > 0) {
     const totalBlockTokens = estimateTokensFromChars(
-      topBlocks.reduce((sum, blk) => sum + estimateBlockSummaryChars(blk), 0)
+      topBlocks.reduce((sum, blk) => sum + estimateBlockSummaryChars(blk), 0),
     );
     const shareNote =
       metrics.safeTopBlockCount > 0
         ? `, ${Math.round(metrics.blockSharePercent)}% of compressible`
         : "";
     lines.push(
-      `Top-level blocks (${topBlocks.length}, ~${formatTokenCount(totalBlockTokens)} tokens${shareNote}):`
+      `Top-level blocks (${topBlocks.length}, ~${formatTokenCount(totalBlockTokens)} tokens${shareNote}):`,
     );
     for (const blk of topBlocks) {
       const blkTokens = formatTokenCount(estimateTokensFromChars(estimateBlockSummaryChars(blk)));
@@ -532,7 +551,7 @@ export function renderIdSpaceSnapshot(
       if (candidate.ok) {
         const mixed = candidate.slots.some((slot) => slot.kind === "message");
         lines.push(
-          `- Block merge candidate: ${first}..${last} (${Math.round(metrics.blockSharePercent)}% of compressible context${mixed ? "; includes intervening messages" : ""})`
+          `- Block merge candidate: ${first}..${last} (${Math.round(metrics.blockSharePercent)}% of compressible context${mixed ? "; includes intervening messages" : ""})`,
         );
       }
     }
@@ -553,8 +572,8 @@ export function renderIdSpaceSnapshot(
       .join(", ");
     lines.push(
       `Active uncompressed ranges: ${rangeStr} (${totalActive} msgs, ~${formatTokenCount(
-        estimateTokensFromChars(totalChars)
-      )} tokens)`
+        estimateTokensFromChars(totalChars),
+      )} tokens)`,
     );
   }
 
@@ -588,7 +607,7 @@ export function renderIdSpaceSnapshot(
         state,
         startIdx,
         latestUserSlotIdx - 1,
-        activeTurnStartSlotIdx
+        activeTurnStartSlotIdx,
       );
       if (closedEnd >= startIdx) {
         const tokens = estimateTokensFromChars(sumSlotChars(state, startIdx, closedEnd));
@@ -599,8 +618,8 @@ export function renderIdSpaceSnapshot(
           beforeUserRangeKey = `${sAlias}..${eAlias}`;
           lines.push(
             `- Compressible before latest user (${latestUserAlias}): ${span} (~${formatTokenCount(
-              tokens
-            )} tokens)`
+              tokens,
+            )} tokens)`,
           );
         }
       }
@@ -615,8 +634,8 @@ export function renderIdSpaceSnapshot(
         : `${safeTail.startAlias}..${safeTail.endAlias}`;
     lines.push(
       `- Safe compressible tail: ${span} (~${formatTokenCount(
-        safeTail.tokens
-      )} tokens, closed at ${safeTail.endAlias})`
+        safeTail.tokens,
+      )} tokens, closed at ${safeTail.endAlias})`,
     );
   }
 
@@ -628,19 +647,19 @@ export function formatCompressSuccessResponse(
   newBlock: HydratedDcpBlock,
   startAlias: string,
   endAlias: string,
-  options: IdSpaceRenderOptions = {}
+  options: IdSpaceRenderOptions = {},
 ): string {
   const savedLabel = formatTokenCount(estimateTokensFromChars(newBlock.estimatedSavedChars));
   const rangeLabel = startAlias === endAlias ? startAlias : `${startAlias}..${endAlias}`;
   const header = `[DCP] Compressed (${rangeLabel}) -> new block #${newBlock.alias} (${JSON.stringify(
-    newBlock.title
+    newBlock.title,
   )}, depth: ${newBlock.depth}, ${newBlock.coveredMessageCount} msgs, saved ~${savedLabel} tokens).`;
 
   const autoNote = options.autoExpandedEnd
     ? `\nNote: Auto-expanded endId ${options.autoExpandedEnd.requestedEndAlias} -> ${
         options.autoExpandedEnd.actualEndAlias
       } to include matching toolResult(s) (${options.autoExpandedEnd.includedAliases.join(
-        ", "
+        ", ",
       )}) and keep toolCall/toolResult pairs atomic.`
     : "";
 
@@ -652,7 +671,7 @@ export function formatCompressErrorResponse(
   state: DcpRuntimeState,
   errors: string[],
   options: IdSpaceRenderOptions = {},
-  alignedSuggestion?: { startId: string; endId: string; reason: string }
+  alignedSuggestion?: { startId: string; endId: string; reason: string },
 ): string {
   const header = `[DCP Error] Invalid range: ${errors.join("; ")}.`;
   const ssot = renderIdSpaceSnapshot(state, { ...options, includePriority: false });
@@ -665,7 +684,7 @@ export function formatCompressErrorResponse(
   const presetLines = ["--- Ready-to-Use Valid Presets (pick one to retry) ---"];
   presets.forEach((p, idx) => {
     presetLines.push(
-      `${idx + 1}. [${p.label}] startId="${p.startId}", endId="${p.endId}" (${p.detail})`
+      `${idx + 1}. [${p.label}] startId="${p.startId}", endId="${p.endId}" (${p.detail})`,
     );
   });
 

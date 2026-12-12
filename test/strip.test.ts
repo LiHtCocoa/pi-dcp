@@ -19,7 +19,7 @@ describe("strip: closed-loop assistant echo ID & reminder filtering", () => {
   it("preserves inline markers, emails, @mentions, and non-standalone lines", () => {
     expect(stripDcpEchoFromString("Use @m1@ as startId")).toBe("Use @m1@ as startId");
     expect(stripDcpEchoFromString("Contact person@m1@example.com")).toBe(
-      "Contact person@m1@example.com"
+      "Contact person@m1@example.com",
     );
     expect(stripDcpEchoFromString("person@m1@example.com")).toBe("person@m1@example.com");
     expect(stripDcpEchoFromString("@mention")).toBe("@mention");
@@ -28,10 +28,10 @@ describe("strip: closed-loop assistant echo ID & reminder filtering", () => {
 
   it("strips complete, truncated, unpaired, and partial <dcp-system-reminder> tags", () => {
     expect(
-      stripDcpEchoFromString("Answer\n<dcp-system-reminder>compress now</dcp-system-reminder>")
+      stripDcpEchoFromString("Answer\n<dcp-system-reminder>compress now</dcp-system-reminder>"),
     ).toBe("Answer\n");
     expect(
-      stripDcpEchoFromString("Answer <dcp-system-reminder>compress</dcp-system-reminder")
+      stripDcpEchoFromString("Answer <dcp-system-reminder>compress</dcp-system-reminder"),
     ).toBe("Answer ");
     expect(stripDcpEchoFromString("Answer </dcp-system-reminder> more")).toBe("Answer  more");
     expect(stripDcpEchoFromString("Answer <dcp-system-reminder")).toBe("Answer ");

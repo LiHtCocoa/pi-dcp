@@ -7,10 +7,7 @@ import {
   loadPiDcpConfigWithWarnings,
   resolveModelPolicy,
 } from "./config.ts";
-import {
-  formatCompressErrorResponse,
-  formatCompressSuccessResponse,
-} from "./id-space.ts";
+import { formatCompressErrorResponse, formatCompressSuccessResponse } from "./id-space.ts";
 import { commitNudgePressure, DcpNudgeTracker } from "./nudges.ts";
 import { deliverNudge, planContextProjection } from "./projector.ts";
 import { DCP_INLINE_REFERENCE_PROMPT, DCP_SYSTEM_PROMPT } from "./prompts.ts";
@@ -62,7 +59,7 @@ export const CompressParams = Type.Object({
       default: 3,
       description:
         "Retention importance: 1 = critical architectural decision, 5 = low-value exploratory chatter.",
-    })
+    }),
   ),
 });
 
@@ -76,7 +73,7 @@ interface VisibleSnapshot {
 /** Only the intersection of the originating request and the validated range is readable. */
 export function buildInlineScope(
   blocks: ReadonlyMap<string, VisibleContextBlock> | undefined,
-  slots: readonly TimelineSlot[]
+  slots: readonly TimelineSlot[],
 ): ReadonlyMap<string, string> {
   const scope = new Map<string, string>();
   if (!blocks) return scope;
@@ -100,7 +97,7 @@ export function buildInlineScope(
 function resolveSelfSummaryText(
   state: DcpRuntimeState,
   activeTurnStartSlotIdx: number,
-  toolCallId: string
+  toolCallId: string,
 ): string | undefined {
   const slot = state.timelineSlots[activeTurnStartSlotIdx];
   const msg = slot?.kind === "message" ? state.orderedMessages[slot.msgIdx]?.message : undefined;
@@ -122,12 +119,15 @@ function resolveSelfSummaryText(
 }
 
 function sameRange(a: readonly TimelineSlot[], b: readonly TimelineSlot[]): boolean {
-  return a.length === b.length && a.every((slot, i) => {
-    const other = b[i];
-    return slot.kind === "message"
-      ? other.kind === "message" && slot.entryId === other.entryId
-      : other.kind === "block" && slot.blockId === other.blockId;
-  });
+  return (
+    a.length === b.length &&
+    a.every((slot, i) => {
+      const other = b[i];
+      return slot.kind === "message"
+        ? other.kind === "message" && slot.entryId === other.entryId
+        : other.kind === "block" && slot.blockId === other.blockId;
+    })
+  );
 }
 
 function formatStatusBar(state: DcpRuntimeState): string | undefined {
@@ -137,7 +137,7 @@ function formatStatusBar(state: DcpRuntimeState): string | undefined {
   // rounding error across many blocks.
   const totalSavedChars = topBlocks.reduce(
     (sum, blk) => sum + Math.max(0, blk.estimatedSavedChars),
-    0
+    0,
   );
   const savedLabel = formatTokenCount(estimateTokensFromChars(totalSavedChars));
   return `DCP: ${topBlocks.length} blk${topBlocks.length > 1 ? "s" : ""} (~${savedLabel} tokens saved)`;
@@ -180,18 +180,28 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   const transcriptCalls = new Map<string, string>();
   pi.on("tool_call", (event) => {
     if (event.parentToolCallId !== undefined) {
-      transcriptCalls.set(event.toolCallId, transcriptCalls.get(event.parentToolCallId) ?? event.parentToolCallId);
+      transcriptCalls.set(
+        event.toolCallId,
+        transcriptCalls.get(event.parentToolCallId) ?? event.parentToolCallId,
+      );
     }
   });
-  pi.on("tool_execution_end", (event) => { transcriptCalls.delete(event.toolCallId); });
-  pi.on("turn_end", () => { transcriptCalls.clear(); });
+  pi.on("tool_execution_end", (event) => {
+    transcriptCalls.delete(event.toolCallId);
+  });
+  pi.on("turn_end", () => {
+    transcriptCalls.clear();
+  });
   const stateCache = new DcpStateCache();
   const nudgeTracker = new DcpNudgeTracker();
   let config: PiDcpConfig = loadPiDcpConfig();
   let lastModelKey: string | undefined;
   let visibleSnapshot: VisibleSnapshot | undefined;
   let branchEpoch = 0;
-  const clearSnapshot = () => { visibleSnapshot = undefined; branchEpoch++; };
+  const clearSnapshot = () => {
+    visibleSnapshot = undefined;
+    branchEpoch++;
+  };
   const pendingExtensionInputs: Array<{ text: string }> = [];
   const pendingExtensionUserMessages: Array<{ timestamp: number; text: string }> = [];
   const clearPendingExtensionUsers = () => {
@@ -257,7 +267,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   pi.on("turn_start", (_event, ctx) => {
     flushPendingExtensionUserMarks(ctx);
   });
-  pi.on("turn_end", () => { visibleSnapshot = undefined; });
+  pi.on("turn_end", () => {
+    visibleSnapshot = undefined;
+  });
   pi.on("agent_end", (_event, ctx) => {
     flushPendingExtensionUserMarks(ctx);
   });
@@ -313,7 +325,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     if (ctx.hasUI && loaded.warnings.length > 0) {
       ctx.ui.notify(
         `pi-dcp: ${loaded.warnings.length} configuration warning(s): ${loaded.warnings[0]}`,
-        "warning"
+        "warning",
       );
     }
 
@@ -417,7 +429,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       createdAt: canAppend ? Date.now() : undefined,
       codemodeActive,
       requiresAssistantAfterToolResult:
-        compat && "requiresAssistantAfterToolResult" in compat && compat.requiresAssistantAfterToolResult === true,
+        compat &&
+        "requiresAssistantAfterToolResult" in compat &&
+        compat.requiresAssistantAfterToolResult === true,
     });
     if (plan.visibleBlocks) {
       visibleSnapshot = {
@@ -471,8 +485,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     label: "Compress Context",
     description:
       "Fold a chronological range of active messages (mN) and/or top-level blocks (bK) into one summary block in active context. Raw history stays lossless in the session log; invalid boundaries return the current ID space and valid ranges.",
-    promptSnippet:
-      "Fold a range of messages or blocks (mN / bK) into a summary block",
+    promptSnippet: "Fold a range of messages or blocks (mN / bK) into a summary block",
     parameters: CompressParams,
     executionMode: "sequential",
     annotations: {
@@ -499,7 +512,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
           state,
           validation.errors,
           { currentToolCallId: toolCallId, activeTurnStartSlotIdx, ...idSpaceOptions },
-          validation.alignedSuggestion
+          validation.alignedSuggestion,
         );
         return {
           content: [{ type: "text", text: errorText }],
@@ -527,16 +540,28 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         const { parseInline, exprReferencesId } = await import("./inline-parser.ts");
         if (epoch !== branchEpoch || sessionId !== ctx.sessionManager.getSessionId()) {
           return {
-            content: [{ type: "text", text: "[DCP] Session or branch changed during compression; no block was written." }],
+            content: [
+              {
+                type: "text",
+                text: "[DCP] Session or branch changed during compression; no block was written.",
+              },
+            ],
             details: { ok: false },
             isError: true,
           };
         }
-        hasActiveSelfRef = parseInline(params.summary).some(t => exprReferencesId(t.expr, "self"));
+        hasActiveSelfRef = parseInline(params.summary).some((t) =>
+          exprReferencesId(t.expr, "self"),
+        );
         if (hasActiveSelfRef) {
           if (!config.inlineReferences.enabled || !isEnabledForCtx(ctx)) {
             return {
-              content: [{ type: "text", text: "[DCP] `![[self]]` requires `inlineReferences.enabled`. Pass a literal summary instead." }],
+              content: [
+                {
+                  type: "text",
+                  text: "[DCP] `![[self]]` requires `inlineReferences.enabled`. Pass a literal summary instead.",
+                },
+              ],
               details: { ok: false },
               isError: true,
             };
@@ -544,10 +569,12 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
           resolvedSelf = resolveSelfSummaryText(state, activeTurnStartSlotIdx, toolCallId);
           if (resolvedSelf === undefined) {
             return {
-              content: [{
-                type: "text",
-                text: "[DCP] Missing visible assistant text immediately before this tool call for `![[self]]`. Write the full summary right before calling compress, or pass a literal summary.",
-              }],
+              content: [
+                {
+                  type: "text",
+                  text: "[DCP] Missing visible assistant text immediately before this tool call for `![[self]]`. Write the full summary right before calling compress, or pass a literal summary.",
+                },
+              ],
               details: { ok: false },
               isError: true,
             };
@@ -555,13 +582,20 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         }
       }
 
-      if (config.inlineReferences.enabled && isEnabledForCtx(ctx) && params.summary.includes("![[")) {
+      if (
+        config.inlineReferences.enabled &&
+        isEnabledForCtx(ctx) &&
+        params.summary.includes("![[")
+      ) {
         const snapshot = visibleSnapshot;
-        const inBranch = snapshot?.leafId === null || ctx.sessionManager.getBranch().some(e => e.id === snapshot?.leafId);
+        const inBranch =
+          snapshot?.leafId === null ||
+          ctx.sessionManager.getBranch().some((e) => e.id === snapshot?.leafId);
         rangeScope = buildInlineScope(
           snapshot?.sessionId === sessionId && snapshot.modelKey === getModelKey(ctx) && inBranch
-            ? snapshot.blocks : undefined,
-          selected
+            ? snapshot.blocks
+            : undefined,
+          selected,
         );
         const isPureSelfRef = params.summary.trim() === "![[self]]";
         didAwait = true;
@@ -588,7 +622,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         } catch {
           // An enhancement failure never rejects an otherwise valid compression.
           inlineDiagnostics = [{ code: "evaluation_failed" }];
-          trimmedSummary = isPureSelfRef && resolvedSelf !== undefined ? resolvedSelf.trim() : params.summary;
+          trimmedSummary =
+            isPureSelfRef && resolvedSelf !== undefined ? resolvedSelf.trim() : params.summary;
         }
       }
 
@@ -597,7 +632,12 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         // transaction. Never append to a different branch or a changed range.
         if (epoch !== branchEpoch || sessionId !== ctx.sessionManager.getSessionId()) {
           return {
-            content: [{ type: "text", text: "[DCP] Session or branch changed during compression; no block was written." }],
+            content: [
+              {
+                type: "text",
+                text: "[DCP] Session or branch changed during compression; no block was written.",
+              },
+            ],
             details: { ok: false },
             isError: true,
           };
@@ -611,22 +651,38 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         });
         if (!validation.ok) {
           return {
-            content: [{ type: "text", text: formatCompressErrorResponse(state, validation.errors,
-              { currentToolCallId: toolCallId, activeTurnStartSlotIdx, ...idSpaceOptions }, validation.alignedSuggestion) }],
+            content: [
+              {
+                type: "text",
+                text: formatCompressErrorResponse(
+                  state,
+                  validation.errors,
+                  { currentToolCallId: toolCallId, activeTurnStartSlotIdx, ...idSpaceOptions },
+                  validation.alignedSuggestion,
+                ),
+              },
+            ],
             details: { ok: false, errors: validation.errors },
             isError: true,
           };
         }
         if (!sameRange(selected, validation.slots)) {
           return {
-            content: [{ type: "text", text: "[DCP] Compression range changed during evaluation; no block was written." }],
+            content: [
+              {
+                type: "text",
+                text: "[DCP] Compression range changed during evaluation; no block was written.",
+              },
+            ],
             details: { ok: false },
             isError: true,
           };
         }
-        if (rangeScope && selected.every(slot => rangeScope!.has(slot.alias))) {
-          marginalSavedChars = selected.reduce((sum, slot) => sum + rangeScope!.get(slot.alias)!.length, 0)
-            - trimmedTitle.length - trimmedSummary.length;
+        if (rangeScope && selected.every((slot) => rangeScope!.has(slot.alias))) {
+          marginalSavedChars =
+            selected.reduce((sum, slot) => sum + rangeScope!.get(slot.alias)!.length, 0) -
+            trimmedTitle.length -
+            trimmedSummary.length;
         }
       }
       const priority = Math.min(5, Math.max(1, Math.round(params.priority ?? 3)));
@@ -634,13 +690,13 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       const children: DcpChildRef[] = validation.slots.map((slot) =>
         slot.kind === "block"
           ? { kind: "block", id: slot.blockId }
-          : { kind: "message", id: slot.entryId }
+          : { kind: "message", id: slot.entryId },
       );
 
       const depth = validation.maxChildDepth >= 0 ? validation.maxChildDepth + 1 : 0;
       const estimatedSavedChars = Math.max(
         0,
-        validation.estimatedOriginalChars - (trimmedTitle.length + trimmedSummary.length)
+        validation.estimatedOriginalChars - (trimmedTitle.length + trimmedSummary.length),
       );
 
       const record: DcpBlockRecord = {
@@ -677,14 +733,18 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
               activeTurnStartSlotIdx: nextActiveTurnStartSlotIdx,
               ...idSpaceOptions,
               autoExpandedEnd: validation.autoExpandedEnd,
-            }
+            },
           )
         : `[DCP] Compressed (${validation.startAlias}..${validation.endAlias}) -> ${record.blockId}.`;
 
-      const notes = inlineDiagnostics.slice(0, 8).map(({ code, id }) => id ? `${code} (${id})` : code);
+      const notes = inlineDiagnostics
+        .slice(0, 8)
+        .map(({ code, id }) => (id ? `${code} (${id})` : code));
       const more = inlineDiagnostics.length > 8 ? ` (+${inlineDiagnostics.length - 8} more)` : "";
-      const change = marginalSavedChars === undefined ? ""
-        : `\nEstimated visible-body change: ${-marginalSavedChars} chars (negative means smaller).`;
+      const change =
+        marginalSavedChars === undefined
+          ? ""
+          : `\nEstimated visible-body change: ${-marginalSavedChars} chars (negative means smaller).`;
       const inlineNotes = notes.length ? `\nInline notes: ${notes.join(", ")}${more}` : "";
       return {
         content: [{ type: "text", text: `${successText}${inlineNotes}${change}` }],

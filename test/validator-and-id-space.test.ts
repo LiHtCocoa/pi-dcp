@@ -41,11 +41,17 @@ function makeBlock(id: string, record: DcpBlockRecord): SessionEntry {
 
 describe("validator & id-space", () => {
   it("fails closed for a missing or completed host ID, including retry presets", () => {
-    const state = buildRuntimeStateFromBranch([
-      makeEntry("a", { role: "user", content: "history" }),
-      makeEntry("b", { role: "assistant", content: [{ type: "toolCall", name: "codemode", id: "p" }] }),
-      makeEntry("c", { role: "toolResult", toolName: "codemode", toolCallId: "p", content: [] }),
-    ], "c");
+    const state = buildRuntimeStateFromBranch(
+      [
+        makeEntry("a", { role: "user", content: "history" }),
+        makeEntry("b", {
+          role: "assistant",
+          content: [{ type: "toolCall", name: "codemode", id: "p" }],
+        }),
+        makeEntry("c", { role: "toolResult", toolName: "codemode", toolCallId: "p", content: [] }),
+      ],
+      "c",
+    );
     for (const currentToolCallId of ["p/1", "p", "missing"]) {
       expect(validateCompressRange(state, "m1", "m1", { currentToolCallId }).ok).toBe(false);
       expect(generateValidPresets(state, { currentToolCallId })).toEqual([]);
@@ -164,14 +170,14 @@ describe("validator & id-space", () => {
         makeEntry(`e${i}`, {
           role: i % 2 === 1 ? "user" : "assistant",
           content: [{ type: "text", text: `turn ${i}` }],
-        })
+        }),
       );
     }
     entries.push(
       makeEntry("e11", {
         role: "assistant",
         content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
-      })
+      }),
     );
     entries.push(
       makeBlock("cb1", {
@@ -203,7 +209,7 @@ describe("validator & id-space", () => {
         coveredMessageCount: 2,
         estimatedSavedChars: 30,
         createdAt: 2000,
-      })
+      }),
     );
 
     const state = buildRuntimeStateFromBranch(entries, "cb2");
@@ -216,9 +222,10 @@ describe("validator & id-space", () => {
     // Every single generated preset MUST pass validateCompressRange 100%
     for (const preset of presets) {
       const check = validateCompressRange(state, preset.startId, preset.endId, opts);
-      expect(check.ok, `Preset ${preset.label} (${preset.startId}..${preset.endId}) should be valid`).toBe(
-        true
-      );
+      expect(
+        check.ok,
+        `Preset ${preset.label} (${preset.startId}..${preset.endId}) should be valid`,
+      ).toBe(true);
     }
 
     const ssot = renderIdSpaceSnapshot(state, opts);
@@ -347,7 +354,9 @@ describe("id-space metrics & char sizing", () => {
         priority: 3,
         depth: 0,
         children: expanded.slots.map((s) =>
-          s.kind === "message" ? { kind: "message" as const, id: s.entryId } : { kind: "block" as const, id: s.blockId }
+          s.kind === "message"
+            ? { kind: "message" as const, id: s.entryId }
+            : { kind: "block" as const, id: s.blockId },
         ),
         coveredMessageCount: 4,
         estimatedSavedChars: 100,
@@ -356,18 +365,29 @@ describe("id-space metrics & char sizing", () => {
         minMsgIndex: 0,
         maxMsgIndex: 3,
       };
-      const successMsg = formatCompressSuccessResponse(state, hydrated, expanded.startAlias, expanded.endAlias, {
-        currentToolCallId: "tc_cur",
-        autoExpandedEnd: expanded.autoExpandedEnd,
-      });
+      const successMsg = formatCompressSuccessResponse(
+        state,
+        hydrated,
+        expanded.startAlias,
+        expanded.endAlias,
+        {
+          currentToolCallId: "tc_cur",
+          autoExpandedEnd: expanded.autoExpandedEnd,
+        },
+      );
       expect(successMsg).toContain(
-        "Note: Auto-expanded endId m2 -> m4 to include matching toolResult(s) (m3, m4) and keep toolCall/toolResult pairs atomic."
+        "Note: Auto-expanded endId m2 -> m4 to include matching toolResult(s) (m3, m4) and keep toolCall/toolResult pairs atomic.",
       );
     }
 
-    expect(validateCompressRange(state, "m1", "m3", opts)).toMatchObject({ ok: true, endAlias: "m4" });
+    expect(validateCompressRange(state, "m1", "m3", opts)).toMatchObject({
+      ok: true,
+      endAlias: "m4",
+    });
     const interrupted = buildRuntimeStateFromBranch([
-      ...entries.slice(0, 3), makeEntry("stop", { role: "user", content: "do not fold" }), ...entries.slice(3),
+      ...entries.slice(0, 3),
+      makeEntry("stop", { role: "user", content: "do not fold" }),
+      ...entries.slice(3),
     ]);
     expect(validateCompressRange(interrupted, "m1", "m2", opts).ok).toBe(false);
 
@@ -426,7 +446,10 @@ describe("id-space metrics & char sizing", () => {
         summary: "s".repeat(1_500),
         priority: 3,
         depth: 0,
-        children: [{ kind: "message", id: "e1" }, { kind: "message", id: "e2" }],
+        children: [
+          { kind: "message", id: "e1" },
+          { kind: "message", id: "e2" },
+        ],
         coveredMessageCount: 2,
         estimatedSavedChars: 100,
         createdAt: 1000,
@@ -438,7 +461,10 @@ describe("id-space metrics & char sizing", () => {
         summary: "s".repeat(1_500),
         priority: 3,
         depth: 0,
-        children: [{ kind: "message", id: "e3" }, { kind: "message", id: "e4" }],
+        children: [
+          { kind: "message", id: "e3" },
+          { kind: "message", id: "e4" },
+        ],
         coveredMessageCount: 2,
         estimatedSavedChars: 100,
         createdAt: 2000,
@@ -496,7 +522,10 @@ describe("id-space metrics & char sizing", () => {
 
   it("omits Top-level blocks when empty, annotates multi-run active volumes, and filters extension user messages", () => {
     const entries: SessionEntry[] = [
-      makeEntry("e1", { role: "user", content: [{ type: "text", text: "human start " + "a".repeat(2_000) }] }),
+      makeEntry("e1", {
+        role: "user",
+        content: [{ type: "text", text: "human start " + "a".repeat(2_000) }],
+      }),
       makeEntry("e2", { role: "assistant", content: [{ type: "text", text: "ok" }] }),
       // Extension-injected user message (should NOT appear as a human User message)
       makeEntry("e3", { role: "user", content: [{ type: "text", text: "[background job done]" }] }),

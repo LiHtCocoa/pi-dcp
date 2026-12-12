@@ -5,10 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { toolResultMsg, userMsg } from "./helpers.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import {
-  cleanupExpiredRecallFiles,
-  enrichSessionSearchResult,
-} from "../src/recall-enricher.ts";
+import { cleanupExpiredRecallFiles, enrichSessionSearchResult } from "../src/recall-enricher.ts";
 import {
   DCP_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
@@ -45,7 +42,11 @@ describe("recall-enricher: ancestor chain, deduplication, spill-to-disk & cleanu
         id: "e2",
         parentId: "e1",
         timestamp: "2026-12-01T14:20:05.000Z",
-        message: toolResultMsg({ toolCallId: "tc1", toolName: "bash", text: "Error: TokenRefreshTimeout at src/auth/refresh.ts:88" }),
+        message: toolResultMsg({
+          toolCallId: "tc1",
+          toolName: "bash",
+          text: "Error: TokenRefreshTimeout at src/auth/refresh.ts:88",
+        }),
       },
       {
         type: "message",
@@ -157,7 +158,7 @@ describe("recall-enricher: ancestor chain, deduplication, spill-to-disk & cleanu
       details,
       state,
       { maxInlineChars: 20_000, overflowSnippetRadius: 1_500, tempFileRetentionDays: 7 },
-      { tempDir: makeTempDir() }
+      { tempDir: makeTempDir() },
     );
 
     // Leaf block expanded strictly ONCE
@@ -241,7 +242,7 @@ describe("recall-enricher: ancestor chain, deduplication, spill-to-disk & cleanu
       details,
       state,
       { maxInlineChars: 20_000, overflowSnippetRadius: 1_500, tempFileRetentionDays: 7 },
-      { tempDir }
+      { tempDir },
     );
 
     expect(res.overflowFiles.length).toBe(1);
@@ -287,12 +288,11 @@ describe("recall-enricher: ancestor chain, deduplication, spill-to-disk & cleanu
       details,
       state,
       { maxInlineChars: 20_000, overflowSnippetRadius: 1_500, tempFileRetentionDays: 7 },
-      { tempDir: makeTempDir() }
+      { tempDir: makeTempDir() },
     );
 
     expect(res.enrichedText).toContain("[Search incomplete]");
     expect(res.enrichedText).toContain("8 not yet indexed");
     expect(res.enrichedText).not.toContain("No matching raw log entries found.");
   });
-
 });

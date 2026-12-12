@@ -1,7 +1,17 @@
-import { getMarkdownTheme, type ExtensionCommandContext, type Theme } from "@earendil-works/pi-coding-agent";
 import {
-  Key, Markdown, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth,
-  wrapTextWithAnsi, type Component,
+  getMarkdownTheme,
+  type ExtensionCommandContext,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import {
+  Key,
+  Markdown,
+  matchesKey,
+  stripTerminalSequences,
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+  type Component,
 } from "@earendil-works/pi-tui";
 import { renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./id-space.ts";
 import { buildBlockPlaceholderText } from "./projector.ts";
@@ -22,15 +32,25 @@ export interface BrowserSnapshot {
 }
 
 /** The branch tree is the only source of history; never reconstruct summaries from tool calls. */
-export function buildBrowserSnapshot(state: DcpRuntimeState, enabled = true, options: IdSpaceRenderOptions = {}): BrowserSnapshot {
-  const active = new Set(state.timelineSlots.flatMap(slot => slot.kind === "block" ? [slot.blockId] : []));
-  const topics = [...state.blocksById.values()].reverse().map(block => {
+export function buildBrowserSnapshot(
+  state: DcpRuntimeState,
+  enabled = true,
+  options: IdSpaceRenderOptions = {},
+): BrowserSnapshot {
+  const active = new Set(
+    state.timelineSlots.flatMap((slot) => (slot.kind === "block" ? [slot.blockId] : [])),
+  );
+  const topics = [...state.blocksById.values()].reverse().map((block) => {
     const parentId = state.parentBlockOf.get(block.blockId);
     const parent = parentId === undefined ? undefined : state.blocksById.get(parentId);
     return {
       alias: block.alias,
       title: block.title,
-      status: active.has(block.blockId) ? "active" : parent ? "folded → " + parent.alias : "inactive",
+      status: active.has(block.blockId)
+        ? "active"
+        : parent
+          ? "folded → " + parent.alias
+          : "inactive",
       markdown: buildBlockPlaceholderText(block),
     };
   });
@@ -40,8 +60,10 @@ export function buildBrowserSnapshot(state: DcpRuntimeState, enabled = true, opt
 // Content from history is data, not terminal control sequences. Keep Markdown,
 // Unicode, whitespace and newlines; strip escape/control characters for display only.
 function safeText(text: string): string {
-  return stripTerminalSequences(text.replace(/\r\n?/g, "\n"))
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+  return stripTerminalSequences(text.replace(/\r\n?/g, "\n")).replace(
+    /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,
+    "",
+  );
 }
 
 interface BrowserUI {
@@ -75,9 +97,14 @@ export class DcpBrowser implements Component {
   private detailRows = 1;
   private cache?: { topic: BrowserTopic; width: number; lines: readonly string[] };
 
-  constructor(private readonly snapshot: BrowserSnapshot, private readonly ui: BrowserUI) {}
+  constructor(
+    private readonly snapshot: BrowserSnapshot,
+    private readonly ui: BrowserUI,
+  ) {}
 
-  invalidate(): void { this.cache = undefined; }
+  invalidate(): void {
+    this.cache = undefined;
+  }
 
   private toggleHeader(): void {
     this.expanded = !this.expanded;
@@ -109,14 +136,29 @@ export class DcpBrowser implements Component {
         this.detailOffset = 0;
       }
     } else {
-      const rows = this.detail ? this.detailRows : this.focus === "header" ? this.headerRows : this.topicRows;
-      const delta = key(Key.up) ? -1 : key(Key.down) ? 1
-        : key(Key.pageUp) ? -Math.max(1, rows - 1) : key(Key.pageDown) ? Math.max(1, rows - 1) : 0;
-      const home = key(Key.home), end = key(Key.end);
+      const rows = this.detail
+        ? this.detailRows
+        : this.focus === "header"
+          ? this.headerRows
+          : this.topicRows;
+      const delta = key(Key.up)
+        ? -1
+        : key(Key.down)
+          ? 1
+          : key(Key.pageUp)
+            ? -Math.max(1, rows - 1)
+            : key(Key.pageDown)
+              ? Math.max(1, rows - 1)
+              : 0;
+      const home = key(Key.home),
+        end = key(Key.end);
       if (!delta && !home && !end) return;
-      const next = (offset: number, max: number) => clamp(home ? 0 : end ? max : offset + delta, max);
-      if (this.detail) this.detailOffset = next(this.detailOffset, this.detailCount - this.detailRows);
-      else if (this.focus === "header") this.headerOffset = next(this.headerOffset, this.headerCount - this.headerRows);
+      const next = (offset: number, max: number) =>
+        clamp(home ? 0 : end ? max : offset + delta, max);
+      if (this.detail)
+        this.detailOffset = next(this.detailOffset, this.detailCount - this.detailRows);
+      else if (this.focus === "header")
+        this.headerOffset = next(this.headerOffset, this.headerCount - this.headerRows);
       else this.selected = next(this.selected, this.snapshot.topics.length - 1);
     }
     this.ui.refresh();
@@ -138,30 +180,60 @@ export class DcpBrowser implements Component {
       : "↑↓ PgUp/PgDn · Enter open · i fold · Tab focus · Esc close";
 
     if (this.detail && topic) {
-      lines.push(accent(theme.bold("#" + topic.alias + " · " + safeText(topic.title).replace(/\s+/g, " "))));
+      lines.push(
+        accent(theme.bold("#" + topic.alias + " · " + safeText(topic.title).replace(/\s+/g, " "))),
+      );
       if (!this.cache || this.cache.topic !== topic || this.cache.width !== innerWidth) {
-        this.cache = { topic, width: innerWidth, lines: this.ui.markdown(safeText(topic.markdown), innerWidth) };
+        this.cache = {
+          topic,
+          width: innerWidth,
+          lines: this.ui.markdown(safeText(topic.markdown), innerWidth),
+        };
       }
       const body = this.cache.lines;
       this.detailCount = body.length;
       this.detailRows = Math.max(0, innerHeight - 3);
       this.detailOffset = clamp(this.detailOffset, body.length - this.detailRows);
-      lines.push(dim(topic.status + " · " + (body.length ? this.detailOffset + 1 : 0) + "–"
-        + Math.min(body.length, this.detailOffset + this.detailRows) + "/" + body.length));
+      lines.push(
+        dim(
+          topic.status +
+            " · " +
+            (body.length ? this.detailOffset + 1 : 0) +
+            "–" +
+            Math.min(body.length, this.detailOffset + this.detailRows) +
+            "/" +
+            body.length,
+        ),
+      );
       lines.push(...body.slice(this.detailOffset, this.detailOffset + this.detailRows));
     } else {
       lines.push(accent(theme.bold("DCP · Context browser")));
-      const header = (this.expanded ? "▾" : "▸") + " ID Space (i)"
-        + (this.snapshot.enabled ? "" : " · DCP disabled for model");
-      const idLines = safeText(this.snapshot.idSpace).split("\n")
-        .flatMap(line => wrapTextWithAnsi(line, innerWidth));
+      const header =
+        (this.expanded ? "▾" : "▸") +
+        " ID Space (i)" +
+        (this.snapshot.enabled ? "" : " · DCP disabled for model");
+      const idLines = safeText(this.snapshot.idSpace)
+        .split("\n")
+        .flatMap((line) => wrapTextWithAnsi(line, innerWidth));
       this.headerCount = idLines.length;
-      this.headerRows = this.expanded ? Math.min(idLines.length, Math.max(0, Math.floor((innerHeight - 5) / 2))) : 0;
+      this.headerRows = this.expanded
+        ? Math.min(idLines.length, Math.max(0, Math.floor((innerHeight - 5) / 2)))
+        : 0;
       this.headerOffset = clamp(this.headerOffset, idLines.length - this.headerRows);
-      const headerSuffix = this.headerRows && idLines.length > this.headerRows
-        ? " · " + (this.headerOffset + 1) + "–" + (this.headerOffset + this.headerRows) + "/" + idLines.length : "";
+      const headerSuffix =
+        this.headerRows && idLines.length > this.headerRows
+          ? " · " +
+            (this.headerOffset + 1) +
+            "–" +
+            (this.headerOffset + this.headerRows) +
+            "/" +
+            idLines.length
+          : "";
       lines.push((this.focus === "header" ? accent : dim)(header + headerSuffix));
-      if (this.headerRows) lines.push(...idLines.slice(this.headerOffset, this.headerOffset + this.headerRows).map(dim));
+      if (this.headerRows)
+        lines.push(
+          ...idLines.slice(this.headerOffset, this.headerOffset + this.headerRows).map(dim),
+        );
       lines.push(dim("Topics · " + this.snapshot.topics.length + " · newest first"));
       this.topicRows = Math.max(0, innerHeight - lines.length - 1);
       this.selected = clamp(this.selected, this.snapshot.topics.length - 1);
@@ -170,12 +242,23 @@ export class DcpBrowser implements Component {
         this.topicOffset = this.selected - Math.max(1, this.topicRows) + 1;
       }
       this.topicOffset = clamp(this.topicOffset, this.snapshot.topics.length - this.topicRows);
-      if (!this.snapshot.topics.length && this.topicRows) lines.push(dim("No compression records on this branch."));
-      for (let i = this.topicOffset; i < Math.min(this.snapshot.topics.length, this.topicOffset + this.topicRows); i++) {
+      if (!this.snapshot.topics.length && this.topicRows)
+        lines.push(dim("No compression records on this branch."));
+      for (
+        let i = this.topicOffset;
+        i < Math.min(this.snapshot.topics.length, this.topicOffset + this.topicRows);
+        i++
+      ) {
         const row = this.snapshot.topics[i];
         const selected = i === this.selected;
-        const label = (selected ? "› " : "  ") + "#" + row.alias + " [" + row.status + "] "
-          + safeText(row.title).replace(/\s+/g, " ");
+        const label =
+          (selected ? "› " : "  ") +
+          "#" +
+          row.alias +
+          " [" +
+          row.status +
+          "] " +
+          safeText(row.title).replace(/\s+/g, " ");
         lines.push(selected && this.focus === "topics" ? accent(label) : label);
       }
     }
@@ -191,21 +274,28 @@ export class DcpBrowser implements Component {
     const border = (s: string) => theme.fg("border", s);
     return [
       border("┌" + "─".repeat(innerWidth) + "┐"),
-      ...body.map(line => border("│") + fit(line) + border("│")),
+      ...body.map((line) => border("│") + fit(line) + border("│")),
       border("└" + "─".repeat(innerWidth) + "┘"),
     ];
   }
 }
 
-export async function showDcpBrowser(ctx: ExtensionCommandContext, snapshot: BrowserSnapshot): Promise<void> {
-  await ctx.ui.custom<void>((tui, theme, _keybindings, done) => new DcpBrowser(snapshot, {
-    theme,
-    rows: () => tui.terminal.rows,
-    refresh: () => tui.requestRender(),
-    close: () => done(undefined),
-    markdown: (text, width) => new Markdown(text, 0, 0, getMarkdownTheme()).render(width),
-  }), {
-    overlay: true,
-    overlayOptions: { width: "92%", maxHeight: "90%", anchor: "center" },
-  });
+export async function showDcpBrowser(
+  ctx: ExtensionCommandContext,
+  snapshot: BrowserSnapshot,
+): Promise<void> {
+  await ctx.ui.custom<void>(
+    (tui, theme, _keybindings, done) =>
+      new DcpBrowser(snapshot, {
+        theme,
+        rows: () => tui.terminal.rows,
+        refresh: () => tui.requestRender(),
+        close: () => done(undefined),
+        markdown: (text, width) => new Markdown(text, 0, 0, getMarkdownTheme()).render(width),
+      }),
+    {
+      overlay: true,
+      overlayOptions: { width: "92%", maxHeight: "90%", anchor: "center" },
+    },
+  );
 }

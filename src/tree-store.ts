@@ -77,30 +77,43 @@ function isValidNudgeEvent(data: unknown): data is DcpNudgeEventV1 {
   if (!data || typeof data !== "object") return false;
   const event = data as Record<string, unknown>;
   if (
-    event.version !== 1 || event.source !== "pi-dcp" || event.kind !== "context-pressure" ||
+    event.version !== 1 ||
+    event.source !== "pi-dcp" ||
+    event.kind !== "context-pressure" ||
     (event.trigger !== "soft" && event.trigger !== "iteration" && event.trigger !== "critical") ||
     (event.deliveryStrategy !== "user-event" && event.deliveryStrategy !== "tail-append") ||
     ![event.eventId, event.afterEntryId, event.requestKey].every(
-      (value) => typeof value === "string" && value.trim().length > 0
-    ) || !isNonNegativeNumber(event.createdAt) ||
-    typeof event.text !== "string" || !event.text.startsWith("<dcp-system-reminder>") ||
+      (value) => typeof value === "string" && value.trim().length > 0,
+    ) ||
+    !isNonNegativeNumber(event.createdAt) ||
+    typeof event.text !== "string" ||
+    !event.text.startsWith("<dcp-system-reminder>") ||
     !event.text.endsWith("</dcp-system-reminder>")
-  ) return false;
+  )
+    return false;
 
   if (event.observation === undefined) return true;
   if (!event.observation || typeof event.observation !== "object") return false;
   const o = event.observation as Record<string, unknown>;
-  return isNonNegativeNumber(o.tokens) &&
+  return (
+    isNonNegativeNumber(o.tokens) &&
     [o.percent, o.softLimit, o.maxLimit].every((v) => v === null || isNonNegativeNumber(v)) &&
-    [o.topBlockCount, o.assistantSteps].every((v) => isNonNegativeNumber(v) && Number.isInteger(v));
+    [o.topBlockCount, o.assistantSteps].every((v) => isNonNegativeNumber(v) && Number.isInteger(v))
+  );
 }
 
 // Match Pi's usage anchor: failed, aborted and zero-usage replies are not samples.
 function hasUsageSample(message: StandardAgentMessage): boolean {
-  if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return false;
+  if (
+    message.role !== "assistant" ||
+    message.stopReason === "error" ||
+    message.stopReason === "aborted"
+  )
+    return false;
   const u = message.usage;
   if (!u) return false;
-  const total = u.totalTokens || ((u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0));
+  const total =
+    u.totalTokens || (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
   return Number.isFinite(total) && total > 0;
 }
 
@@ -118,7 +131,7 @@ function isValidUserOriginRecord(data: unknown): data is DcpUserOriginRecord {
 /** True when a branch message is an actual human/RPC user turn (not extension-injected `sendUserMessage`). */
 export function isHumanUserMessage(
   state: Pick<DcpRuntimeState, "nonHumanUserEntryIds">,
-  node: BranchMessageNode | undefined
+  node: BranchMessageNode | undefined,
 ): boolean {
   return Boolean(node && node.role === "user" && !state.nonHumanUserEntryIds.has(node.entryId));
 }
@@ -135,7 +148,7 @@ export function isHumanUserMessage(
  */
 export function buildRuntimeStateFromBranch(
   branchEntries: SessionEntry[],
-  leafId: string | null = null
+  leafId: string | null = null,
 ): DcpRuntimeState {
   const orderedMessages: BranchMessageNode[] = [];
   const msgAliasToId = new Map<string, string>();
@@ -155,11 +168,14 @@ export function buildRuntimeStateFromBranch(
   let compactionIdx = branchEntries.length - 1;
   while (compactionIdx >= 0 && branchEntries[compactionIdx]?.type !== "compaction") compactionIdx--;
   const compaction = branchEntries[compactionIdx];
-  const firstKeptIdx = compaction?.type === "compaction"
-    ? branchEntries.findIndex((entry, i) => i < compactionIdx && entry?.id === compaction.firstKeptEntryId)
-    : 0;
+  const firstKeptIdx =
+    compaction?.type === "compaction"
+      ? branchEntries.findIndex(
+          (entry, i) => i < compactionIdx && entry?.id === compaction.firstKeptEntryId,
+        )
+      : 0;
   const visibleStart = firstKeptIdx === -1 ? compactionIdx + 1 : firstKeptIdx;
-  const edits = new Map<string, Extract<SessionEntry, { type: "context_edit" }>['replacement']>();
+  const edits = new Map<string, Extract<SessionEntry, { type: "context_edit" }>["replacement"]>();
   for (let i = visibleStart; i < branchEntries.length; i++) {
     const entry = branchEntries[i];
     if (entry?.type === "context_edit") edits.set(entry.targetId, entry.replacement);
@@ -181,13 +197,21 @@ export function buildRuntimeStateFromBranch(
       if (hasOmittedTail) continue;
       if (awaitingPostCompressionUsage && hasUsageSample(raw)) awaitingPostCompressionUsage = false;
       const content = replacement?.content ?? raw.content ?? [];
-      const message = { ...raw, content: raw.role !== "user" && typeof content === "string"
-        ? [{ type: "text", text: content }]
-        : content } as StandardAgentMessage;
+      const message = {
+        ...raw,
+        content:
+          raw.role !== "user" && typeof content === "string"
+            ? [{ type: "text", text: content }]
+            : content,
+      } as StandardAgentMessage;
       const index = orderedMessages.length;
       orderedMessages.push({
-        entryId: entry.id, alias, index, role: message.role,
-        timestamp: parseEntryTimestamp(entry, message), message,
+        entryId: entry.id,
+        alias,
+        index,
+        role: message.role,
+        timestamp: parseEntryTimestamp(entry, message),
+        message,
         textLength: computeMessageTextLength(message),
       });
       msgAliasToId.set(alias, entry.id);
@@ -201,9 +225,17 @@ export function buildRuntimeStateFromBranch(
       atAnchor.push(event);
       nudgesByAfterEntryId.set(event.afterEntryId, atAnchor);
       nudgeEvents.push(event);
-    } else if (entry.type === "custom" && entry.customType === DCP_USER_ORIGIN_CUSTOM_TYPE && isValidUserOriginRecord(entry.data)) {
+    } else if (
+      entry.type === "custom" &&
+      entry.customType === DCP_USER_ORIGIN_CUSTOM_TYPE &&
+      isValidUserOriginRecord(entry.data)
+    ) {
       nonHumanUserEntryIds.add(entry.data.entryId);
-    } else if (entry.type === "custom" && entry.customType === DCP_CUSTOM_TYPE && isValidBlockRecord(entry.data)) {
+    } else if (
+      entry.type === "custom" &&
+      entry.customType === DCP_CUSTOM_TYPE &&
+      isValidBlockRecord(entry.data)
+    ) {
       const record = entry.data;
       if (blocksById.has(record.blockId)) {
         continue; // Deduplicate defensive guard
@@ -279,7 +311,7 @@ export function buildRuntimeStateFromBranch(
 
     visiting.delete(blockId);
     const sorted = Array.from(collected).sort(
-      (a, b) => (msgIdToIndex.get(a) ?? 0) - (msgIdToIndex.get(b) ?? 0)
+      (a, b) => (msgIdToIndex.get(a) ?? 0) - (msgIdToIndex.get(b) ?? 0),
     );
     blockToLeafEntryIds.set(blockId, sorted);
     return sorted;
@@ -371,7 +403,7 @@ export function buildRuntimeStateFromBranch(
 function wouldCreateCycle(
   childId: string,
   proposedParentId: string,
-  parentBlockOf: Map<string, string>
+  parentBlockOf: Map<string, string>,
 ): boolean {
   let cursor: string | undefined = proposedParentId;
   const visited = new Set<string>();

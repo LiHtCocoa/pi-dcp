@@ -22,7 +22,12 @@ import {
   resolveContextTokenLimit,
 } from "../src/nudges.ts";
 import { planContextProjection, projectContextMessages } from "../src/projector.ts";
-import { DCP_INLINE_REFERENCE_PROMPT, DCP_SYSTEM_PROMPT, DEFAULT_PRESSURE_PROMPTS, formatPressureNudge } from "../src/prompts.ts";
+import {
+  DCP_INLINE_REFERENCE_PROMPT,
+  DCP_SYSTEM_PROMPT,
+  DEFAULT_PRESSURE_PROMPTS,
+  formatPressureNudge,
+} from "../src/prompts.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
 import {
   DCP_CUSTOM_TYPE,
@@ -36,7 +41,7 @@ function makeBlockEntry(
   blockId: string,
   title: string,
   coveredIds: string[],
-  createdAt: number
+  createdAt: number,
 ): SessionEntry {
   return {
     type: "custom",
@@ -138,11 +143,11 @@ describe("contextLimits resolution & config trust/warnings", () => {
     expect(buffered.overMaxLimit).toBe(false);
 
     // Without summaryBuffer, 205,000 >= 200,000 triggers max limit
-    const unbuffered = evaluateContextThresholds(
-      { ...limits, summaryBuffer: false },
-      state,
-      { tokens: 205_000, contextWindow: 256_000, percent: 80 }
-    );
+    const unbuffered = evaluateContextThresholds({ ...limits, summaryBuffer: false }, state, {
+      tokens: 205_000,
+      contextWindow: 256_000,
+      percent: 80,
+    });
     expect(unbuffered.overMaxLimit).toBe(true);
   });
 
@@ -151,7 +156,10 @@ describe("contextLimits resolution & config trust/warnings", () => {
     try {
       const globalPath = path.join(tmpDir, "global.json");
       const projectPath = path.join(tmpDir, "project.json");
-      fs.writeFileSync(globalPath, JSON.stringify({ contextLimits: { minContextPercent: 85, maxContextPercent: 80 } }));
+      fs.writeFileSync(
+        globalPath,
+        JSON.stringify({ contextLimits: { minContextPercent: 85, maxContextPercent: 80 } }),
+      );
       fs.writeFileSync(projectPath, JSON.stringify({ enabled: false }));
 
       // Untrusted project ignores project.json and emits warning for invalid percent order
@@ -183,15 +191,15 @@ describe("contextLimits resolution & config trust/warnings", () => {
         isDcpEnabledForModel(
           { enabled: true, disabledModels: ["openai/gpt-4o-mini"] },
           "openai",
-          "gpt-4o-mini"
-        )
+          "gpt-4o-mini",
+        ),
       ).toBe(false);
       expect(
         isDcpEnabledForModel(
           { enabled: true, disabledModels: ["openai/gpt-4o-mini"] },
           "anthropic",
-          "claude-sonnet"
-        )
+          "claude-sonnet",
+        ),
       ).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -222,8 +230,18 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
       msg({
         role: "assistant",
         content: [
-          { type: "toolCall", id: "tc_cmp_1", name: "compress", arguments: { startId: "m1", endId: "m2" } },
-          { type: "toolCall", id: "tc_search_1", name: "session_search", arguments: { query: "auth" } },
+          {
+            type: "toolCall",
+            id: "tc_cmp_1",
+            name: "compress",
+            arguments: { startId: "m1", endId: "m2" },
+          },
+          {
+            type: "toolCall",
+            id: "tc_search_1",
+            name: "session_search",
+            arguments: { query: "auth" },
+          },
         ],
       }),
       msg({
@@ -244,8 +262,18 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
       msg({
         role: "assistant",
         content: [
-          { type: "toolCall", id: "tc_cmp_2", name: "compress", arguments: { startId: "m1", endId: "m2" } },
-          { type: "toolCall", id: "tc_search_2", name: "session_search", arguments: { query: "auth" } },
+          {
+            type: "toolCall",
+            id: "tc_cmp_2",
+            name: "compress",
+            arguments: { startId: "m1", endId: "m2" },
+          },
+          {
+            type: "toolCall",
+            id: "tc_search_2",
+            name: "session_search",
+            arguments: { query: "auth" },
+          },
         ],
       }),
       msg({
@@ -282,85 +310,106 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     const tracker = new DcpNudgeTracker();
     const msgs = [userMsg("Turn 1".padEnd(8_000, ".")), assistantMsg("Done"), userMsg("Turn 2")];
     const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
-    const plan = (tokens: number) => planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage: { tokens, contextWindow: 200_000, percent: tokens / 2_000 },
-      nudgeTracker: tracker, createdAt: 100,
-    });
+    const plan = (tokens: number) =>
+      planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
+        contextUsage: { tokens, contextWindow: 200_000, percent: tokens / 2_000 },
+        nudgeTracker: tracker,
+        createdAt: 100,
+      });
     const soft = plan(120_000);
-    expect(soft.pendingNudge).toMatchObject({ afterEntryId: "e3", trigger: "soft", deliveryStrategy: "user-event" });
-    expect(soft.pendingNudge?.text).toContain("Context budget: 120.0k / 160.0k tokens (past 100.0k soft target)");
+    expect(soft.pendingNudge).toMatchObject({
+      afterEntryId: "e3",
+      trigger: "soft",
+      deliveryStrategy: "user-event",
+    });
+    expect(soft.pendingNudge?.text).toContain(
+      "Context budget: 120.0k / 160.0k tokens (past 100.0k soft target)",
+    );
     expect(soft.pendingNudge?.text.match(/--- Current ID Space ---/g)).toHaveLength(1);
     expect(soft.pendingNudge?.text).toContain("Active uncompressed ranges:");
     expect(soft.messages).toEqual(projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG));
     expect(tracker.getBaseline()).toBeNull();
-    expect(plan(205_000).pendingNudge?.text).toContain("Context budget exceeded: 205.0k / 160.0k tokens (configured ceiling)");
+    expect(plan(205_000).pendingNudge?.text).toContain(
+      "Context budget exceeded: 205.0k / 160.0k tokens (configured ceiling)",
+    );
   });
 });
 
 describe("index.ts hooks: before_agent_start & message_end", () => {
-  it.each([false, true])("injects/clears sections.dcp (inlineReferences: %s) and strips assistant echo", async (enabled) => {
-    const listeners = new Map<string, Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>>();
-    let activeTools = ["compress", "read"];
+  it.each([false, true])(
+    "injects/clears sections.dcp (inlineReferences: %s) and strips assistant echo",
+    async (enabled) => {
+      const listeners = new Map<
+        string,
+        Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>
+      >();
+      let activeTools = ["compress", "read"];
 
-    const api = {
-      registerCommand: () => {},
-      registerTool: () => {},
-      appendEntry: () => {},
-      getActiveTools: () => activeTools,
-      on: (event: string, handler: (event: Record<string, unknown>, ctx: ExtensionContext) => unknown) => {
-        const list = listeners.get(event) ?? [];
-        list.push(handler);
-        listeners.set(event, list);
-        return () => {};
-      },
-    } as unknown as ExtensionAPI;
+      const api = {
+        registerCommand: () => {},
+        registerTool: () => {},
+        appendEntry: () => {},
+        getActiveTools: () => activeTools,
+        on: (
+          event: string,
+          handler: (event: Record<string, unknown>, ctx: ExtensionContext) => unknown,
+        ) => {
+          const list = listeners.get(event) ?? [];
+          list.push(handler);
+          listeners.set(event, list);
+          return () => {};
+        },
+      } as unknown as ExtensionAPI;
 
-    const loadConfig = vi.spyOn(configModule, "loadPiDcpConfig").mockReturnValue({
-      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled },
-    });
-    try {
-      piDcpExtension(api);
-    } finally {
-      loadConfig.mockRestore();
-    }
+      const loadConfig = vi.spyOn(configModule, "loadPiDcpConfig").mockReturnValue({
+        ...DEFAULT_PI_DCP_CONFIG,
+        inlineReferences: { enabled },
+      });
+      try {
+        piDcpExtension(api);
+      } finally {
+        loadConfig.mockRestore();
+      }
 
-    const ctx = {
-      cwd: os.tmpdir(),
-      hasUI: false,
-      model: { provider: "anthropic", id: "claude-sonnet" },
-    } as unknown as ExtensionContext;
+      const ctx = {
+        cwd: os.tmpdir(),
+        hasUI: false,
+        model: { provider: "anthropic", id: "claude-sonnet" },
+      } as unknown as ExtensionContext;
 
-    // 1. before_agent_start injects DCP_SYSTEM_PROMPT when compress is active
-    const sections: Record<string, string> = {};
-    const beforeStart = listeners.get("before_agent_start")?.[0];
-    expect(beforeStart).toBeDefined();
-    await beforeStart!({ systemPromptOptions: { sections } }, ctx);
-    expect(sections.dcp).toBe(enabled
-      ? `${DCP_SYSTEM_PROMPT}\n\n${DCP_INLINE_REFERENCE_PROMPT}`
-      : DCP_SYSTEM_PROMPT);
+      // 1. before_agent_start injects DCP_SYSTEM_PROMPT when compress is active
+      const sections: Record<string, string> = {};
+      const beforeStart = listeners.get("before_agent_start")?.[0];
+      expect(beforeStart).toBeDefined();
+      await beforeStart!({ systemPromptOptions: { sections } }, ctx);
+      expect(sections.dcp).toBe(
+        enabled ? `${DCP_SYSTEM_PROMPT}\n\n${DCP_INLINE_REFERENCE_PROMPT}` : DCP_SYSTEM_PROMPT,
+      );
 
-    // Removes sections.dcp when compress tool is deactivated
-    activeTools = ["read"];
-    await beforeStart!({ systemPromptOptions: { sections } }, ctx);
-    expect(sections.dcp).toBeUndefined();
+      // Removes sections.dcp when compress tool is deactivated
+      activeTools = ["read"];
+      await beforeStart!({ systemPromptOptions: { sections } }, ctx);
+      expect(sections.dcp).toBeUndefined();
 
-    // 2. message_end strips echoed @mN@ from assistant messages
-    const messageEnd = listeners.get("message_end")?.[0];
-    expect(messageEnd).toBeDefined();
-    const echoed = assistantMsg("Fixed the bug.\n@m14@");
-    const res = (await messageEnd!({ message: echoed }, ctx)) as { message?: AgentMessage } | undefined;
-    expect(res?.message).toBeDefined();
-    expect(textOf(res!.message)).toBe("Fixed the bug.\n");
+      // 2. message_end strips echoed @mN@ from assistant messages
+      const messageEnd = listeners.get("message_end")?.[0];
+      expect(messageEnd).toBeDefined();
+      const echoed = assistantMsg("Fixed the bug.\n@m14@");
+      const res = (await messageEnd!({ message: echoed }, ctx)) as
+        | { message?: AgentMessage }
+        | undefined;
+      expect(res?.message).toBeDefined();
+      expect(textOf(res!.message)).toBe("Fixed the bug.\n");
 
-    // Clean assistant message returns undefined (no unnecessary rewrite)
-    const clean = assistantMsg("No markers here.");
-    const cleanRes = await messageEnd!({ message: clean }, ctx);
-    expect(cleanRes).toBeUndefined();
-  });
+      // Clean assistant message returns undefined (no unnecessary rewrite)
+      const clean = assistantMsg("No markers here.");
+      const cleanRes = await messageEnd!({ message: clean }, ctx);
+      expect(cleanRes).toBeUndefined();
+    },
+  );
 });
 
 describe("pressure thresholds: min/max resolution, step-based triggers, net-yield gate", () => {
-
   it("takes the tighter of global absolute limit and percentage (no more percent shadowing)", () => {
     const usage128k = { tokens: 70_000, contextWindow: 128_000, percent: 54.7 };
     expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage128k)).toEqual({
@@ -400,7 +449,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
         msg({
           role: i % 2 === 0 ? "user" : "assistant",
           content: [{ type: "text", text: `turn ${i}`.padEnd(3_000, ".") }],
-        })
+        }),
       );
     const entries = build(4).map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const state = buildRuntimeStateFromBranch(entries, "e4");
@@ -441,10 +490,10 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const t2 = new DcpNudgeTracker();
     t2.recordTrigger(usageNow(110_000, 55), 0, 0);
     expect(
-      evaluateContextPressure(tokenOnly, state, usageNow(113_000, 56), t2, 0).triggerKind
+      evaluateContextPressure(tokenOnly, state, usageNow(113_000, 56), t2, 0).triggerKind,
     ).toBe("soft");
     expect(
-      evaluateContextPressure(tokenOnly, state, usageNow(111_000, 55), t2, 0).triggerKind
+      evaluateContextPressure(tokenOnly, state, usageNow(111_000, 55), t2, 0).triggerKind,
     ).toBe("none");
 
     // Critical wins over the step logic regardless of the watermark
@@ -493,13 +542,21 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
               arguments: { startId: "m1", endId: "m2" },
             },
           ],
-        })
+        }),
       ),
     ];
     const gatedState = buildRuntimeStateFromBranch(onlyActiveTurn, "e1");
-    const gated = evaluateContextPressure(tight, gatedState, hot, new DcpNudgeTracker(), 0, undefined, {
-      currentToolCallId: "tc_live",
-    });
+    const gated = evaluateContextPressure(
+      tight,
+      gatedState,
+      hot,
+      new DcpNudgeTracker(),
+      0,
+      undefined,
+      {
+        currentToolCallId: "tc_live",
+      },
+    );
     expect(gated.metrics.compressibleActiveChars).toBe(0);
     expect(gated.metrics.compressibleActiveTokens).toBe(0);
     expect(gated.metrics.topBlockCount).toBe(0);
@@ -531,7 +588,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
         file,
         JSON.stringify({
           contextLimits: { nudgeStepPercent: null, nudgeStepTokens: 0, minCompressibleChars: 1234 },
-        })
+        }),
       );
       const loaded = loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
       expect(loaded.config.contextLimits.nudgeStepPercent).toBe(10);
@@ -540,8 +597,14 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       expect(loaded.config.contextLimits.minCompressibleTokens).toBe(309);
       expect(loaded.warnings.some((w) => w.includes("both disabled"))).toBe(true);
 
-      fs.writeFileSync(file, JSON.stringify({ contextLimits: { nudgeStepPercent: null, nudgeStepTokens: 5_000 } }));
-      const partial = loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ contextLimits: { nudgeStepPercent: null, nudgeStepTokens: 5_000 } }),
+      );
+      const partial = loadPiDcpConfigWithWarnings({
+        globalConfigPath: file,
+        projectTrusted: false,
+      });
       expect(partial.config.contextLimits.nudgeStepPercent).toBeNull();
       expect(partial.config.contextLimits.nudgeStepTokens).toBe(5_000);
       expect(partial.warnings.some((w) => w.includes("both disabled"))).toBe(false);
@@ -571,7 +634,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
         state,
         { tokens, contextWindow: 200_000, percent: null },
         tracker,
-        0
+        0,
       ).triggerKind;
 
     expect(evaluate(110_000)).toBe("soft");
@@ -596,19 +659,14 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     expect(tracker.getIterationSteps()).toBe(threshold);
 
     // A new user turn restarts the counter, so the gate must re-arm instead of waiting 2x
-    tracker.syncWithState(
-      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
-      0,
-      100_000,
-      0
-    );
+    tracker.syncWithState({ tokens: 150_000, contextWindow: 200_000, percent: 75 }, 0, 100_000, 0);
     expect(tracker.getIterationSteps()).toBeNull();
 
     // Reaching the threshold again fires on the very next opportunity
     const msgs: AgentMessage[] = [
       userMsg("u".padEnd(8_000, ".")),
       ...Array.from({ length: threshold }, (_, i) =>
-        msg({ role: "assistant", content: [{ type: "text", text: `step ${i}` }] })
+        msg({ role: "assistant", content: [{ type: "text", text: `step ${i}` }] }),
       ),
     ];
     const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
@@ -618,7 +676,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       state,
       { tokens: 150_000, contextWindow: 200_000, percent: 75 },
       tracker,
-      threshold
+      threshold,
     );
     expect(evaluation.triggerKind).toBe("iteration");
   });
@@ -638,7 +696,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       state,
       { tokens: 5_000, contextWindow: 200_000, percent: 2.5 },
       new DcpNudgeTracker(),
-      0
+      0,
     );
     expect(below.triggerKind).toBe("none");
     expect(below.gatedByLowYield).toBe(false);
@@ -649,7 +707,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       state,
       { tokens: 190_000, contextWindow: 200_000, percent: 95 },
       new DcpNudgeTracker(),
-      0
+      0,
     );
     expect(above.triggerKind).toBe("none");
     expect(above.gatedByLowYield).toBe(true);
@@ -661,7 +719,8 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
     const plan = planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
       contextUsage: { tokens: 120_000, contextWindow: 200_000, percent: 60 },
-      nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+      nudgeTracker: new DcpNudgeTracker(),
+      createdAt: 100,
     });
     expect(textOf(plan.messages[2])).toContain(literal);
     expect(plan.pendingNudge?.afterEntryId).toBe("e3");
@@ -671,7 +730,8 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-gate-migrate-"));
     try {
       const file = path.join(tmpDir, "cfg.json");
-      const load = () => loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
+      const load = () =>
+        loadPiDcpConfigWithWarnings({ globalConfigPath: file, projectTrusted: false });
 
       // Chars only -> converted (ceil(16_000 / 4) = 4000 tokens)
       fs.writeFileSync(file, JSON.stringify({ contextLimits: { minCompressibleChars: 16_000 } }));
@@ -682,7 +742,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
         file,
         JSON.stringify({
           contextLimits: { minCompressibleTokens: 250, minCompressibleChars: 16_000 },
-        })
+        }),
       );
       expect(load().config.contextLimits.minCompressibleTokens).toBe(250);
 
@@ -699,13 +759,19 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   });
 
   it("clears the tracker on session_tree so a branch switch cannot reuse the old watermark", async () => {
-    const listeners = new Map<string, Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>>();
+    const listeners = new Map<
+      string,
+      Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>
+    >();
     const api = {
       registerCommand: () => {},
       registerTool: () => {},
       appendEntry: () => {},
       getActiveTools: () => ["compress"],
-      on: (event: string, handler: (event: Record<string, unknown>, ctx: ExtensionContext) => unknown) => {
+      on: (
+        event: string,
+        handler: (event: Record<string, unknown>, ctx: ExtensionContext) => unknown,
+      ) => {
         const list = listeners.get(event) ?? [];
         list.push(handler);
         listeners.set(event, list);
@@ -723,24 +789,40 @@ describe("static model role policies", () => {
     try {
       const globalConfigPath = path.join(dir, "global.json");
       const projectConfigPath = path.join(dir, "project.json");
-      fs.writeFileSync(globalConfigPath, JSON.stringify({
-        modelRoles: { "regex:[": "other", "regex:": "other", "regex:-astra$": "first",
-          "regex:^a/": "other", "a/special-astra": "other" },
-        roles: {
-          first: { prompts: { pressure: { softAction: "first" } } },
-          other: { prompts: { pressure: { softAction: "other" } } },
-        },
-      }));
-      const { config, warnings } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
-      expect(warnings.filter(w => w.includes("invalid or empty regex"))).toHaveLength(2);
+      fs.writeFileSync(
+        globalConfigPath,
+        JSON.stringify({
+          modelRoles: {
+            "regex:[": "other",
+            "regex:": "other",
+            "regex:-astra$": "first",
+            "regex:^a/": "other",
+            "a/special-astra": "other",
+          },
+          roles: {
+            first: { prompts: { pressure: { softAction: "first" } } },
+            other: { prompts: { pressure: { softAction: "other" } } },
+          },
+        }),
+      );
+      const { config, warnings } = loadPiDcpConfigWithWarnings({
+        globalConfigPath,
+        projectConfigPath,
+      });
+      expect(warnings.filter((w) => w.includes("invalid or empty regex"))).toHaveLength(2);
       const action = (key: string) => resolveModelPolicy(config, key).prompts.pressure.softAction;
       expect(action("a/special-astra")).toBe("other");
       expect(action("a/new-astra")).toBe("first");
       expect(action("a/new")).toBe("other");
       expect(resolveModelPolicy(config, "b/new")).toBe(config);
-      fs.writeFileSync(projectConfigPath, JSON.stringify({ modelRoles: { "regex:-astra$": null } }));
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({ modelRoles: { "regex:-astra$": null } }),
+      );
       const project = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
-      expect(resolveModelPolicy(project.config, "a/new-astra").prompts.pressure.softAction).toBe("other");
+      expect(resolveModelPolicy(project.config, "a/new-astra").prompts.pressure.softAction).toBe(
+        "other",
+      );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -750,18 +832,27 @@ describe("static model role policies", () => {
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
       modelRoles: { "a/model": "worker", "b/model": "worker", "a/unknown": "missing" },
-      roles: { worker: {
-        contextLimits: { minContextLimit: 60_000, maxContextLimit: "70%" },
-        prompts: { pressure: { softAction: "worker soft" } },
-      } },
-      contextLimits: { ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      roles: {
+        worker: {
+          contextLimits: { minContextLimit: 60_000, maxContextLimit: "70%" },
+          prompts: { pressure: { softAction: "worker soft" } },
+        },
+      },
+      contextLimits: {
+        ...DEFAULT_PI_DCP_CONFIG.contextLimits,
         modelMinLimits: { "a/model": 90_000, "a/other": 80_000 },
       },
     };
     const usage = { tokens: 100_000, contextWindow: 200_000, percent: 50 };
     const worker = resolveModelPolicy(config, "a/model");
-    expect(resolveContextLimits(worker.contextLimits, usage, "a/model")).toEqual({ min: 60_000, max: 140_000 });
-    expect(worker.prompts.pressure).toEqual({ ...DEFAULT_PRESSURE_PROMPTS, softAction: "worker soft" });
+    expect(resolveContextLimits(worker.contextLimits, usage, "a/model")).toEqual({
+      min: 60_000,
+      max: 140_000,
+    });
+    expect(worker.prompts.pressure).toEqual({
+      ...DEFAULT_PRESSURE_PROMPTS,
+      softAction: "worker soft",
+    });
     expect(resolveModelPolicy(config, "b/model").prompts.pressure).toEqual(worker.prompts.pressure);
     expect(resolveModelPolicy(config, "c/model")).toBe(config);
     expect(resolveModelPolicy(config, "a/unknown")).toBe(config);
@@ -776,30 +867,53 @@ describe("static model role policies", () => {
     try {
       const globalConfigPath = path.join(dir, "global.json");
       const projectConfigPath = path.join(dir, "project.json");
-      fs.writeFileSync(globalConfigPath, JSON.stringify({
-        modelRoles: { "a/model": "worker", "b/model": "worker" },
-        prompts: { pressure: { iterationAction: "global iteration" } },
-        roles: { worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: 140_000 },
-          prompts: { pressure: { softAction: "global role soft" } } } },
-      }));
-      fs.writeFileSync(projectConfigPath, JSON.stringify({
-        role: "worker",
-        modelRoles: { "b/model": null, "c/model": "missing" },
-        roles: { worker: { contextLimits: { maxContextLimit: 150_000 },
-          prompts: { pressure: { softAction: "project role soft" } } } },
-      }));
+      fs.writeFileSync(
+        globalConfigPath,
+        JSON.stringify({
+          modelRoles: { "a/model": "worker", "b/model": "worker" },
+          prompts: { pressure: { iterationAction: "global iteration" } },
+          roles: {
+            worker: {
+              contextLimits: { minContextLimit: 60_000, maxContextLimit: 140_000 },
+              prompts: { pressure: { softAction: "global role soft" } },
+            },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({
+          role: "worker",
+          modelRoles: { "b/model": null, "c/model": "missing" },
+          roles: {
+            worker: {
+              contextLimits: { maxContextLimit: 150_000 },
+              prompts: { pressure: { softAction: "project role soft" } },
+            },
+          },
+        }),
+      );
       const loaded = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
       expect(loaded.warnings).toHaveLength(1);
       expect(loaded.warnings[0]).toContain("c/model");
       const policy = resolveModelPolicy(loaded.config, "a/model");
       expect(policy.contextLimits.modelMinLimits["a/model"]).toBe(60_000);
       expect(policy.contextLimits.modelMaxLimits["a/model"]).toBe(150_000);
-      expect(policy.prompts.pressure).toEqual({ ...DEFAULT_PRESSURE_PROMPTS,
-        softAction: "project role soft", iterationAction: "global iteration" });
+      expect(policy.prompts.pressure).toEqual({
+        ...DEFAULT_PRESSURE_PROMPTS,
+        softAction: "project role soft",
+        iterationAction: "global iteration",
+      });
       expect(resolveModelPolicy(loaded.config, "b/model")).toBe(loaded.config);
       expect(resolveModelPolicy(loaded.config, "unmapped/model")).toBe(loaded.config);
-      const untrusted = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath, projectTrusted: false });
-      expect(resolveModelPolicy(untrusted.config, "b/model").prompts.pressure.softAction).toBe("global role soft");
+      const untrusted = loadPiDcpConfigWithWarnings({
+        globalConfigPath,
+        projectConfigPath,
+        projectTrusted: false,
+      });
+      expect(resolveModelPolicy(untrusted.config, "b/model").prompts.pressure.softAction).toBe(
+        "global role soft",
+      );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -810,33 +924,69 @@ describe("static model role policies", () => {
     try {
       const globalConfigPath = path.join(dir, "global.json");
       const projectConfigPath = path.join(dir, "project.json");
-      fs.writeFileSync(globalConfigPath, JSON.stringify({
-        modelRoles: { "a/model": "worker", "b/model": "quiet" },
-        roles: {
-          worker: { contextLimits: { enabled: true, nudgeForce: "strong", iterationNudgeThreshold: 5 } },
-          quiet: { contextLimits: { enabled: false } },
-        },
-      }));
-      fs.writeFileSync(projectConfigPath, JSON.stringify({
-        roles: {
-          worker: { contextLimits: { enabled: "invalid", nudgeForce: "invalid", iterationNudgeThreshold: 3.9 } },
-          quiet: { contextLimits: { iterationNudgeThreshold: 0 } },
-        },
-      }));
-      const { config, warnings } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      fs.writeFileSync(
+        globalConfigPath,
+        JSON.stringify({
+          modelRoles: { "a/model": "worker", "b/model": "quiet" },
+          roles: {
+            worker: {
+              contextLimits: { enabled: true, nudgeForce: "strong", iterationNudgeThreshold: 5 },
+            },
+            quiet: { contextLimits: { enabled: false } },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({
+          roles: {
+            worker: {
+              contextLimits: {
+                enabled: "invalid",
+                nudgeForce: "invalid",
+                iterationNudgeThreshold: 3.9,
+              },
+            },
+            quiet: { contextLimits: { iterationNudgeThreshold: 0 } },
+          },
+        }),
+      );
+      const { config, warnings } = loadPiDcpConfigWithWarnings({
+        globalConfigPath,
+        projectConfigPath,
+      });
       expect(warnings).toEqual([]);
       const worker = resolveModelPolicy(config, "a/model").contextLimits;
-      expect(worker).toMatchObject({ enabled: true, nudgeForce: "strong", iterationNudgeThreshold: 3 });
-      const quiet = resolveModelPolicy(config, "b/model").contextLimits;
-      expect(quiet).toMatchObject({ enabled: false, nudgeForce: "soft", iterationNudgeThreshold: 12 });
-      expect(resolveModelPolicy(config, "unmapped/model").contextLimits).toMatchObject({
-        enabled: true, nudgeForce: "soft", iterationNudgeThreshold: 12,
+      expect(worker).toMatchObject({
+        enabled: true,
+        nudgeForce: "strong",
+        iterationNudgeThreshold: 3,
       });
-      const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
-      const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
+      const quiet = resolveModelPolicy(config, "b/model").contextLimits;
+      expect(quiet).toMatchObject({
+        enabled: false,
+        nudgeForce: "soft",
+        iterationNudgeThreshold: 12,
+      });
+      expect(resolveModelPolicy(config, "unmapped/model").contextLimits).toMatchObject({
+        enabled: true,
+        nudgeForce: "soft",
+        iterationNudgeThreshold: 12,
+      });
+      const messages: AgentMessage[] = [
+        userMsg("x".repeat(8000)),
+        assistantMsg("y".repeat(8000)),
+        userMsg("continue"),
+      ];
+      const state = buildRuntimeStateFromBranch(
+        messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)),
+      );
       const contextUsage = { tokens: 250_000, contextWindow: 1_000_000, percent: 25 };
       const plan = planContextProjection(messages, state, config, {
-        contextUsage, modelKey: "b/model", nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+        contextUsage,
+        modelKey: "b/model",
+        nudgeTracker: new DcpNudgeTracker(),
+        createdAt: 100,
       });
       expect(plan.pendingNudge).toBeUndefined();
     } finally {
@@ -849,17 +999,26 @@ describe("static model role policies", () => {
     try {
       const globalConfigPath = path.join(dir, "global.json");
       const projectConfigPath = path.join(dir, "project.json");
-      fs.writeFileSync(globalConfigPath, JSON.stringify({
-        modelRoles: { "a/model": "worker", "b/model": "reviewer" },
-        roles: {
-          worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: "70%" } },
-          reviewer: { contextLimits: { minContextLimit: -1 } },
-        },
-      }));
-      fs.writeFileSync(projectConfigPath, JSON.stringify({
-        roles: { worker: { contextLimits: { minContextLimit: null, maxContextLimit: "101%" } } },
-      }));
-      const { config, warnings } = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
+      fs.writeFileSync(
+        globalConfigPath,
+        JSON.stringify({
+          modelRoles: { "a/model": "worker", "b/model": "reviewer" },
+          roles: {
+            worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: "70%" } },
+            reviewer: { contextLimits: { minContextLimit: -1 } },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({
+          roles: { worker: { contextLimits: { minContextLimit: null, maxContextLimit: "101%" } } },
+        }),
+      );
+      const { config, warnings } = loadPiDcpConfigWithWarnings({
+        globalConfigPath,
+        projectConfigPath,
+      });
       expect(warnings).toHaveLength(3);
       expect(warnings[0]).toContain('roles["reviewer"].contextLimits.minContextLimit');
       expect(warnings[1]).toContain('roles["worker"].contextLimits.minContextLimit');
@@ -876,26 +1035,56 @@ describe("static model role policies", () => {
   });
 
   it("uses role thresholds and all three action texts without changing trigger semantics", () => {
-    const pressure = { softAction: "role soft", iterationAction: "role iteration", ceilingAction: "role ceiling" };
-    for (const [triggerKind, action] of [["soft", pressure.softAction], ["iteration", pressure.iterationAction], ["critical", pressure.ceilingAction]] as const) {
-      expect(formatPressureNudge({ triggerKind, rawTokens: 120_000, softTarget: 60_000,
-        ceiling: 100_000, idSpaceSnapshot: "snapshot", pressure })).toContain(action);
+    const pressure = {
+      softAction: "role soft",
+      iterationAction: "role iteration",
+      ceilingAction: "role ceiling",
+    };
+    for (const [triggerKind, action] of [
+      ["soft", pressure.softAction],
+      ["iteration", pressure.iterationAction],
+      ["critical", pressure.ceilingAction],
+    ] as const) {
+      expect(
+        formatPressureNudge({
+          triggerKind,
+          rawTokens: 120_000,
+          softTarget: 60_000,
+          ceiling: 100_000,
+          idSpaceSnapshot: "snapshot",
+          pressure,
+        }),
+      ).toContain(action);
     }
-    const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
+    const messages: AgentMessage[] = [
+      userMsg("x".repeat(8000)),
+      assistantMsg("y".repeat(8000)),
+      userMsg("continue"),
+    ];
     const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
       modelRoles: { "a/model": "worker" },
-      roles: { worker: { contextLimits: { minContextLimit: 60_000, maxContextLimit: 100_000 },
-        prompts: { pressure } } },
+      roles: {
+        worker: {
+          contextLimits: { minContextLimit: 60_000, maxContextLimit: 100_000 },
+          prompts: { pressure },
+        },
+      },
     };
     const contextUsage = { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
-    const plan = (modelKey: string) => planContextProjection(messages, state, config, {
-      contextUsage, modelKey, nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
-    });
+    const plan = (modelKey: string) =>
+      planContextProjection(messages, state, config, {
+        contextUsage,
+        modelKey,
+        nudgeTracker: new DcpNudgeTracker(),
+        createdAt: 100,
+      });
     expect(plan("a/model").pendingNudge?.text).toContain("role ceiling");
     expect(plan("unmapped/model").pendingNudge?.text).not.toContain("role ceiling");
-    expect(plan("unmapped/model").pendingNudge?.text).toContain(DEFAULT_PRESSURE_PROMPTS.softAction);
+    expect(plan("unmapped/model").pendingNudge?.text).toContain(
+      DEFAULT_PRESSURE_PROMPTS.softAction,
+    );
   });
 });
 
@@ -910,8 +1099,14 @@ describe("inlineReferences config", () => {
       fs.writeFileSync(globalConfigPath, JSON.stringify({ inlineReferences: { enabled: true } }));
       fs.writeFileSync(projectConfigPath, JSON.stringify({ inlineReferences: { enabled: false } }));
       expect(loadPiDcpConfigWithWarnings(opts).config.inlineReferences.enabled).toBe(false);
-      expect(loadPiDcpConfigWithWarnings({ ...opts, projectTrusted: false }).config.inlineReferences.enabled).toBe(true);
-      fs.writeFileSync(projectConfigPath, JSON.stringify({ inlineReferences: { enabled: "invalid" } }));
+      expect(
+        loadPiDcpConfigWithWarnings({ ...opts, projectTrusted: false }).config.inlineReferences
+          .enabled,
+      ).toBe(true);
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({ inlineReferences: { enabled: "invalid" } }),
+      );
       expect(loadPiDcpConfigWithWarnings(opts).config.inlineReferences.enabled).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -927,20 +1122,30 @@ describe("inlineReferences config", () => {
       idSpaceSnapshot: "snapshot",
     };
     expect(formatPressureNudge(base)).not.toContain("![[self]]");
-    expect(formatPressureNudge({ ...base, inlineReferencesEnabled: false })).not.toContain("![[self]]");
-    expect(formatPressureNudge({ ...base, inlineReferencesEnabled: true })).toContain('summary: "![[self]]"');
+    expect(formatPressureNudge({ ...base, inlineReferencesEnabled: false })).not.toContain(
+      "![[self]]",
+    );
+    expect(formatPressureNudge({ ...base, inlineReferencesEnabled: true })).toContain(
+      'summary: "![[self]]"',
+    );
     expect(
-      formatPressureNudge({ ...base, inlineReferencesEnabled: true, codemodeActive: false })
+      formatPressureNudge({ ...base, inlineReferencesEnabled: true, codemodeActive: false }),
     ).not.toContain("![[self]]");
     expect(
-      formatPressureNudge({ ...base, inlineReferencesEnabled: true, codemodeActive: true })
+      formatPressureNudge({ ...base, inlineReferencesEnabled: true, codemodeActive: true }),
     ).toContain('summary: "![[self]]"');
 
-    const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
+    const messages: AgentMessage[] = [
+      userMsg("x".repeat(8000)),
+      assistantMsg("y".repeat(8000)),
+      userMsg("continue"),
+    ];
     const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
     const contextUsage = { tokens: 120_000, contextWindow: 1_000_000, percent: 12 };
     const offPlan = planContextProjection(messages, state, DEFAULT_PI_DCP_CONFIG, {
-      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+      contextUsage,
+      nudgeTracker: new DcpNudgeTracker(),
+      createdAt: 100,
     });
     expect(offPlan.pendingNudge?.text).not.toContain("![[self]]");
 
@@ -949,12 +1154,18 @@ describe("inlineReferences config", () => {
       inlineReferences: { enabled: true },
     };
     const onPlan = planContextProjection(messages, state, onConfig, {
-      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100, codemodeActive: true,
+      contextUsage,
+      nudgeTracker: new DcpNudgeTracker(),
+      createdAt: 100,
+      codemodeActive: true,
     });
     expect(onPlan.pendingNudge?.text).toContain('summary: "![[self]]"');
 
     const noCodemodePlan = planContextProjection(messages, state, onConfig, {
-      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100, codemodeActive: false,
+      contextUsage,
+      nudgeTracker: new DcpNudgeTracker(),
+      createdAt: 100,
+      codemodeActive: false,
     });
     expect(noCodemodePlan.pendingNudge?.text).not.toContain("![[self]]");
   });
@@ -978,24 +1189,32 @@ describe("inlineReferences config", () => {
               contextLimits: { blockMergeDominancePercent: 35 },
             },
           },
-        })
+        }),
       );
       const loaded = loadPiDcpConfigWithWarnings(opts);
       expect(loaded.config.contextLimits.blockMergeDominancePercent).toBe(65);
-      expect(resolveModelPolicy(loaded.config, "acme/heavy").contextLimits.blockMergeDominancePercent).toBe(35);
-      expect(resolveModelPolicy(loaded.config, "acme/other").contextLimits.blockMergeDominancePercent).toBe(65);
+      expect(
+        resolveModelPolicy(loaded.config, "acme/heavy").contextLimits.blockMergeDominancePercent,
+      ).toBe(35);
+      expect(
+        resolveModelPolicy(loaded.config, "acme/other").contextLimits.blockMergeDominancePercent,
+      ).toBe(65);
 
       // Invalid out-of-range values fall back to global/default
       fs.writeFileSync(
         projectConfigPath,
-        JSON.stringify({ contextLimits: { blockMergeDominancePercent: 150 } })
+        JSON.stringify({ contextLimits: { blockMergeDominancePercent: 150 } }),
       );
-      expect(loadPiDcpConfigWithWarnings(opts).config.contextLimits.blockMergeDominancePercent).toBe(65);
+      expect(
+        loadPiDcpConfigWithWarnings(opts).config.contextLimits.blockMergeDominancePercent,
+      ).toBe(65);
       fs.writeFileSync(
         projectConfigPath,
-        JSON.stringify({ contextLimits: { blockMergeDominancePercent: 0 } })
+        JSON.stringify({ contextLimits: { blockMergeDominancePercent: 0 } }),
       );
-      expect(loadPiDcpConfigWithWarnings(opts).config.contextLimits.blockMergeDominancePercent).toBe(65);
+      expect(
+        loadPiDcpConfigWithWarnings(opts).config.contextLimits.blockMergeDominancePercent,
+      ).toBe(65);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -1019,22 +1238,24 @@ describe("inlineReferences config", () => {
       makeMsgEntry("e5", assistantMsg("step 3")),
     ];
     const state = buildRuntimeStateFromBranch(entries, "e5");
-    const evalRes = evaluateNudgePressure(
-      state,
-      DEFAULT_PI_DCP_CONFIG,
-      new DcpNudgeTracker(),
-      { tokens: 50_000, contextWindow: 200_000, percent: 25 }
-    );
+    const evalRes = evaluateNudgePressure(state, DEFAULT_PI_DCP_CONFIG, new DcpNudgeTracker(), {
+      tokens: 50_000,
+      contextWindow: 200_000,
+      percent: 25,
+    });
     // All 3 assistant steps count since e1 (e4 is extension-injected, not human)
     expect(evalRes.assistantSteps).toBe(3);
 
     // Without the extension marker, e4 resets assistantSteps to 1
-    const plainState = buildRuntimeStateFromBranch(entries.filter((e) => e.id !== "uo1"), "e5");
+    const plainState = buildRuntimeStateFromBranch(
+      entries.filter((e) => e.id !== "uo1"),
+      "e5",
+    );
     const plainEval = evaluateNudgePressure(
       plainState,
       DEFAULT_PI_DCP_CONFIG,
       new DcpNudgeTracker(),
-      { tokens: 50_000, contextWindow: 200_000, percent: 25 }
+      { tokens: 50_000, contextWindow: 200_000, percent: 25 },
     );
     expect(plainEval.assistantSteps).toBe(1);
   });

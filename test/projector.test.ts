@@ -5,7 +5,12 @@ import { assistantMsg, blocksOf, msg, textOf, userMsg } from "./helpers.ts";
 import { DEFAULT_PI_DCP_CONFIG } from "../src/config.ts";
 import { planContextProjection, projectContextMessages } from "../src/projector.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, DCP_USER_ORIGIN_CUSTOM_TYPE, type PiDcpConfig } from "../src/types.ts";
+import {
+  DCP_CUSTOM_TYPE,
+  DCP_SCHEMA_VERSION,
+  DCP_USER_ORIGIN_CUSTOM_TYPE,
+  type PiDcpConfig,
+} from "../src/types.ts";
 
 function makeMsgEntry(id: string, message: AgentMessage): SessionEntry {
   return {
@@ -39,10 +44,7 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     expect(textOf(projected[2])).toBe("Check status\n@m3@");
 
     // Adding a new turn must NOT change earlier projected messages' bytes
-    const msgsNext: AgentMessage[] = [
-      ...msgs,
-      assistantMsg("All green"),
-    ];
+    const msgsNext: AgentMessage[] = [...msgs, assistantMsg("All green")];
     const entriesNext = msgsNext.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const stateNext = buildRuntimeStateFromBranch(entriesNext, "e4");
     const projectedNext = projectContextMessages(msgsNext, stateNext, DEFAULT_PI_DCP_CONFIG);
@@ -113,12 +115,17 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     expect(projected.length).toBe(1);
     expect(projected[0].role).toBe("user");
     const textCombined = textOf(projected[0]);
-    expect(textCombined).toContain("[DCP Block #b1 | depth:0 | priority:2 | covers 2 msgs | Task 1]");
-    expect(textCombined).toContain("[DCP Block #b2 | depth:0 | priority:3 | covers 2 msgs | Task 2]");
+    expect(textCombined).toContain(
+      "[DCP Block #b1 | depth:0 | priority:2 | covers 2 msgs | Task 1]",
+    );
+    expect(textCombined).toContain(
+      "[DCP Block #b2 | depth:0 | priority:3 | covers 2 msgs | Task 2]",
+    );
     expect(textCombined).toContain("u3 active\n@m5@");
 
     const plan = planContextProjection(msgs, state, {
-      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },
+      ...DEFAULT_PI_DCP_CONFIG,
+      inlineReferences: { enabled: true },
     });
     expect(plan.messages).toEqual(projected);
     expect([...plan.visibleBlocks!]).toEqual([
@@ -139,15 +146,14 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
       }),
       msg({
         role: "assistant",
-        content: [
-          { type: "toolCall", id: "tc_2", name: "bash", arguments: { command: "pwd" } },
-        ],
+        content: [{ type: "toolCall", id: "tc_2", name: "bash", arguments: { command: "pwd" } }],
       }),
     ];
     const mixedEntries = mixedMsgs.map((m, i) => makeMsgEntry(`em${i + 1}`, m));
     const mixedState = buildRuntimeStateFromBranch(mixedEntries, "em3");
     const mixedPlan = planContextProjection(mixedMsgs, mixedState, {
-      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },
+      ...DEFAULT_PI_DCP_CONFIG,
+      inlineReferences: { enabled: true },
     });
     expect(mixedPlan.visibleBlocks?.get("m2")).toEqual({
       kind: "message",
@@ -162,9 +168,12 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     });
     expect(mixedPlan.visibleBlocks?.get("m3")?.proseText).toBeUndefined();
     expect(planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG).visibleBlocks).toBeUndefined();
-    expect(planContextProjection([], state, {
-      ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true },
-    }).visibleBlocks).toBeUndefined();
+    expect(
+      planContextProjection([], state, {
+        ...DEFAULT_PI_DCP_CONFIG,
+        inlineReferences: { enabled: true },
+      }).visibleBlocks,
+    ).toBeUndefined();
   });
 
   it("applies all 3 passive pruning rules only outside protectedRecentTurns without mutating input", () => {
@@ -175,9 +184,24 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
       msg({
         role: "assistant",
         content: [
-          { type: "toolCall", id: "tc_read_1", name: "read", arguments: { path: "a.ts", limit: 10 } },
-          { type: "toolCall", id: "tc_write_1", name: "write", arguments: { path: "out.ts", content: "v1" } },
-          { type: "toolCall", id: "tc_err_1", name: "bash", arguments: { command: bigFailedInput } },
+          {
+            type: "toolCall",
+            id: "tc_read_1",
+            name: "read",
+            arguments: { path: "a.ts", limit: 10 },
+          },
+          {
+            type: "toolCall",
+            id: "tc_write_1",
+            name: "write",
+            arguments: { path: "out.ts", content: "v1" },
+          },
+          {
+            type: "toolCall",
+            id: "tc_err_1",
+            name: "bash",
+            arguments: { command: bigFailedInput },
+          },
         ],
       }),
       msg({
@@ -213,8 +237,18 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
       msg({
         role: "assistant",
         content: [
-          { type: "toolCall", id: "tc_read_2", name: "read", arguments: { limit: 10, path: "a.ts" } },
-          { type: "toolCall", id: "tc_write_2", name: "write", arguments: { path: "out.ts", content: "v2" } },
+          {
+            type: "toolCall",
+            id: "tc_read_2",
+            name: "read",
+            arguments: { limit: 10, path: "a.ts" },
+          },
+          {
+            type: "toolCall",
+            id: "tc_write_2",
+            name: "write",
+            arguments: { path: "out.ts", content: "v2" },
+          },
         ],
       }),
       msg({
@@ -253,42 +287,50 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
 
     // Rule 1: earlier read toolResult deduped, latest kept
     expect(textOf(projected[2])).toContain(
-      "[DCP deduped: identical call superseded by later output]"
+      "[DCP deduped: identical call superseded by later output]",
     );
-    expect(textOf(projected[13])).toContain(
-      "latest read content"
-    );
+    expect(textOf(projected[13])).toContain("latest read content");
 
     // Rule 2: earlier write content superseded, latest kept
     const oldAssistantBlocks = blocksOf(projected[1]);
     expect(oldAssistantBlocks[1].arguments?.content).toBe(
-      "[DCP superseded: file later overwritten]"
+      "[DCP superseded: file later overwritten]",
     );
     const newAssistantBlocks = blocksOf(projected[12]);
     expect(newAssistantBlocks[1].arguments?.content).toBe("v2");
 
     // Rule 3: old error toolCall large input purged, while error toolResult text itself is preserved
     expect(oldAssistantBlocks[2].arguments?.command).toBe(
-      "[DCP purged: input of failed call older than 4 turns]"
+      "[DCP purged: input of failed call older than 4 turns]",
     );
-    expect(textOf(projected[4])).toContain(
-      "Command failed with exit code 1"
-    );
+    expect(textOf(projected[4])).toContain("Command failed with exit code 1");
 
     const visible = planContextProjection(msgs, state, {
-      ...config, inlineReferences: { enabled: true },
+      ...config,
+      inlineReferences: { enabled: true },
     });
     expect(visible.messages).toEqual(projected);
-    expect(visible.visibleBlocks?.get("m3")?.text).toBe("[DCP deduped: identical call superseded by later output]");
-    expect(visible.visibleBlocks?.get("m2")?.text).toContain("[DCP superseded: file later overwritten]");
+    expect(visible.visibleBlocks?.get("m3")?.text).toBe(
+      "[DCP deduped: identical call superseded by later output]",
+    );
+    expect(visible.visibleBlocks?.get("m2")?.text).toContain(
+      "[DCP superseded: file later overwritten]",
+    );
     expect(visible.visibleBlocks?.get("m2")?.text).not.toContain(bigFailedInput);
     expect(visible.visibleBlocks?.get("m14")?.text).toBe("latest read content");
 
     // A synthetic fifth user message must not age the failed call by another turn.
-    const injected = buildRuntimeStateFromBranch([...entries, {
-      type: "custom", id: "origin", parentId: "e15", timestamp: "2026-12-01T10:00:00.000Z",
-      customType: DCP_USER_ORIGIN_CUSTOM_TYPE, data: { version: 1, origin: "extension", entryId: "e12" },
-    }]);
+    const injected = buildRuntimeStateFromBranch([
+      ...entries,
+      {
+        type: "custom",
+        id: "origin",
+        parentId: "e15",
+        timestamp: "2026-12-01T10:00:00.000Z",
+        customType: DCP_USER_ORIGIN_CUSTOM_TYPE,
+        data: { version: 1, origin: "extension", entryId: "e12" },
+      },
+    ]);
     const preserved = projectContextMessages(msgs, injected, config);
     expect(blocksOf(preserved[1])[2].arguments?.command).toBe(bigFailedInput);
   });

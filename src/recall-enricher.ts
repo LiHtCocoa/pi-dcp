@@ -63,7 +63,7 @@ function extractLocalWindow(
   fullText: string,
   query: string,
   isRegex: boolean,
-  radius: number
+  radius: number,
 ): string {
   let matchIdx = -1;
   let matchLen = 1;
@@ -117,7 +117,9 @@ function renderAncestorPath(chain: HydratedDcpBlock[]): string {
 
   const lines = [`  Ancestor Summary Path: ${pathHeader}`];
   for (const blk of topDown) {
-    lines.push(`  - #${blk.alias} [depth:${blk.depth}, ${blk.coveredMessageCount} msgs] ${blk.title}`);
+    lines.push(
+      `  - #${blk.alias} [depth:${blk.depth}, ${blk.coveredMessageCount} msgs] ${blk.title}`,
+    );
     lines.push(`    Summary: ${blk.summary}`);
   }
   return lines.join("\n");
@@ -126,7 +128,7 @@ function renderAncestorPath(chain: HydratedDcpBlock[]): string {
 function renderLeafBlockTranscript(
   leafBlock: HydratedDcpBlock,
   nodes: BranchMessageNode[],
-  hitEntryIds: Set<string>
+  hitEntryIds: Set<string>,
 ): string {
   const lines: string[] = [
     `=== Leaf Block #${leafBlock.alias} (${leafBlock.title}) — ${nodes.length} raw message(s) ===`,
@@ -140,7 +142,7 @@ function renderLeafBlockTranscript(
         ? `toolResult (${node.message.toolName})`
         : node.role;
     lines.push(
-      `\n[${node.alias} | ${roleLabel} | entry: ${node.entryId} | ${formatTime(node.timestamp)}]${hitBadge}`
+      `\n[${node.alias} | ${roleLabel} | entry: ${node.entryId} | ${formatTime(node.timestamp)}]${hitBadge}`,
     );
     lines.push(formatMessageRawText(node.message));
   }
@@ -152,7 +154,7 @@ function spillLeafBlockToDisk(
   leafBlock: HydratedDcpBlock,
   ancestorPathText: string,
   fullTranscript: string,
-  tempDir: string
+  tempDir: string,
 ): string {
   fs.mkdirSync(tempDir, { recursive: true });
   const shortId = crypto.randomBytes(2).toString("hex");
@@ -186,7 +188,7 @@ export function enrichSessionSearchResult(
   details: IncomingSessionSearchDetails,
   state: DcpRuntimeState,
   config: PiDcpConfig["recall"],
-  options: RecallEnrichOptions = {}
+  options: RecallEnrichOptions = {},
 ): RecallEnrichResult {
   const tempDir = options.tempDir ?? path.join(os.tmpdir(), "pi-dcp");
   const maxInlineChars = config.maxInlineChars;
@@ -195,7 +197,7 @@ export function enrichSessionSearchResult(
   const header = `[session_search + DCP Recall] query=${JSON.stringify(details.query)} scope=${details.scope} (${details.hits.length}/${details.totalMatches} hits)`;
   const isCrossSession = details.scope !== "current_session";
   const isIncomplete = Boolean(
-    details.incomplete || details.truncatedByGuardrail || (details.unindexedFiles ?? 0) > 0
+    details.incomplete || details.truncatedByGuardrail || (details.unindexedFiles ?? 0) > 0,
   );
   if (details.hits.length === 0) {
     if (isCrossSession && isIncomplete) {
@@ -260,9 +262,7 @@ export function enrichSessionSearchResult(
         const alias = state.msgIdToAlias.get(hit.entryId);
         const aliasTag = alias ? ` | @${alias}@` : "";
         const roleLabel =
-          hit.role === "toolResult" && hit.toolName
-            ? `toolResult (${hit.toolName})`
-            : hit.role;
+          hit.role === "toolResult" && hit.toolName ? `toolResult (${hit.toolName})` : hit.role;
         const blockText = [
           `${itemNumber}. [active uncompressed${aliasTag} | ${roleLabel} | entry: ${hit.entryId} | ${formatTime(hit.timestamp)}]`,
           ...hit.snippet.split("\n").map((l) => `   ${l}`),
@@ -312,7 +312,7 @@ export function enrichSessionSearchResult(
           leafBlock,
           ancestorPathText,
           fullTranscript,
-          tempDir
+          tempDir,
         );
         overflowFiles.push(overflowPath);
 
@@ -323,7 +323,7 @@ export function enrichSessionSearchResult(
           const rawText = node ? formatMessageRawText(node.message) : h.snippet;
           const win = extractLocalWindow(rawText, details.query, details.isRegex, overflowRadius);
           localWindows.push(
-            `  [Local Window | ${node?.alias ?? h.entryId} | entry: ${h.entryId} <<< HIT >>>]\n${win}`
+            `  [Local Window | ${node?.alias ?? h.entryId} | entry: ${h.entryId} <<< HIT >>>]\n${win}`,
           );
         }
 
@@ -344,9 +344,7 @@ export function enrichSessionSearchResult(
     } else if (hit.branchStatus === "other_branch") {
       itemNumber++;
       const roleLabel =
-        hit.role === "toolResult" && hit.toolName
-          ? `toolResult (${hit.toolName})`
-          : hit.role;
+        hit.role === "toolResult" && hit.toolName ? `toolResult (${hit.toolName})` : hit.role;
       const blockText = [
         `${itemNumber}. [other branch | ${roleLabel} | entry: ${hit.entryId} | ${formatTime(hit.timestamp)}] (not on the active branch)`,
         ...hit.snippet.split("\n").map((l) => `   ${l}`),
@@ -356,9 +354,7 @@ export function enrichSessionSearchResult(
     } else {
       itemNumber++;
       const roleLabel =
-        hit.role === "toolResult" && hit.toolName
-          ? `toolResult (${hit.toolName})`
-          : hit.role;
+        hit.role === "toolResult" && hit.toolName ? `toolResult (${hit.toolName})` : hit.role;
       const blockText = [
         `${itemNumber}. [cross-session | ${hit.sessionId} | ${roleLabel} | entry: ${hit.entryId} | ${formatTime(hit.timestamp)}]`,
         ...hit.snippet.split("\n").map((l) => `   ${l}`),
@@ -373,7 +369,7 @@ export function enrichSessionSearchResult(
       ? ` (incomplete: ${details.unindexedFiles ?? 0} session(s) not yet indexed or stopped early by guardrail — retry to cover remaining history)`
       : "";
     sections.push(
-      `[Cross-session scan] Scanned ${details.scannedFiles} historical session file(s)${suffix}.`
+      `[Cross-session scan] Scanned ${details.scannedFiles} historical session file(s)${suffix}.`,
     );
   }
 
@@ -389,7 +385,7 @@ export function enrichSessionSearchResult(
  */
 export async function cleanupExpiredRecallFiles(
   retentionDays: number = 7,
-  tempDir: string = path.join(os.tmpdir(), "pi-dcp")
+  tempDir: string = path.join(os.tmpdir(), "pi-dcp"),
 ): Promise<number> {
   try {
     if (!fs.existsSync(tempDir)) return 0;

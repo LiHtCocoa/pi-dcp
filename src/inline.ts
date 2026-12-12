@@ -2,8 +2,13 @@ import { Worker } from "node:worker_threads";
 import { parseInline, type InlineExpr } from "./inline-parser.ts";
 
 export type InlineDiagnosticCode =
-  | "unresolved" | "invalid_expression" | "invalid_regex" | "no_match"
-  | "timeout" | "output_limit" | "evaluation_failed";
+  | "unresolved"
+  | "invalid_expression"
+  | "invalid_regex"
+  | "no_match"
+  | "timeout"
+  | "output_limit"
+  | "evaluation_failed";
 export interface InlineDiagnostic {
   code: InlineDiagnosticCode;
   id?: string;
@@ -33,7 +38,12 @@ class RegexRunner {
     if (worker) void worker.terminate().catch(() => {});
   }
 
-  async match(source: string, pattern: string, flags: string, maxChars: number): Promise<Evaluation> {
+  async match(
+    source: string,
+    pattern: string,
+    flags: string,
+    maxChars: number,
+  ): Promise<Evaluation> {
     const timeout = Math.min(REGEX_TIMEOUT_MS, this.deadline - Date.now());
     if (timeout <= 0 || this.signal?.aborted) return { code: "timeout" };
     try {
@@ -46,7 +56,7 @@ class RegexRunner {
         this.worker = worker;
       }
       const worker = this.worker;
-      return await new Promise<Evaluation>(resolve => {
+      return await new Promise<Evaluation>((resolve) => {
         let settled = false;
         const finish = (result: Evaluation, terminate = false) => {
           if (settled) return;
@@ -68,9 +78,15 @@ class RegexRunner {
         worker.once("error", onError);
         worker.once("exit", onExit);
         this.signal?.addEventListener("abort", onAbort, { once: true });
-        if (this.signal?.aborted) { onAbort(); return; }
-        try { worker.postMessage({ source, pattern, flags, maxChars }); }
-        catch { onError(); }
+        if (this.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        try {
+          worker.postMessage({ source, pattern, flags, maxChars });
+        } catch {
+          onError();
+        }
       });
     } catch {
       this.close();
@@ -84,8 +100,12 @@ function sourceId(expr: InlineExpr): string {
   return sourceId(expr.source);
 }
 
-async function evaluate(expr: InlineExpr, scope: ReadonlyMap<string, string>,
-  runner: RegexRunner, maxChars: number): Promise<Evaluation> {
+async function evaluate(
+  expr: InlineExpr,
+  scope: ReadonlyMap<string, string>,
+  runner: RegexRunner,
+  maxChars: number,
+): Promise<Evaluation> {
   if (expr.kind === "ref") {
     const key = expr.field ? `${expr.id}.${expr.field}` : expr.id;
     const text = scope.get(key);
@@ -99,7 +119,7 @@ async function evaluate(expr: InlineExpr, scope: ReadonlyMap<string, string>,
 export async function materializeSummary(
   markdown: string,
   scope: ReadonlyMap<string, string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
 ): Promise<InlineResult> {
   const diagnostics: InlineDiagnostic[] = [];
   const note = (code: InlineDiagnosticCode, id?: string) => {

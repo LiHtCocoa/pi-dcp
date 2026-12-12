@@ -391,6 +391,8 @@ current branch. Blocks may nest freely; `depth` is derived, never supplied.
 
 ## Development
 
+See [code conventions and size measurement](./CONTRIBUTING.md) before refactoring.
+
 ```bash
 npm install
 npm run typecheck

@@ -8,7 +8,7 @@ function msgEntry(
   id: string,
   role: "user" | "assistant" | "toolResult",
   text: string,
-  parentId: string | null = null
+  parentId: string | null = null,
 ): SessionEntry {
   return {
     type: "message",
@@ -97,7 +97,7 @@ describe("tree-store: monotonic aliasing, hierarchical DAG & branch rewind", () 
         coveredMessageCount: 5,
         estimatedSavedChars: 50,
         createdAt: 1000,
-      })
+      }),
     );
 
     // b2 covers e6..e10
@@ -113,7 +113,7 @@ describe("tree-store: monotonic aliasing, hierarchical DAG & branch rewind", () 
         coveredMessageCount: 5,
         estimatedSavedChars: 50,
         createdAt: 2000,
-      })
+      }),
     );
 
     // b3 merges b1 + b2 + e11..e15
@@ -133,7 +133,7 @@ describe("tree-store: monotonic aliasing, hierarchical DAG & branch rewind", () 
         coveredMessageCount: 15,
         estimatedSavedChars: 200,
         createdAt: 3000,
-      })
+      }),
     );
 
     const state = buildRuntimeStateFromBranch(entries, "cb3");

@@ -55,7 +55,10 @@ export type ValidationResult = ValidationSuccess | ValidationFailure;
 export function normalizeAlias(raw: string): string {
   let s = String(raw ?? "").trim();
   // Strip surrounding @ or leading #
-  s = s.replace(/^[@#]+/, "").replace(/[@#]+$/, "").trim();
+  s = s
+    .replace(/^[@#]+/, "")
+    .replace(/[@#]+$/, "")
+    .trim();
   // Strip trailing line/chunk suffix like ":3"
   s = s.replace(/:\d+$/, "").trim();
   const match = /^([mbMB])0*(\d+)$/.exec(s);
@@ -85,7 +88,12 @@ export function buildToolPairingIndex(state: DcpRuntimeState): ToolPairingIndex 
     if (node.role === "assistant" && Array.isArray(msg.content)) {
       const callIds: string[] = [];
       for (const block of msg.content) {
-        if (block && typeof block === "object" && block.type === "toolCall" && typeof block.id === "string") {
+        if (
+          block &&
+          typeof block === "object" &&
+          block.type === "toolCall" &&
+          typeof block.id === "string"
+        ) {
           toolCallToAssistantMsgIdx.set(block.id, node.index);
           callIds.push(block.id);
         }
@@ -114,7 +122,7 @@ export function buildToolPairingIndex(state: DcpRuntimeState): ToolPairingIndex 
  */
 export function findActiveTurnStartSlotIdx(
   state: DcpRuntimeState,
-  currentToolCallId?: string
+  currentToolCallId?: string,
 ): number {
   const totalSlots = state.timelineSlots.length;
   if (totalSlots === 0) return 0;
@@ -127,9 +135,12 @@ export function findActiveTurnStartSlotIdx(
     for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
       const { message } = state.orderedMessages[i];
       if (message.role === "toolResult" && message.toolCallId !== currentToolCallId) continue;
-      if (message.role === "assistant" && message.content.filter(
-        (b) => b.type === "toolCall" && b.id === currentToolCallId
-      ).length === 1) targetAssistantMsgIdx = i;
+      if (
+        message.role === "assistant" &&
+        message.content.filter((b) => b.type === "toolCall" && b.id === currentToolCallId)
+          .length === 1
+      )
+        targetAssistantMsgIdx = i;
       break;
     }
     if (targetAssistantMsgIdx === undefined) return 0; // unresolved: no safe prefix
@@ -146,7 +157,7 @@ export function findActiveTurnStartSlotIdx(
             b.type === "toolCall" &&
             b.name === "compress" &&
             typeof b.id === "string" &&
-            !(pairing.toolCallToResultMsgIndices.get(b.id)?.length)
+            !pairing.toolCallToResultMsgIndices.get(b.id)?.length,
         );
         if (hasPendingCompress) {
           targetAssistantMsgIdx = node.index;
@@ -187,7 +198,7 @@ function getTopAncestor(blockId: string, state: DcpRuntimeState): HydratedDcpBlo
 
 function resolveSlotEndpoint(
   rawId: string,
-  state: DcpRuntimeState
+  state: DcpRuntimeState,
 ): { ok: true; alias: string; slotIdx: number } | { ok: false; error: string } {
   const alias = normalizeAlias(rawId);
 
@@ -208,7 +219,7 @@ function resolveSlotEndpoint(
       };
     }
     const slotIdx = state.timelineSlots.findIndex(
-      (s) => s.kind === "message" && s.entryId === entryId
+      (s) => s.kind === "message" && s.entryId === entryId,
     );
     if (slotIdx === -1) {
       return {
@@ -235,7 +246,7 @@ function resolveSlotEndpoint(
       };
     }
     const slotIdx = state.timelineSlots.findIndex(
-      (s) => s.kind === "block" && s.blockId === blockId
+      (s) => s.kind === "block" && s.blockId === blockId,
     );
     if (slotIdx === -1) {
       return {
@@ -255,7 +266,7 @@ function resolveSlotEndpoint(
 function collectRangeMsgIndices(
   state: DcpRuntimeState,
   startSlotIdx: number,
-  endSlotIdx: number
+  endSlotIdx: number,
 ): number[] {
   const indices = new Set<number>();
   for (let s = startSlotIdx; s <= endSlotIdx; s++) {
@@ -291,16 +302,18 @@ function checkToolCallPairing(
   pairing: ToolPairingIndex,
   startSlotIdx: number,
   endSlotIdx: number,
-  activeTurnStartSlotIdx: number
-): {
-  ok: true;
-} | {
-  ok: false;
-  reasons: string[];
-  alignedSuggestion?: { startId: string; endId: string; reason: string };
-  alignedStartSlotIdx?: number;
-  alignedEndSlotIdx?: number;
-} {
+  activeTurnStartSlotIdx: number,
+):
+  | {
+      ok: true;
+    }
+  | {
+      ok: false;
+      reasons: string[];
+      alignedSuggestion?: { startId: string; endId: string; reason: string };
+      alignedStartSlotIdx?: number;
+      alignedEndSlotIdx?: number;
+    } {
   const coveredList = collectRangeMsgIndices(state, startSlotIdx, endSlotIdx);
   const coveredSet = new Set<number>(coveredList);
   const reasons: string[] = [];
@@ -320,7 +333,7 @@ function checkToolCallPairing(
           if (!coveredSet.has(resIdx)) {
             const resNode = state.orderedMessages[resIdx];
             reasons.push(
-              `${node.alias} contains a toolCall whose matching toolResult (${resNode?.alias ?? "unknown"}) lies outside the selected range`
+              `${node.alias} contains a toolCall whose matching toolResult (${resNode?.alias ?? "unknown"}) lies outside the selected range`,
             );
             const resSlot = findSlotIndexContainingMsgIdx(state, resIdx);
             if (resSlot !== -1 && resSlot > neededMaxSlot) {
@@ -329,15 +342,12 @@ function checkToolCallPairing(
           }
         }
       }
-    } else if (
-      node.message.role === "toolResult" &&
-      typeof node.message.toolCallId === "string"
-    ) {
+    } else if (node.message.role === "toolResult" && typeof node.message.toolCallId === "string") {
       const callIdx = pairing.toolCallToAssistantMsgIdx.get(node.message.toolCallId);
       if (callIdx !== undefined && !coveredSet.has(callIdx)) {
         const callNode = state.orderedMessages[callIdx];
         reasons.push(
-          `${node.alias} is a toolResult whose initiating assistant toolCall (${callNode?.alias ?? "unknown"}) lies before the selected range`
+          `${node.alias} is a toolResult whose initiating assistant toolCall (${callNode?.alias ?? "unknown"}) lies before the selected range`,
         );
         const callSlot = findSlotIndexContainingMsgIdx(state, callIdx);
         if (callSlot !== -1 && callSlot < neededMinSlot) {
@@ -416,7 +426,9 @@ function checkToolCallPairing(
     ok: false,
     reasons,
     alignedSuggestion,
-    ...(alignedSuggestion ? { alignedStartSlotIdx: alignedStart, alignedEndSlotIdx: alignedEnd } : {}),
+    ...(alignedSuggestion
+      ? { alignedStartSlotIdx: alignedStart, alignedEndSlotIdx: alignedEnd }
+      : {}),
   };
 }
 
@@ -433,11 +445,10 @@ export function validateCompressRange(
   state: DcpRuntimeState,
   rawStartId: string,
   rawEndId: string,
-  options: ValidationOptions = {}
+  options: ValidationOptions = {},
 ): ValidationResult {
   const activeTurnStartSlotIdx =
-    options.activeTurnStartSlotIdx ??
-    findActiveTurnStartSlotIdx(state, options.currentToolCallId);
+    options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
 
   const startRes = resolveSlotEndpoint(rawStartId, state);
   const endRes = resolveSlotEndpoint(rawEndId, state);
@@ -497,7 +508,7 @@ export function validateCompressRange(
     pairing,
     startSlotIdx,
     endSlotIdx,
-    activeTurnStartSlotIdx
+    activeTurnStartSlotIdx,
   );
   if (!pairCheck.ok) {
     const canAutoExpandEnd =
@@ -514,7 +525,7 @@ export function validateCompressRange(
         pairing,
         startSlotIdx,
         candidateEndSlotIdx,
-        activeTurnStartSlotIdx
+        activeTurnStartSlotIdx,
       );
       const candidateEndSlot = state.timelineSlots[candidateEndSlotIdx];
       // Never silently absorb unrelated messages or a previously folded block.
@@ -522,7 +533,9 @@ export function validateCompressRange(
       const onlyMatchingResults = extra.every((slot) => {
         if (slot.kind !== "message") return false;
         const message = state.orderedMessages[slot.msgIdx].message;
-        return message.role === "toolResult" && pairing.toolCallToAssistantMsgIdx.has(message.toolCallId);
+        return (
+          message.role === "toolResult" && pairing.toolCallToAssistantMsgIdx.has(message.toolCallId)
+        );
       });
       if (recheck.ok && candidateEndSlot && onlyMatchingResults) {
         finalEndSlotIdx = candidateEndSlotIdx;

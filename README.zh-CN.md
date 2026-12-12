@@ -356,6 +356,8 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 ## 开发
 
+重构前请阅读[代码规范与行数统计口径](./CONTRIBUTING.md)。
+
 ```bash
 npm install
 npm run typecheck

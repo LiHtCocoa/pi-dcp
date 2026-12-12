@@ -14,7 +14,7 @@ export type StandardAgentMessage = Extract<
 export type MessageContentBlock = Exclude<StandardAgentMessage["content"], string>[number];
 
 export function isStandardAgentMessage(
-  message: AgentMessage | null | undefined
+  message: AgentMessage | null | undefined,
 ): message is StandardAgentMessage {
   if (!message || typeof message !== "object") return false;
   const role = (message as { role?: unknown }).role;

@@ -14,7 +14,9 @@ export interface TestBlock {
  * (api/model/usage/stopReason for assistant, isError for toolResult), which is
  * irrelevant to context projection and pruning; fixtures stay minimal on purpose.
  */
-export function msg<R extends "user" | "assistant" | "toolResult">(fields: Record<string, unknown> & { role: R }): Extract<AgentMessage, { role: R }> {
+export function msg<R extends "user" | "assistant" | "toolResult">(
+  fields: Record<string, unknown> & { role: R },
+): Extract<AgentMessage, { role: R }> {
   return { timestamp: 0, ...fields } as unknown as Extract<AgentMessage, { role: R }>;
 }
 
@@ -52,7 +54,7 @@ export function textOf(message: unknown): string {
     .map((block) =>
       block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string"
         ? (block as { text: string }).text
-        : ""
+        : "",
     )
     .join("");
 }
