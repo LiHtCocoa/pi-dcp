@@ -17,13 +17,19 @@ import {
   DcpNudgeTracker,
   evaluateContextPressure,
   evaluateContextThresholds,
+  evaluateNudgePressure,
   resolveContextLimits,
   resolveContextTokenLimit,
 } from "../src/nudges.ts";
 import { planContextProjection, projectContextMessages } from "../src/projector.ts";
 import { DCP_INLINE_REFERENCE_PROMPT, DCP_SYSTEM_PROMPT, DEFAULT_PRESSURE_PROMPTS, formatPressureNudge } from "../src/prompts.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
+import {
+  DCP_CUSTOM_TYPE,
+  DCP_SCHEMA_VERSION,
+  DCP_USER_ORIGIN_CUSTOM_TYPE,
+  type PiDcpConfig,
+} from "../src/types.ts";
 
 function makeBlockEntry(
   id: string,
@@ -912,7 +918,7 @@ describe("inlineReferences config", () => {
     }
   });
 
-  it("includes the just-in-time ![[self]] hint in pressure nudges only when inlineReferences.enabled is true", () => {
+  it("includes the just-in-time ![[self]] hint in pressure nudges only when inlineReferences.enabled and codemodeActive", () => {
     const base = {
       triggerKind: "soft" as const,
       rawTokens: 120_000,
@@ -923,6 +929,12 @@ describe("inlineReferences config", () => {
     expect(formatPressureNudge(base)).not.toContain("![[self]]");
     expect(formatPressureNudge({ ...base, inlineReferencesEnabled: false })).not.toContain("![[self]]");
     expect(formatPressureNudge({ ...base, inlineReferencesEnabled: true })).toContain('summary: "![[self]]"');
+    expect(
+      formatPressureNudge({ ...base, inlineReferencesEnabled: true, codemodeActive: false })
+    ).not.toContain("![[self]]");
+    expect(
+      formatPressureNudge({ ...base, inlineReferencesEnabled: true, codemodeActive: true })
+    ).toContain('summary: "![[self]]"');
 
     const messages: AgentMessage[] = [userMsg("x".repeat(8000)), assistantMsg("y".repeat(8000)), userMsg("continue")];
     const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
@@ -932,12 +944,98 @@ describe("inlineReferences config", () => {
     });
     expect(offPlan.pendingNudge?.text).not.toContain("![[self]]");
 
-    const onPlan = planContextProjection(messages, state, {
+    const onConfig: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
       inlineReferences: { enabled: true },
-    }, {
-      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100,
+    };
+    const onPlan = planContextProjection(messages, state, onConfig, {
+      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100, codemodeActive: true,
     });
     expect(onPlan.pendingNudge?.text).toContain('summary: "![[self]]"');
+
+    const noCodemodePlan = planContextProjection(messages, state, onConfig, {
+      contextUsage, nudgeTracker: new DcpNudgeTracker(), createdAt: 100, codemodeActive: false,
+    });
+    expect(noCodemodePlan.pendingNudge?.text).not.toContain("![[self]]");
+  });
+
+  it("loads blockMergeDominancePercent config, validates bounds, and supports per-role overrides", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-dominance-config-"));
+    try {
+      const globalConfigPath = path.join(dir, "global.json");
+      const projectConfigPath = path.join(dir, "project.json");
+      const opts = { globalConfigPath, projectConfigPath };
+
+      expect(DEFAULT_PI_DCP_CONFIG.contextLimits.blockMergeDominancePercent).toBe(50);
+
+      fs.writeFileSync(
+        globalConfigPath,
+        JSON.stringify({
+          contextLimits: { blockMergeDominancePercent: 65 },
+          modelRoles: { "acme/heavy": "heavy" },
+          roles: {
+            heavy: {
+              contextLimits: { blockMergeDominancePercent: 35 },
+            },
+          },
+        })
+      );
+      const loaded = loadPiDcpConfigWithWarnings(opts);
+      expect(loaded.config.contextLimits.blockMergeDominancePercent).toBe(65);
+      expect(resolveModelPolicy(loaded.config, "acme/heavy").contextLimits.blockMergeDominancePercent).toBe(35);
+      expect(resolveModelPolicy(loaded.config, "acme/other").contextLimits.blockMergeDominancePercent).toBe(65);
+
+      // Invalid out-of-range values fall back to global/default
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({ contextLimits: { blockMergeDominancePercent: 150 } })
+      );
+      expect(loadPiDcpConfigWithWarnings(opts).config.contextLimits.blockMergeDominancePercent).toBe(65);
+      fs.writeFileSync(
+        projectConfigPath,
+        JSON.stringify({ contextLimits: { blockMergeDominancePercent: 0 } })
+      );
+      expect(loadPiDcpConfigWithWarnings(opts).config.contextLimits.blockMergeDominancePercent).toBe(65);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reset assistantSteps on extension-injected user messages", () => {
+    const entries: SessionEntry[] = [
+      makeMsgEntry("e1", userMsg("human prompt")),
+      makeMsgEntry("e2", assistantMsg("step 1")),
+      makeMsgEntry("e3", assistantMsg("step 2")),
+      // Extension-injected user message between assistant steps
+      makeMsgEntry("e4", userMsg("[background task notification]")),
+      {
+        type: "custom",
+        id: "uo1",
+        parentId: "e4",
+        timestamp: "2026-12-01T10:02:00.000Z",
+        customType: DCP_USER_ORIGIN_CUSTOM_TYPE,
+        data: { version: DCP_SCHEMA_VERSION, entryId: "e4", origin: "extension" },
+      } as SessionEntry,
+      makeMsgEntry("e5", assistantMsg("step 3")),
+    ];
+    const state = buildRuntimeStateFromBranch(entries, "e5");
+    const evalRes = evaluateNudgePressure(
+      state,
+      DEFAULT_PI_DCP_CONFIG,
+      new DcpNudgeTracker(),
+      { tokens: 50_000, contextWindow: 200_000, percent: 25 }
+    );
+    // All 3 assistant steps count since e1 (e4 is extension-injected, not human)
+    expect(evalRes.assistantSteps).toBe(3);
+
+    // Without the extension marker, e4 resets assistantSteps to 1
+    const plainState = buildRuntimeStateFromBranch(entries.filter((e) => e.id !== "uo1"), "e5");
+    const plainEval = evaluateNudgePressure(
+      plainState,
+      DEFAULT_PI_DCP_CONFIG,
+      new DcpNudgeTracker(),
+      { tokens: 50_000, contextWindow: 200_000, percent: 25 }
+    );
+    expect(plainEval.assistantSteps).toBe(1);
   });
 });

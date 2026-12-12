@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { isHumanUserMessage } from "./tree-store.ts";
 import { BASE_PROTECTED_TOOLS } from "./config.ts";
 import { createNudgeEvent, evaluateNudgePressure, type DcpNudgeTracker, type NudgePressure } from "./nudges.ts";
 import { stripAssistantMessageEcho } from "./strip.ts";
@@ -32,6 +33,8 @@ export interface ProjectContextOptions {
   modelKey?: string;
   nudgeTracker?: DcpNudgeTracker;
   requiresAssistantAfterToolResult?: boolean;
+  /** Whether the `codemode` tool is currently active in the session (gates codemode-only tips). */
+  codemodeActive?: boolean;
   /** Clock input supplied by the caller only for a new durable event. */
   createdAt?: number;
 }
@@ -189,6 +192,7 @@ function extractWritePath(args: Record<string, unknown> | undefined): string | n
  */
 function applyPassivePruning(
   items: TaggedMessage[],
+  state: DcpRuntimeState,
   config: PiDcpConfig["passivePruning"]
 ): TaggedMessage[] {
   if (!config.enabled) return items;
@@ -198,11 +202,11 @@ function applyPassivePruning(
     ...(config.protectedTools ?? []),
   ]);
 
-  // Assign turn index to each item (incremented on each user message)
+  // Assign turn index to each item (extension notifications do not age protected turns)
   const turnIndices: number[] = [];
   let currentTurn = 0;
   for (const item of items) {
-    if (item.kind === "active_message" && item.message.role === "user") {
+    if (item.kind === "active_message" && isHumanUserMessage(state, state.orderedMessages[item.msgIdx])) {
       currentTurn++;
     }
     turnIndices.push(currentTurn);
@@ -634,7 +638,7 @@ export function planContextProjection(
   }
 
   // Stage 2: Optional stateless passive pruning (only on active uncompressed messages)
-  const stage2 = applyPassivePruning(normalized, config.passivePruning);
+  const stage2 = applyPassivePruning(normalized, state, config.passivePruning);
   if (visibleBlocks) {
     for (const item of stage2) {
       if (item.kind !== "active_message" || item.message.role === "user") continue;
@@ -681,7 +685,11 @@ export function planContextProjection(
   const { contextUsage, nudgeTracker, modelKey, createdAt } = options;
   const tail = stage3.at(-1);
   const projection = visibleBlocks ? { messages, visibleBlocks } : { messages };
-  if (!contextUsage || !nudgeTracker || tail?.kind !== "active_message") return projection;
+  // Pi still measures the pre-fold prompt until a later assistant reports usage.
+  // Keep replaying anchored reminders, but neither plan a new one nor advance the watermark.
+  if (state.awaitingPostCompressionUsage || !contextUsage || !nudgeTracker || tail?.kind !== "active_message") {
+    return projection;
+  }
   const pressure = evaluateNudgePressure(state, config, nudgeTracker, contextUsage, modelKey);
   if (
     createdAt === undefined || state.nudgesByAfterEntryId.has(tail.entryId) ||
@@ -692,7 +700,16 @@ export function planContextProjection(
 
   const strategy = options.requiresAssistantAfterToolResult && tail.message.role === "toolResult"
     ? "tail-append" : "user-event";
-  const pendingNudge = createNudgeEvent(tail.entryId, strategy, state, config, pressure, createdAt, modelKey);
+  const pendingNudge = createNudgeEvent(
+    tail.entryId,
+    strategy,
+    state,
+    config,
+    pressure,
+    createdAt,
+    modelKey,
+    options.codemodeActive
+  );
   return { ...projection, pressure, pendingNudge };
 }
 

@@ -5,7 +5,7 @@ import { assistantMsg, blocksOf, msg, textOf, userMsg } from "./helpers.ts";
 import { DEFAULT_PI_DCP_CONFIG } from "../src/config.ts";
 import { planContextProjection, projectContextMessages } from "../src/projector.ts";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type PiDcpConfig } from "../src/types.ts";
+import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, DCP_USER_ORIGIN_CUSTOM_TYPE, type PiDcpConfig } from "../src/types.ts";
 
 function makeMsgEntry(id: string, message: AgentMessage): SessionEntry {
   return {
@@ -283,5 +283,13 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     expect(visible.visibleBlocks?.get("m2")?.text).toContain("[DCP superseded: file later overwritten]");
     expect(visible.visibleBlocks?.get("m2")?.text).not.toContain(bigFailedInput);
     expect(visible.visibleBlocks?.get("m14")?.text).toBe("latest read content");
+
+    // A synthetic fifth user message must not age the failed call by another turn.
+    const injected = buildRuntimeStateFromBranch([...entries, {
+      type: "custom", id: "origin", parentId: "e15", timestamp: "2026-12-01T10:00:00.000Z",
+      customType: DCP_USER_ORIGIN_CUSTOM_TYPE, data: { version: 1, origin: "extension", entryId: "e12" },
+    }]);
+    const preserved = projectContextMessages(msgs, injected, config);
+    expect(blocksOf(preserved[1])[2].arguments?.command).toBe(bigFailedInput);
   });
 });

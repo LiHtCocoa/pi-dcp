@@ -12,7 +12,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import piDcpExtension from "../src/index.ts";
-import type { SessionReader } from "../src/types.ts";
+import { DCP_USER_ORIGIN_CUSTOM_TYPE, type SessionReader } from "../src/types.ts";
 
 type AnyRecord = Record<string, unknown>;
 
@@ -35,6 +35,8 @@ class MockPiRuntime {
   private listeners = new Map<string, Array<(event: AnyRecord, ctx: ExtensionContext) => unknown>>();
   private nextId = 1;
   public statusText: string | undefined;
+  public activeTools: string[] | undefined;
+  public contextUsage: { tokens: number; contextWindow: number; percent: number } | undefined;
 
   public readonly api: ExtensionAPI;
   public readonly sessionManager: SessionReader;
@@ -75,10 +77,12 @@ class MockPiRuntime {
         },
       },
       sessionManager: this.sessionManager,
+      getContextUsage: () => this.contextUsage,
     } as unknown as ExtensionContext;
 
     // SAFETY: only the registration surface the extensions under test use is implemented.
     this.api = {
+      getActiveTools: () => (this.activeTools ? [...this.activeTools] : ["read", "bash", "compress"]),
       registerCommand: (name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
         this.commands.set(name, options);
       },
@@ -135,6 +139,24 @@ class MockPiRuntime {
   async emitSessionStart(): Promise<void> {
     for (const h of this.listeners.get("session_start") ?? []) {
       await h({ reason: "startup" }, this.ctx);
+    }
+  }
+
+  async emitInput(text: string, source: "interactive" | "rpc" | "extension"): Promise<void> {
+    for (const h of this.listeners.get("input") ?? []) {
+      await h({ type: "input", text, source }, this.ctx);
+    }
+  }
+
+  async emitMessageEnd(message: AgentMessage): Promise<void> {
+    for (const h of this.listeners.get("message_end") ?? []) {
+      await h({ type: "message_end", message }, this.ctx);
+    }
+  }
+
+  async emitTurnStart(): Promise<void> {
+    for (const h of this.listeners.get("turn_start") ?? []) {
+      await h({ type: "turn_start" }, this.ctx);
     }
   }
 
@@ -688,6 +710,157 @@ describe.skipIf(!hasSibling)("end-to-end integration: pi-session-search + pi-dcp
       });
       expect(cNewBranch.isError).toBeFalsy();
       expect(cNewBranch.content[0].text).toContain("new block #b1");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("standalone: compression UX", () => {
+  it("does not write extension origin entries when disabled", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-disabled-"));
+    try {
+      fs.mkdirSync(path.join(dir, ".pi"));
+      fs.writeFileSync(path.join(dir, ".pi", "pi-dcp.json"), JSON.stringify({ enabled: false }));
+      const runtime = new MockPiRuntime(dir);
+      piDcpExtension(runtime.api);
+      await runtime.emitSessionStart();
+      const message: AgentMessage = { role: "user", content: "Injected", timestamp: 42 };
+      await runtime.emitInput("Injected", "extension");
+      await runtime.emitMessageEnd(message);
+      const entry = runtime.appendMessage(message);
+      await runtime.emitTurnStart();
+      await runtime.runContextHook();
+      expect(runtime.sessionManager.getBranch()).toEqual([entry]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks extension user origin across Pi hook order, auto-closes endId with ![[self]], and gates ![[self]] hint by active tools", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-e2e-ux-"));
+    try {
+      fs.mkdirSync(path.join(tmpDir, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, ".pi", "pi-dcp.json"),
+        JSON.stringify({
+          inlineReferences: { enabled: true },
+          contextLimits: { minContextLimit: 50_000, maxContextLimit: 100_000, minCompressibleTokens: 10 },
+        })
+      );
+
+      const runtime = new MockPiRuntime(tmpDir);
+      piDcpExtension(runtime.api);
+      await runtime.emitSessionStart();
+
+      // 1. Real human interactive message (input -> message_end -> appendMessage, exact Pi order)
+      const humanMsg = {
+        role: "user",
+        content: [{ type: "text", text: "Human task: inspect files " + "a".repeat(400) }],
+        timestamp: 1001,
+      } as unknown as AgentMessage;
+      // A consumed extension input with identical text must not steal a later human message.
+      await runtime.emitInput("Human task: inspect files " + "a".repeat(400), "extension");
+      await runtime.emitInput("Human task: inspect files " + "a".repeat(400), "interactive");
+      await runtime.emitMessageEnd(humanMsg);
+      runtime.appendMessage(humanMsg);
+      await runtime.emitTurnStart();
+
+      // 2. Assistant toolCall + toolResult pair (m2 -> m3)
+      runtime.appendMessage({
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc_read_1", name: "read", arguments: { path: "foo.ts" } }],
+        timestamp: 1002,
+      } as unknown as AgentMessage);
+      runtime.appendMessage({
+        role: "toolResult",
+        toolCallId: "tc_read_1",
+        toolName: "read",
+        content: [{ type: "text", text: "export const x = 1; " + "b".repeat(400) }],
+        isError: false,
+        timestamp: 1003,
+      } as unknown as AgentMessage);
+
+      // 3. Extension-injected user message (sendUserMessage -> source: "extension")
+      const extText = "[subagent finished] status ok";
+      const extMsg = {
+        role: "user",
+        content: [{ type: "text", text: extText }],
+        timestamp: 1004,
+      } as unknown as AgentMessage;
+      await runtime.emitInput(extText, "extension");
+      await runtime.emitMessageEnd(extMsg);
+      const extEntry = runtime.appendMessage(extMsg);
+      await runtime.emitTurnStart();
+
+      // Only the extension message gets a pi-dcp:user-origin custom entry
+      const originEntries = runtime.sessionManager
+        .getBranch()
+        .filter((e) => e.type === "custom" && e.customType === DCP_USER_ORIGIN_CUSTOM_TYPE);
+      expect(originEntries).toHaveLength(1);
+      expect((originEntries[0] as Extract<SessionEntry, { type: "custom" }>).data).toMatchObject({
+        entryId: extEntry.id,
+        origin: "extension",
+      });
+
+      // 4. Context hook without codemode active -> pressure nudge omits ![[self]] tip and hides ext user from User messages
+      runtime.activeTools = ["read", "bash", "compress"];
+      runtime.contextUsage = { tokens: 70_000, contextWindow: 200_000, percent: 35 };
+      const ctxNoCodemode = await runtime.runContextHook();
+      const lastNoCodemode = ctxNoCodemode[ctxNoCodemode.length - 1] as { content: Array<{ text?: string }> };
+      const nudgeNoCodemode = lastNoCodemode.content.map((p) => p.text ?? "").join("");
+      expect(nudgeNoCodemode).toContain("<dcp-system-reminder>");
+      expect(nudgeNoCodemode).not.toContain("![[self]]");
+      expect(nudgeNoCodemode).toContain("- User messages: m1\n");
+      expect(nudgeNoCodemode).not.toContain("latest: m4");
+
+      // 5. Next turn WITH codemode active -> ceiling nudge fires and includes ![[self]] tip
+      runtime.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "continuing analysis" }],
+        timestamp: 1005,
+      } as unknown as AgentMessage);
+      runtime.activeTools = ["codemode", "compress"];
+      runtime.contextUsage = { tokens: 120_000, contextWindow: 200_000, percent: 60 };
+      const ctxWithCodemode = await runtime.runContextHook();
+      const lastWithCodemode = ctxWithCodemode[ctxWithCodemode.length - 1] as { content: Array<{ text?: string }> };
+      const nudgeWithCodemode = lastWithCodemode.content.map((p) => p.text ?? "").join("");
+      expect(nudgeWithCodemode).toContain("<dcp-system-reminder>");
+      expect(nudgeWithCodemode).toContain("Context budget exceeded: 120.0k / 100.0k tokens");
+      expect(nudgeWithCodemode).toContain('summary: "![[self]]"');
+
+      // 6. Real compress call splits toolCall (m2) from toolResult (m3) while also using ![[self]] (async path!)
+      const autoRes = await runtime.callTool(
+        "compress",
+        {
+          startId: "m1",
+          endId: "m2",
+          title: "Initial read",
+          summary: "![[self]]",
+        },
+        "tc_auto_self",
+        {
+          assistantBlocks: [
+            { type: "text", text: "Read foo.ts and confirmed export x = 1." },
+            {
+              type: "toolCall",
+              id: "tc_auto_self",
+              name: "compress",
+              arguments: { startId: "m1", endId: "m2", title: "Initial read", summary: "![[self]]" },
+            },
+          ],
+        }
+      );
+      expect(autoRes.isError).toBeFalsy();
+      expect(autoRes.content[0].text).toContain("Compressed (m1..m3) -> new block #b1");
+      expect(autoRes.content[0].text).toContain(
+        "Note: Auto-expanded endId m2 -> m3 to include matching toolResult(s) (m3) and keep toolCall/toolResult pairs atomic."
+      );
+      expect(autoRes.details?.autoExpandedEnd).toEqual({
+        requestedEndAlias: "m2",
+        actualEndAlias: "m3",
+        includedAliases: ["m3"],
+      });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

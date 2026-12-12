@@ -37,6 +37,7 @@ export const DEFAULT_PI_DCP_CONFIG: PiDcpConfig = {
     nudgeStepTokens: 25_000,
     minCompressibleTokens: 1_000,
     iterationNudgeThreshold: 12,
+    blockMergeDominancePercent: 50,
     nudgeForce: "soft",
     summaryBuffer: true,
   },
@@ -228,6 +229,12 @@ function mergeRoles(base: Record<string, DcpRolePolicy>, value: unknown, warning
         incoming.iterationNudgeThreshold >= 1) {
       limits.iterationNudgeThreshold = Math.floor(incoming.iterationNudgeThreshold);
     }
+    if (typeof incoming.blockMergeDominancePercent === "number" &&
+        Number.isFinite(incoming.blockMergeDominancePercent) &&
+        incoming.blockMergeDominancePercent > 0 &&
+        incoming.blockMergeDominancePercent <= 100) {
+      limits.blockMergeDominancePercent = incoming.blockMergeDominancePercent;
+    }
     result[name] = {
       contextLimits: limits,
       prompts: {
@@ -275,6 +282,7 @@ export function resolveModelPolicy(config: PiDcpConfig, modelKey?: string): PiDc
       enabled: role.contextLimits?.enabled ?? config.contextLimits.enabled,
       nudgeForce: role.contextLimits?.nudgeForce ?? config.contextLimits.nudgeForce,
       iterationNudgeThreshold: role.contextLimits?.iterationNudgeThreshold ?? config.contextLimits.iterationNudgeThreshold,
+      blockMergeDominancePercent: role.contextLimits?.blockMergeDominancePercent ?? config.contextLimits.blockMergeDominancePercent,
       modelMinLimits: min === undefined ? config.contextLimits.modelMinLimits : {
         ...config.contextLimits.modelMinLimits, [modelKey]: min,
       },
@@ -365,6 +373,10 @@ function mergeConfigLayer(
         cl.iterationNudgeThreshold,
         base.contextLimits.iterationNudgeThreshold,
         1
+      ),
+      blockMergeDominancePercent: asPercent(
+        cl.blockMergeDominancePercent,
+        base.contextLimits.blockMergeDominancePercent
       ),
       nudgeForce: asNudgeForce(cl.nudgeForce, base.contextLimits.nudgeForce),
       summaryBuffer: asBool(cl.summaryBuffer, base.contextLimits.summaryBuffer),

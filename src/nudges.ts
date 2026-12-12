@@ -1,11 +1,13 @@
 import { resolveModelPolicy } from "./config.ts";
 import {
   computeIdSpaceMetrics,
+  estimateBlockSummaryChars,
   renderIdSpaceSnapshot,
   type IdSpaceMetrics,
 } from "./id-space.ts";
 import { formatPressureNudge, type PressureLevel, type PressureTriggerKind } from "./prompts.ts";
 import { estimateTokensFromChars } from "./tokens.ts";
+import { isHumanUserMessage } from "./tree-store.ts";
 import type {
   ContextLimitValue,
   DcpContextUsage,
@@ -108,7 +110,7 @@ export function estimateActiveSummaryTokens(state: DcpRuntimeState): number {
     if (slot.kind !== "block") continue;
     const block = state.blocksById.get(slot.blockId);
     if (!block) continue;
-    chars += block.title.length + block.summary.length + 64;
+    chars += estimateBlockSummaryChars(block);
   }
   return estimateTokensFromChars(chars);
 }
@@ -318,7 +320,7 @@ export function evaluateContextPressure(
   // any nudge would be busywork, even past the critical threshold.
   const hasYield =
     metrics.compressibleActiveTokens >= limits.minCompressibleTokens ||
-    metrics.topBlockCount >= 2;
+    metrics.safeTopBlockCount >= 2;
   if (!hasYield) {
     return { ...resolved, gatedByLowYield: true };
   }
@@ -372,9 +374,9 @@ export function evaluateNudgePressure(
 ): NudgePressure {
   let assistantSteps = 0;
   for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
-    const { role } = state.orderedMessages[i];
-    if (role === "user") break;
-    if (role === "assistant") assistantSteps++;
+    const node = state.orderedMessages[i];
+    if (isHumanUserMessage(state, node)) break;
+    if (node.role === "assistant") assistantSteps++;
   }
   const policy = resolveModelPolicy(config, modelKey);
   const evaluation = evaluateContextPressure(policy.contextLimits, state, usage, tracker, assistantSteps, modelKey);
@@ -388,10 +390,12 @@ export function createNudgeEvent(
   config: PiDcpConfig,
   { evaluation, assistantSteps }: NudgePressure,
   createdAt: number,
-  modelKey?: string
+  modelKey?: string,
+  codemodeActive?: boolean
 ): DcpNudgeEventV1 | undefined {
   const { triggerKind, rawTokens, resolvedMin, resolvedMax, contextWindow, usagePercent, metrics } = evaluation;
   if (triggerKind === "none") return undefined;
+  const policy = resolveModelPolicy(config, modelKey);
   const requestKey = `context-pressure:${afterEntryId}`;
   return {
     version: 1,
@@ -417,11 +421,14 @@ export function createNudgeEvent(
       softTarget: resolvedMin ?? 0,
       ceiling: resolvedMax ?? contextWindow,
       assistantSteps,
-      pressure: resolveModelPolicy(config, modelKey).prompts.pressure,
+      pressure: policy.prompts.pressure,
       inlineReferencesEnabled: config.inlineReferences.enabled,
+      codemodeActive,
       idSpaceSnapshot: renderIdSpaceSnapshot(state, {
         includePriority: true,
         heading: "--- Current ID Space ---",
+        blockMergeDominancePercent: policy.contextLimits.blockMergeDominancePercent,
+        minCompressibleTokens: policy.contextLimits.minCompressibleTokens,
       }),
     }),
   };

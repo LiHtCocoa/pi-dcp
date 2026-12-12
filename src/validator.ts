@@ -5,6 +5,18 @@ export interface ValidationOptions {
   currentToolCallId?: string;
   /** Optional precomputed active turn start slot index */
   activeTurnStartSlotIdx?: number;
+  /**
+   * When true, automatically expand `endId` forward (strictly within the safe prefix)
+   * if `endId` splits a `toolCall` from its matching `toolResult`(s). Backward splits at
+   * `startId` or expansions crossing into the active turn are still rejected.
+   */
+  autoCloseToolPairs?: boolean;
+}
+
+export interface AutoExpandedEndInfo {
+  requestedEndAlias: string;
+  actualEndAlias: string;
+  includedAliases: string[];
 }
 
 export interface ValidationSuccess {
@@ -18,6 +30,7 @@ export interface ValidationSuccess {
   coveredEntryIds: string[];
   maxChildDepth: number;
   estimatedOriginalChars: number;
+  autoExpandedEnd?: AutoExpandedEndInfo;
 }
 
 export interface ValidationFailure {
@@ -285,6 +298,8 @@ function checkToolCallPairing(
   ok: false;
   reasons: string[];
   alignedSuggestion?: { startId: string; endId: string; reason: string };
+  alignedStartSlotIdx?: number;
+  alignedEndSlotIdx?: number;
 } {
   const coveredList = collectRangeMsgIndices(state, startSlotIdx, endSlotIdx);
   const coveredSet = new Set<number>(coveredList);
@@ -360,9 +375,9 @@ function checkToolCallPairing(
           }
         }
       } else if (
-      node.message.role === "toolResult" &&
-      typeof node.message.toolCallId === "string"
-    ) {
+        node.message.role === "toolResult" &&
+        typeof node.message.toolCallId === "string"
+      ) {
         const callIdx = pairing.toolCallToAssistantMsgIdx.get(node.message.toolCallId);
         if (callIdx !== undefined && !expandedSet.has(callIdx)) {
           const s = findSlotIndexContainingMsgIdx(state, callIdx);
@@ -397,7 +412,12 @@ function checkToolCallPairing(
     }
   }
 
-  return { ok: false, reasons, alignedSuggestion };
+  return {
+    ok: false,
+    reasons,
+    alignedSuggestion,
+    ...(alignedSuggestion ? { alignedStartSlotIdx: alignedStart, alignedEndSlotIdx: alignedEnd } : {}),
+  };
 }
 
 /**
@@ -467,6 +487,10 @@ export function validateCompressRange(
   }
 
   // Rule 6: ToolCall / ToolResult atomic pairing protection
+  let finalEndSlotIdx = endSlotIdx;
+  let finalEndAlias = endAlias;
+  let autoExpandedEnd: AutoExpandedEndInfo | undefined;
+
   const pairing = buildToolPairingIndex(state);
   const pairCheck = checkToolCallPairing(
     state,
@@ -476,15 +500,52 @@ export function validateCompressRange(
     activeTurnStartSlotIdx
   );
   if (!pairCheck.ok) {
-    return {
-      ok: false,
-      errors: pairCheck.reasons,
-      alignedSuggestion: pairCheck.alignedSuggestion,
-    };
+    const canAutoExpandEnd =
+      options.autoCloseToolPairs === true &&
+      pairCheck.alignedStartSlotIdx === startSlotIdx &&
+      pairCheck.alignedEndSlotIdx !== undefined &&
+      pairCheck.alignedEndSlotIdx > endSlotIdx &&
+      pairCheck.alignedEndSlotIdx < activeTurnStartSlotIdx;
+
+    if (canAutoExpandEnd) {
+      const candidateEndSlotIdx = pairCheck.alignedEndSlotIdx!;
+      const recheck = checkToolCallPairing(
+        state,
+        pairing,
+        startSlotIdx,
+        candidateEndSlotIdx,
+        activeTurnStartSlotIdx
+      );
+      const candidateEndSlot = state.timelineSlots[candidateEndSlotIdx];
+      // Never silently absorb unrelated messages or a previously folded block.
+      const extra = state.timelineSlots.slice(endSlotIdx + 1, candidateEndSlotIdx + 1);
+      const onlyMatchingResults = extra.every((slot) => {
+        if (slot.kind !== "message") return false;
+        const message = state.orderedMessages[slot.msgIdx].message;
+        return message.role === "toolResult" && pairing.toolCallToAssistantMsgIdx.has(message.toolCallId);
+      });
+      if (recheck.ok && candidateEndSlot && onlyMatchingResults) {
+        finalEndSlotIdx = candidateEndSlotIdx;
+        finalEndAlias = candidateEndSlot.alias;
+        autoExpandedEnd = {
+          requestedEndAlias: endAlias,
+          actualEndAlias: finalEndAlias,
+          includedAliases: extra.map((s) => s.alias),
+        };
+      }
+    }
+
+    if (!autoExpandedEnd) {
+      return {
+        ok: false,
+        errors: pairCheck.reasons,
+        alignedSuggestion: pairCheck.alignedSuggestion,
+      };
+    }
   }
 
-  const slots = state.timelineSlots.slice(startSlotIdx, endSlotIdx + 1);
-  const coveredMsgIndices = collectRangeMsgIndices(state, startSlotIdx, endSlotIdx);
+  const slots = state.timelineSlots.slice(startSlotIdx, finalEndSlotIdx + 1);
+  const coveredMsgIndices = collectRangeMsgIndices(state, startSlotIdx, finalEndSlotIdx);
   const coveredEntryIds = coveredMsgIndices.map((idx) => state.orderedMessages[idx].entryId);
 
   let maxChildDepth = -1;
@@ -505,13 +566,14 @@ export function validateCompressRange(
   return {
     ok: true,
     startAlias,
-    endAlias,
+    endAlias: finalEndAlias,
     startSlotIdx,
-    endSlotIdx,
+    endSlotIdx: finalEndSlotIdx,
     slots,
     coveredMsgIndices,
     coveredEntryIds,
     maxChildDepth,
     estimatedOriginalChars,
+    ...(autoExpandedEnd ? { autoExpandedEnd } : {}),
   };
 }

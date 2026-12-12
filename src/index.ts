@@ -5,6 +5,7 @@ import {
   isDcpEnabledForModel,
   loadPiDcpConfig,
   loadPiDcpConfigWithWarnings,
+  resolveModelPolicy,
 } from "./config.ts";
 import {
   formatCompressErrorResponse,
@@ -26,9 +27,11 @@ import {
   DCP_CUSTOM_TYPE,
   DCP_NUDGE_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
+  DCP_USER_ORIGIN_CUSTOM_TYPE,
   type DcpBlockRecord,
   type DcpChildRef,
   type DcpRuntimeState,
+  type DcpUserOriginRecord,
   type PiDcpConfig,
   type VisibleContextBlock,
   type TimelineSlot,
@@ -155,6 +158,23 @@ function getModelKey(ctx: ExtensionContext): string | undefined {
   return provider && id ? `${provider}/${id}` : undefined;
 }
 
+function extractUserMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const part of content) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "text" &&
+      typeof (part as { text?: unknown }).text === "string"
+    ) {
+      parts.push((part as { text: string }).text);
+    }
+  }
+  return parts.join("\n");
+}
+
 export default function piDcpExtension(pi: ExtensionAPI): void {
   // Only host-issued edges, never script arguments or slash-delimited ID guesses.
   const transcriptCalls = new Map<string, string>();
@@ -172,7 +192,89 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   let visibleSnapshot: VisibleSnapshot | undefined;
   let branchEpoch = 0;
   const clearSnapshot = () => { visibleSnapshot = undefined; branchEpoch++; };
+  const pendingExtensionInputs: Array<{ text: string }> = [];
+  const pendingExtensionUserMessages: Array<{ timestamp: number; text: string }> = [];
+  const clearPendingExtensionUsers = () => {
+    pendingExtensionInputs.length = 0;
+    pendingExtensionUserMessages.length = 0;
+  };
+  const flushPendingExtensionUserMarks = (ctx: ExtensionContext): void => {
+    if (!isEnabledForCtx(ctx)) {
+      clearPendingExtensionUsers();
+      return;
+    }
+    if (pendingExtensionUserMessages.length === 0 || typeof pi.appendEntry !== "function") {
+      return;
+    }
+    const branch = ctx.sessionManager.getBranch();
+    const alreadyMarked = new Set<string>();
+    for (const entry of branch) {
+      if (entry.type === "custom" && entry.customType === DCP_USER_ORIGIN_CUSTOM_TYPE) {
+        const data = entry.data as Partial<DcpUserOriginRecord> | undefined;
+        if (typeof data?.entryId === "string" && data.entryId.length > 0) {
+          alreadyMarked.add(data.entryId);
+        }
+      }
+    }
+
+    let didAppend = false;
+    for (let i = pendingExtensionUserMessages.length - 1; i >= 0; i--) {
+      const pending = pendingExtensionUserMessages[i];
+      let matchedEntryId: string | undefined;
+      for (let j = branch.length - 1; j >= 0; j--) {
+        const entry = branch[j];
+        if (entry.type !== "message" || alreadyMarked.has(entry.id)) continue;
+        const msg = entry.message as { role?: string; timestamp?: number; content?: unknown };
+        if (
+          msg.role === "user" &&
+          msg.timestamp === pending.timestamp &&
+          extractUserMessageText(msg.content) === pending.text
+        ) {
+          matchedEntryId = entry.id;
+          break;
+        }
+      }
+      if (matchedEntryId) {
+        pendingExtensionUserMessages.splice(i, 1);
+        alreadyMarked.add(matchedEntryId);
+        const originRecord: DcpUserOriginRecord = {
+          version: DCP_SCHEMA_VERSION,
+          entryId: matchedEntryId,
+          origin: "extension",
+        };
+        try {
+          pi.appendEntry(DCP_USER_ORIGIN_CUSTOM_TYPE, originRecord);
+          didAppend = true;
+        } catch {
+          // Non-fatal: fallback treats the entry as a standard user message.
+        }
+      }
+    }
+    if (didAppend) {
+      stateCache.invalidate();
+    }
+  };
+  pi.on("turn_start", (_event, ctx) => {
+    flushPendingExtensionUserMarks(ctx);
+  });
   pi.on("turn_end", () => { visibleSnapshot = undefined; });
+  pi.on("agent_end", (_event, ctx) => {
+    flushPendingExtensionUserMarks(ctx);
+  });
+  pi.on("input", (event, ctx) => {
+    if (!isEnabledForCtx(ctx)) return;
+    if (event.source === "extension") {
+      pendingExtensionInputs.push({ text: event.text });
+      if (pendingExtensionInputs.length > 64) pendingExtensionInputs.shift();
+    } else {
+      // An earlier extension input may have been handled by another hook. On
+      // identical text, prefer not to misclassify an explicit human/RPC input.
+      for (let i = pendingExtensionInputs.length - 1; i >= 0; i--) {
+        if (pendingExtensionInputs[i].text === event.text) pendingExtensionInputs.splice(i, 1);
+      }
+    }
+    return undefined;
+  });
 
   const rebuildAndRefresh = (ctx: ExtensionContext): DcpRuntimeState => {
     stateCache.invalidate();
@@ -191,7 +293,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
       if (!ctx.hasUI) return;
       const { buildBrowserSnapshot, showDcpBrowser } = await import("./browser.ts");
       const state = stateCache.getOrRebuild(ctx.sessionManager);
-      await showDcpBrowser(ctx, buildBrowserSnapshot(state, isEnabledForCtx(ctx)));
+      const { contextLimits } = resolveModelPolicy(config, getModelKey(ctx));
+      await showDcpBrowser(ctx, buildBrowserSnapshot(state, isEnabledForCtx(ctx), contextLimits));
     },
   });
 
@@ -203,6 +306,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     });
     config = loaded.config;
     clearSnapshot();
+    clearPendingExtensionUsers();
     lastModelKey = getModelKey(ctx);
     nudgeTracker.clear();
 
@@ -222,6 +326,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   pi.on("session_tree", async (_event, ctx) => {
     // Switching branch invalidates the previous branch's incremental watermark
     clearSnapshot();
+    clearPendingExtensionUsers();
     nudgeTracker.clear();
     rebuildAndRefresh(ctx);
   });
@@ -230,6 +335,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async (_event, ctx) => {
     stateCache.invalidate();
     clearSnapshot();
+    clearPendingExtensionUsers();
     nudgeTracker.clear();
     if (ctx.hasUI) {
       ctx.ui.setStatus("pi-dcp", undefined);
@@ -248,7 +354,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
     if (shouldInject) {
       sections.dcp = config.inlineReferences.enabled
-        ? DCP_SYSTEM_PROMPT + "\n\n" + DCP_INLINE_REFERENCE_PROMPT
+        ? `${DCP_SYSTEM_PROMPT}\n\n${DCP_INLINE_REFERENCE_PROMPT}`
         : DCP_SYSTEM_PROMPT;
     } else {
       delete sections.dcp;
@@ -256,9 +362,25 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     return undefined;
   });
 
-  // Lifecycle 5: message_end — strip echoed @mN@ markers and reminder tags from assistant output
+  // Lifecycle 5: message_end — record extension user-message origin and strip assistant echo
   pi.on("message_end", async (event, ctx) => {
     if (!isEnabledForCtx(ctx)) return undefined;
+    if (event.message.role === "user" && pendingExtensionInputs.length > 0) {
+      const text = extractUserMessageText(event.message.content);
+      const idx = pendingExtensionInputs.findIndex((item) => item.text === text);
+      if (idx >= 0) {
+        pendingExtensionInputs.splice(idx, 1);
+        pendingExtensionUserMessages.push({
+          timestamp: event.message.timestamp,
+          text,
+        });
+        if (pendingExtensionUserMessages.length > 64) {
+          pendingExtensionUserMessages.shift();
+        }
+      }
+      return undefined;
+    }
+
     if (event.message.role !== "assistant") return undefined;
 
     const stripped = stripAssistantMessageEcho(event.message);
@@ -272,6 +394,7 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   pi.on("context_with_system", (event, ctx) => {
     // Never reuse a prior request's snapshot if projection fails or DCP is disabled.
     visibleSnapshot = undefined;
+    flushPendingExtensionUserMarks(ctx);
     const modelKey = getModelKey(ctx);
     if (modelKey !== lastModelKey) {
       nudgeTracker.clear();
@@ -285,11 +408,14 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     // in the active branch for the session lifetime; only require an appendEntry sink.
     const canAppend = typeof pi.appendEntry === "function";
     const compat = ctx.model?.compat;
+    const activeTools = pi.getActiveTools?.();
+    const codemodeActive = activeTools ? activeTools.includes("codemode") : undefined;
     const plan = planContextProjection(event.messages, state, config, {
       contextUsage: usage,
       modelKey,
       nudgeTracker,
       createdAt: canAppend ? Date.now() : undefined,
+      codemodeActive,
       requiresAssistantAfterToolResult:
         compat && "requiresAssistantAfterToolResult" in compat && compat.requiresAssistantAfterToolResult === true,
     });
@@ -357,19 +483,22 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
     },
     async execute(executionId, params, _signal, _onUpdate, ctx) {
       const toolCallId = transcriptCalls.get(executionId) ?? executionId;
+      flushPendingExtensionUserMarks(ctx);
+      const { contextLimits: idSpaceOptions } = resolveModelPolicy(config, getModelKey(ctx));
       let state = stateCache.getOrRebuild(ctx.sessionManager);
       let activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
 
       let validation = validateCompressRange(state, params.startId, params.endId, {
         currentToolCallId: toolCallId,
         activeTurnStartSlotIdx,
+        autoCloseToolPairs: true,
       });
 
       if (!validation.ok) {
         const errorText = formatCompressErrorResponse(
           state,
           validation.errors,
-          { currentToolCallId: toolCallId, activeTurnStartSlotIdx },
+          { currentToolCallId: toolCallId, activeTurnStartSlotIdx, ...idSpaceOptions },
           validation.alignedSuggestion
         );
         return {
@@ -476,12 +605,14 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
         state = stateCache.getOrRebuild(ctx.sessionManager);
         activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
         validation = validateCompressRange(state, params.startId, params.endId, {
-          currentToolCallId: toolCallId, activeTurnStartSlotIdx,
+          currentToolCallId: toolCallId,
+          activeTurnStartSlotIdx,
+          autoCloseToolPairs: true,
         });
         if (!validation.ok) {
           return {
             content: [{ type: "text", text: formatCompressErrorResponse(state, validation.errors,
-              { currentToolCallId: toolCallId, activeTurnStartSlotIdx }, validation.alignedSuggestion) }],
+              { currentToolCallId: toolCallId, activeTurnStartSlotIdx, ...idSpaceOptions }, validation.alignedSuggestion) }],
             details: { ok: false, errors: validation.errors },
             isError: true,
           };
@@ -527,6 +658,8 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
 
       // Persist branch-bound custom entry (contains only immutable entry.id / blockId)
       pi.appendEntry(DCP_CUSTOM_TYPE, record);
+      // Re-arm even when replacing one top-level block leaves the count unchanged.
+      nudgeTracker.clear();
 
       // Rebuild state immediately to assign the new monotonic bK alias and refresh SSOT
       const nextState = rebuildAndRefresh(ctx);
@@ -539,15 +672,22 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
             hydrated,
             validation.startAlias,
             validation.endAlias,
-            { currentToolCallId: toolCallId, activeTurnStartSlotIdx: nextActiveTurnStartSlotIdx }
+            {
+              currentToolCallId: toolCallId,
+              activeTurnStartSlotIdx: nextActiveTurnStartSlotIdx,
+              ...idSpaceOptions,
+              autoExpandedEnd: validation.autoExpandedEnd,
+            }
           )
         : `[DCP] Compressed (${validation.startAlias}..${validation.endAlias}) -> ${record.blockId}.`;
 
+      const notes = inlineDiagnostics.slice(0, 8).map(({ code, id }) => id ? `${code} (${id})` : code);
+      const more = inlineDiagnostics.length > 8 ? ` (+${inlineDiagnostics.length - 8} more)` : "";
+      const change = marginalSavedChars === undefined ? ""
+        : `\nEstimated visible-body change: ${-marginalSavedChars} chars (negative means smaller).`;
+      const inlineNotes = notes.length ? `\nInline notes: ${notes.join(", ")}${more}` : "";
       return {
-        content: [{ type: "text", text: successText
-          + (inlineDiagnostics.length ? "\nInline notes: " + inlineDiagnostics.slice(0, 8).map(d => d.code + (d.id ? " (" + d.id + ")" : "")).join(", ")
-            + (inlineDiagnostics.length > 8 ? ` (+${inlineDiagnostics.length - 8} more)` : "") : "")
-          + (marginalSavedChars !== undefined ? `\nEstimated visible-body change: ${-marginalSavedChars} chars (negative means smaller).` : "") }],
+        content: [{ type: "text", text: `${successText}${inlineNotes}${change}` }],
         details: {
           ok: true,
           blockId: record.blockId,
@@ -556,8 +696,9 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
           coveredMessageCount: record.coveredMessageCount,
           estimatedSavedChars: record.estimatedSavedChars,
           estimatedSavedTokens: estimateTokensFromChars(record.estimatedSavedChars),
+          ...(validation.autoExpandedEnd ? { autoExpandedEnd: validation.autoExpandedEnd } : {}),
           ...(inlineDiagnostics.length ? { inlineDiagnostics } : {}),
-          ...(marginalSavedChars !== undefined ? { marginalSavedChars } : {}),
+          ...(marginalSavedChars === undefined ? {} : { marginalSavedChars }),
         },
       };
     },

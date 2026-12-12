@@ -1,14 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type DcpBlockRecord } from "../src/types.ts";
+import {
+  DCP_CUSTOM_TYPE,
+  DCP_SCHEMA_VERSION,
+  DCP_USER_ORIGIN_CUSTOM_TYPE,
+  type DcpBlockRecord,
+} from "../src/types.ts";
 import { normalizeAlias, validateCompressRange } from "../src/validator.ts";
 import {
   computeIdSpaceMetrics,
   formatCompactTimeline,
   formatCompressErrorResponse,
+  formatCompressSuccessResponse,
   generateValidPresets,
   renderIdSpaceSnapshot,
+  shouldRecommendBlockMerge,
 } from "../src/id-space.ts";
 
 function makeEntry(id: string, message: Record<string, unknown>): SessionEntry {
@@ -216,7 +223,7 @@ describe("validator & id-space", () => {
 
     const ssot = renderIdSpaceSnapshot(state, opts);
     expect(ssot).toContain("Timeline: [b1] -> [b2] -> [m5..m11]");
-    expect(ssot).toContain("- Latest user message: m9");
+    expect(ssot).toContain("- User messages: m5, m7, m9 (latest: m9)");
 
     const errText = formatCompressErrorResponse(state, ['"m99" does not exist'], opts);
     expect(errText).toContain("--- Valid ID Space (SSOT) ---");
@@ -282,7 +289,243 @@ describe("id-space metrics & char sizing", () => {
     expect(ssot).toContain("Timeline: [b1] -> [m2..m4]");
     // Active line gains a character estimate
     expect(ssot).toMatch(/Active uncompressed ranges: m2\.\.m4 \(3 msgs, ~[0-9.]+k? tokens\)/);
-    expect(ssot).toContain("- Latest user message: m3");
-    expect(ssot).toContain("- Compressible before latest user msg: m2");
+    expect(ssot).toContain("- User messages: m3");
+    expect(ssot).toContain("- Compressible before latest user (m3): m2 (~500 tokens)");
+  });
+
+  it("auto-closes forward toolCall/toolResult splits on endId when autoCloseToolPairs is enabled", () => {
+    const entries: SessionEntry[] = [
+      makeEntry("e1", { role: "user", content: [{ type: "text", text: "task" }] }),
+      makeEntry("e2", {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "tc_1", name: "read", arguments: { path: "a.ts" } },
+          { type: "toolCall", id: "tc_2", name: "read", arguments: { path: "b.ts" } },
+        ],
+      }),
+      makeEntry("e3", {
+        role: "toolResult",
+        toolCallId: "tc_1",
+        toolName: "read",
+        content: [{ type: "text", text: "file a" }],
+      }),
+      makeEntry("e4", {
+        role: "toolResult",
+        toolCallId: "tc_2",
+        toolName: "read",
+        content: [{ type: "text", text: "file b" }],
+      }),
+      makeEntry("e5", { role: "assistant", content: [{ type: "text", text: "done reading" }] }),
+      makeEntry("e6", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+      }),
+    ];
+    const state = buildRuntimeStateFromBranch(entries, "e6");
+    const opts = { currentToolCallId: "tc_cur", autoCloseToolPairs: true };
+
+    // Splitting at m2 (or m3) auto-expands forward to m4 to include both matching toolResults
+    const expanded = validateCompressRange(state, "m1", "m2", opts);
+    expect(expanded.ok).toBe(true);
+    if (expanded.ok) {
+      expect(expanded.startAlias).toBe("m1");
+      expect(expanded.endAlias).toBe("m4");
+      expect(expanded.coveredEntryIds).toEqual(["e1", "e2", "e3", "e4"]);
+      expect(expanded.autoExpandedEnd).toEqual({
+        requestedEndAlias: "m2",
+        actualEndAlias: "m4",
+        includedAliases: ["m3", "m4"],
+      });
+
+      const hydrated = {
+        version: DCP_SCHEMA_VERSION,
+        entryId: "cb_auto",
+        blockId: "blk_auto",
+        alias: "b1",
+        title: "Read files",
+        summary: "Read a.ts and b.ts",
+        priority: 3,
+        depth: 0,
+        children: expanded.slots.map((s) =>
+          s.kind === "message" ? { kind: "message" as const, id: s.entryId } : { kind: "block" as const, id: s.blockId }
+        ),
+        coveredMessageCount: 4,
+        estimatedSavedChars: 100,
+        createdAt: 1000,
+        coveredEntryIds: expanded.coveredEntryIds,
+        minMsgIndex: 0,
+        maxMsgIndex: 3,
+      };
+      const successMsg = formatCompressSuccessResponse(state, hydrated, expanded.startAlias, expanded.endAlias, {
+        currentToolCallId: "tc_cur",
+        autoExpandedEnd: expanded.autoExpandedEnd,
+      });
+      expect(successMsg).toContain(
+        "Note: Auto-expanded endId m2 -> m4 to include matching toolResult(s) (m3, m4) and keep toolCall/toolResult pairs atomic."
+      );
+    }
+
+    expect(validateCompressRange(state, "m1", "m3", opts)).toMatchObject({ ok: true, endAlias: "m4" });
+    const interrupted = buildRuntimeStateFromBranch([
+      ...entries.slice(0, 3), makeEntry("stop", { role: "user", content: "do not fold" }), ...entries.slice(3),
+    ]);
+    expect(validateCompressRange(interrupted, "m1", "m2", opts).ok).toBe(false);
+
+    // Backward split on startId is NEVER auto-expanded
+    const backward = validateCompressRange(state, "m3", "m5", opts);
+    expect(backward.ok).toBe(false);
+    if (!backward.ok) {
+      expect(backward.alignedSuggestion?.startId).toBe("m2");
+      expect(backward.alignedSuggestion?.endId).toBe("m5");
+    }
+
+    // Forward split whose toolResult lies inside the active turn is NEVER auto-expanded
+    const activeTurnSplitEntries: SessionEntry[] = [
+      makeEntry("a1", { role: "user", content: [{ type: "text", text: "go" }] }),
+      makeEntry("a2", {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "tc_open", name: "bash", arguments: {} },
+          { type: "toolCall", id: "tc_cur2", name: "compress", arguments: {} },
+        ],
+      }),
+      makeEntry("a3", {
+        role: "toolResult",
+        toolCallId: "tc_open",
+        toolName: "bash",
+        content: [{ type: "text", text: "out" }],
+      }),
+    ];
+    const activeState = buildRuntimeStateFromBranch(activeTurnSplitEntries, "a3");
+    const blocked = validateCompressRange(activeState, "m1", "m2", {
+      currentToolCallId: "tc_cur2",
+      autoCloseToolPairs: true,
+    });
+    expect(blocked.ok).toBe(false);
+  });
+
+  it("applies percentage-based b-block dominance and avoids dragging b1 into active tail suggestions", () => {
+    const entries: SessionEntry[] = [
+      makeEntry("e1", { role: "user", content: [{ type: "text", text: "u1" }] }),
+      makeEntry("e2", { role: "assistant", content: [{ type: "text", text: "a1" }] }),
+      makeEntry("e3", { role: "user", content: [{ type: "text", text: "u2" }] }),
+      makeEntry("e4", { role: "assistant", content: [{ type: "text", text: "a2" }] }),
+      // Large active tail (~4000 tokens across m5..m6)
+      makeEntry("e5", { role: "user", content: [{ type: "text", text: "x".repeat(8_000) }] }),
+      makeEntry("e6", { role: "assistant", content: [{ type: "text", text: "y".repeat(8_000) }] }),
+      makeEntry("e7", { role: "user", content: [{ type: "text", text: "latest" }] }),
+      makeEntry("e8", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+      }),
+      // Two small blocks (~1500 chars each -> ~750 tokens total vs ~4000 active tokens -> ~16% share)
+      makeBlock("cb1", {
+        version: DCP_SCHEMA_VERSION,
+        blockId: "blk_1",
+        title: "Small 1",
+        summary: "s".repeat(1_500),
+        priority: 3,
+        depth: 0,
+        children: [{ kind: "message", id: "e1" }, { kind: "message", id: "e2" }],
+        coveredMessageCount: 2,
+        estimatedSavedChars: 100,
+        createdAt: 1000,
+      }),
+      makeBlock("cb2", {
+        version: DCP_SCHEMA_VERSION,
+        blockId: "blk_2",
+        title: "Small 2",
+        summary: "s".repeat(1_500),
+        priority: 3,
+        depth: 0,
+        children: [{ kind: "message", id: "e3" }, { kind: "message", id: "e4" }],
+        coveredMessageCount: 2,
+        estimatedSavedChars: 100,
+        createdAt: 2000,
+      }),
+    ];
+    const state = buildRuntimeStateFromBranch(entries, "cb2");
+    const metrics = computeIdSpaceMetrics(state, { currentToolCallId: "tc_cur" });
+    expect(metrics.safeTopBlockCount).toBe(2);
+    expect(metrics.blockSharePercent).toBeGreaterThan(10);
+    expect(metrics.blockSharePercent).toBeLessThan(25);
+
+    // At default 50%, blocks do NOT dominate
+    expect(shouldRecommendBlockMerge(metrics, 50)).toBe(false);
+    expect(shouldRecommendBlockMerge({ safeTopBlockCount: 2, blockSharePercent: 50 })).toBe(true);
+    const highFloor = { currentToolCallId: "tc_cur", minCompressibleTokens: 99_000 };
+    expect(renderIdSpaceSnapshot(state, highFloor)).not.toContain("Block merge candidate:");
+    expect(generateValidPresets(state, highFloor).some((p) => p.startId === "b1")).toBe(false);
+    const defaultSsot = renderIdSpaceSnapshot(state, {
+      currentToolCallId: "tc_cur",
+      blockMergeDominancePercent: 50,
+      minCompressibleTokens: 1_000,
+    });
+    expect(defaultSsot).not.toContain("Block merge candidate:");
+    expect(defaultSsot).toContain("- Compressible before latest user (m7): m5..m6");
+    expect(defaultSsot).toContain("- Safe compressible tail: m5..m7");
+    expect(defaultSsot).toContain("tok, p:3): Small 1");
+
+    const defaultPresets = generateValidPresets(state, {
+      currentToolCallId: "tc_cur",
+      blockMergeDominancePercent: 50,
+      minCompressibleTokens: 1_000,
+    });
+    expect(defaultPresets[0]?.startId).toBe("m5");
+    expect(defaultPresets[0]?.endId).toBe("m6");
+
+    // At a 10% custom threshold, blocks DO dominate and surface block merge first
+    expect(shouldRecommendBlockMerge(metrics, 10)).toBe(true);
+    const lowThresholdSsot = renderIdSpaceSnapshot(state, {
+      currentToolCallId: "tc_cur",
+      blockMergeDominancePercent: 10,
+      minCompressibleTokens: 1_000,
+    });
+    expect(lowThresholdSsot).toContain("- Block merge candidate: b1..b2");
+    const lowThresholdPresets = generateValidPresets(state, {
+      currentToolCallId: "tc_cur",
+      blockMergeDominancePercent: 10,
+      minCompressibleTokens: 1_000,
+    });
+    expect(lowThresholdPresets[0]?.startId).toBe("b1");
+    expect(lowThresholdPresets[0]?.endId).toBe("b2");
+
+    // A single block NEVER triggers block merge even if its share is 99%
+    expect(shouldRecommendBlockMerge({ safeTopBlockCount: 1, blockSharePercent: 99 })).toBe(false);
+  });
+
+  it("omits Top-level blocks when empty, annotates multi-run active volumes, and filters extension user messages", () => {
+    const entries: SessionEntry[] = [
+      makeEntry("e1", { role: "user", content: [{ type: "text", text: "human start " + "a".repeat(2_000) }] }),
+      makeEntry("e2", { role: "assistant", content: [{ type: "text", text: "ok" }] }),
+      // Extension-injected user message (should NOT appear as a human User message)
+      makeEntry("e3", { role: "user", content: [{ type: "text", text: "[background job done]" }] }),
+      {
+        type: "custom",
+        id: "uo1",
+        parentId: "e3",
+        timestamp: "2026-12-01T10:01:00.000Z",
+        customType: DCP_USER_ORIGIN_CUSTOM_TYPE,
+        data: { version: DCP_SCHEMA_VERSION, entryId: "e3", origin: "extension" },
+      } as SessionEntry,
+      makeEntry("e4", { role: "assistant", content: [{ type: "text", text: "b".repeat(4_000) }] }),
+      makeEntry("e5", {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "tc_cur", name: "compress", arguments: {} }],
+      }),
+    ];
+    const state = buildRuntimeStateFromBranch(entries, "e5");
+    expect(state.nonHumanUserEntryIds.has("e3")).toBe(true);
+
+    const ssot = renderIdSpaceSnapshot(state, {
+      currentToolCallId: "tc_cur",
+      minCompressibleTokens: 1_000,
+    });
+    expect(ssot).not.toContain("Top-level blocks");
+    // Only m1 is a real human user message (m3 is extension-injected)
+    expect(ssot).toContain("- User messages: m1");
+    expect(ssot).not.toContain("m3 (latest");
+    expect(ssot).toContain("- Safe compressible tail: m1..m4");
+    expect(ssot).toContain("closed at m4)");
   });
 });

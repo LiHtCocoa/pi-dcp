@@ -45,6 +45,8 @@ export interface PressurePromptContext {
   pressure?: PressurePromptPolicy;
   /** When true, append a concise just-in-time hint for `![[self]]` in codemode. */
   inlineReferencesEnabled?: boolean;
+  /** When false, suppresses the codemode-specific `![[self]]` hint (defaults to true when omitted). */
+  codemodeActive?: boolean;
 }
 
 const SOFT_ACTION = "Consider folding completed ranges with `compress` using the IDs below.";
@@ -61,7 +63,7 @@ export const DEFAULT_PRESSURE_PROMPTS: PressurePromptPolicy = {
 /**
  * Formats the `<dcp-system-reminder>` payload for a pressure nudge.
  *
- * Both sides of the fraction are configured budgets: the live usage over the ceiling. The model's
+ * The fraction shows reported usage over the configured ceiling. The model's
  * hard context window is never quoted, because mixing it with the budgets is what produced
  * contradictions like "MAX CONTEXT LIMIT REACHED (23%)" on a 1M-token model whose budget is 200k.
  */
@@ -87,9 +89,10 @@ export function formatPressureNudge(ctx: PressurePromptContext): string {
     action = pressure.softAction;
   }
 
-  const selfHint = ctx.inlineReferencesEnabled
-    ? '\nTip: In codemode, write the full summary (not just a preamble) as visible assistant text immediately before calling `compress` and pass `summary: "![[self]]"` to avoid backtick/quote syntax errors.'
-    : "";
+  const selfHint =
+    ctx.inlineReferencesEnabled && ctx.codemodeActive !== false
+      ? '\nTip: In codemode, write your full summary as visible text right before calling `compress` and pass `summary: "![[self]]"`.'
+      : "";
 
   // The snapshot carries its own heading, supplied by the caller via
   // `renderIdSpaceSnapshot(..., { heading: "--- Current ID Space ---" })`.
