@@ -32,6 +32,7 @@ function fixture() {
   const hooks = new Map<string, Hook>();
   piDcpExtension({
     on: (name: string, hook: Hook) => hooks.set(name, hook),
+    registerCommand: () => {},
     registerTool: (definition: ToolDefinition<Record<string, unknown>, Record<string, unknown>>) => {
       if (definition.name === "compress") compressTool = definition;
     },

@@ -296,6 +296,7 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
     let activeTools = ["compress", "read"];
 
     const api = {
+      registerCommand: () => {},
       registerTool: () => {},
       appendEntry: () => {},
       getActiveTools: () => activeTools,
@@ -684,6 +685,7 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
   it("clears the tracker on session_tree so a branch switch cannot reuse the old watermark", async () => {
     const listeners = new Map<string, Array<(event: Record<string, unknown>, ctx: ExtensionContext) => unknown>>();
     const api = {
+      registerCommand: () => {},
       registerTool: () => {},
       appendEntry: () => {},
       getActiveTools: () => ["compress"],

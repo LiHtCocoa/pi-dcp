@@ -151,6 +151,17 @@ export default function piDcpExtension(pi: ExtensionAPI): void {
   const isEnabledForCtx = (ctx: ExtensionContext): boolean =>
     isDcpEnabledForModel(config, ctx.model?.provider, ctx.model?.id);
 
+  // User-only, read-only browser. No new model tool or session entry.
+  pi.registerCommand("dcp", {
+    description: "Browse current DCP ID space and compression topics",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) return;
+      const { buildBrowserSnapshot, showDcpBrowser } = await import("./browser.ts");
+      const state = stateCache.getOrRebuild(ctx.sessionManager);
+      await showDcpBrowser(ctx, buildBrowserSnapshot(state, isEnabledForCtx(ctx)));
+    },
+  });
+
   // Lifecycle 1: session_start (handles startup, reload, new, resume, and fork)
   pi.on("session_start", async (_event, ctx) => {
     const loaded = loadPiDcpConfigWithWarnings({

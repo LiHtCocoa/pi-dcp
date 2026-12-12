@@ -31,6 +31,7 @@ class MockPiRuntime {
   private insertionOrder: SessionEntry[] = [];
   private leafId: string | null = null;
   private tools = new Map<string, ToolDefinition<AnyRecord, AnyRecord>>();
+  private commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
   private listeners = new Map<string, Array<(event: AnyRecord, ctx: ExtensionContext) => unknown>>();
   private nextId = 1;
   public statusText: string | undefined;
@@ -78,6 +79,9 @@ class MockPiRuntime {
 
     // SAFETY: only the registration surface the extensions under test use is implemented.
     this.api = {
+      registerCommand: (name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
+        this.commands.set(name, options);
+      },
       registerTool: (def: ToolDefinition<AnyRecord, AnyRecord>) => {
         this.tools.set(def.name, def);
       },
@@ -213,6 +217,10 @@ class MockPiRuntime {
     return result;
   }
 
+  getCommandNames(): string[] {
+    return [...this.commands.keys()];
+  }
+
   getToolNames(): string[] {
     return Array.from(this.tools.keys());
   }
@@ -245,6 +253,7 @@ describe("end-to-end integration: pi-dcp standalone", () => {
       await runtime.emitSessionStart();
 
       expect(runtime.getToolNames()).toEqual(["compress"]);
+      expect(runtime.getCommandNames()).toContain("dcp");
 
       runtime.appendMessage({
         role: "user",

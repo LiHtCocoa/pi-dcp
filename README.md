@@ -122,6 +122,11 @@ Prior decision: [[b2]]
 
 Regular expressions run in a bounded worker with no dynamic code evaluation. Expansion is resource-limited; exceeding an enhancement budget retains the affected expression. The DCP prompt advertises this syntax when enabled (and `prompts.injectSystemPrompt` is enabled). No new tool or persistence migration is required.
 
+### Browse context with `/dcp`
+
+Run `/dcp` in interactive Pi to inspect a read-only snapshot of the current branch.
+The header shows the same ID-space renderer used by `compress` results; press `i` to expand/collapse it, or `Tab` to switch focus between the expanded header and the topic index. The index lists compression topics newest first, marking blocks as currently active, folded into a parent, or inactive (e.g. after native compaction). Press `Enter` on a topic to read the stored summary with Pi's Markdown renderer. Use arrows, Page Up/Down, Home/End to navigate; Esc returns to the index or closes the browser. The command does not send any message to the model, expand hidden descendants, or modify the session.
+
 ## Projection: what the model actually sees
 
 Every LLM request passes through a pure function (no disk writes, inputs never mutated):
