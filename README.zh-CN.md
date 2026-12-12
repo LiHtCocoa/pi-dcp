@@ -389,6 +389,7 @@ src/
   recall-enricher.ts  # session_search 的 tool_result 增强
 scripts/size.mjs      # 统计 src 下全部文件的物理行数
 test/
+  behavior.test.ts               # 范围、投影、提醒与召回的行为对照
   tokens.test.ts                 # token 估算与展示
   browser.test.ts                # 只读浏览与导航
   inline.test.ts                 # Markdown、作用域、正则匹配

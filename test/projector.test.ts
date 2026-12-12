@@ -176,6 +176,36 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     ).toBeUndefined();
   });
 
+  it("keeps the last write within one assistant batch, even with path aliases", () => {
+    const batch = msg({
+      role: "assistant",
+      content: [
+        { type: "toolCall", name: "write", id: "missing", arguments: { path: "x" } },
+        { type: "toolCall", name: "write", id: "first", arguments: { path: "@x", content: "old" } },
+        {
+          type: "toolCall",
+          name: "write",
+          id: "last",
+          arguments: { file_path: "x", content: "new" },
+        },
+      ],
+    });
+    const state = buildRuntimeStateFromBranch([makeMsgEntry("e1", batch)]);
+    const [projected] = projectContextMessages([batch], state, {
+      ...DEFAULT_PI_DCP_CONFIG,
+      passivePruning: {
+        ...DEFAULT_PI_DCP_CONFIG.passivePruning,
+        enabled: true,
+        protectedRecentTurns: 0,
+      },
+    });
+    const [missing, first, last] = blocksOf(projected);
+    expect(missing.arguments).toEqual({ path: "x" });
+    expect(first.arguments?.content).toBe("[DCP superseded: file later overwritten]");
+    expect(last.arguments?.content).toBe("new");
+    expect(blocksOf(batch)[1].arguments?.content).toBe("old");
+  });
+
   it("applies all 3 passive pruning rules only outside protectedRecentTurns without mutating input", () => {
     const bigFailedInput = "X".repeat(600);
     const msgs: AgentMessage[] = [

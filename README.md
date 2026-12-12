@@ -424,6 +424,7 @@ src/
   recall-enricher.ts  # tool_result enrichment for session_search
 scripts/size.mjs      # count physical lines in every file under src
 test/
+  behavior.test.ts               # frozen range, projection, pressure and recall behavior
   browser.test.ts                # read-only browsing and navigation
   inline.test.ts                 # Markdown, scope and regex evaluation
   c4-nudges.test.ts              # nudge persistence and replay

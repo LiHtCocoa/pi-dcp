@@ -19,9 +19,19 @@ import type { ValidationOptions } from "./validator.ts";
 
 export type { PressureLevel, PressureTriggerKind };
 
+type ContextLimits = PiDcpConfig["contextLimits"];
+
 export interface ResolvedContextLimits {
   min: number | undefined;
   max: number | undefined;
+}
+
+/** Converts a percentage knob into tokens; undefined unless the percentage and window are usable. */
+function percentOfWindow(percent: number, contextWindow: number | undefined): number | undefined {
+  if (!Number.isFinite(percent) || percent <= 0 || percent > 100) return undefined;
+  const window = contextWindow ?? 0;
+  if (!Number.isFinite(window) || window <= 0) return undefined;
+  return Math.round((percent / 100) * window);
 }
 
 /**
@@ -38,107 +48,108 @@ export function resolveContextTokenLimit(
   }
   const match = value.trim().match(/^(\d+(?:\.\d+)?)%$/);
   if (!match) return undefined;
-  const pct = Number.parseFloat(match[1]);
-  if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return undefined;
-  if (contextWindow === undefined || !Number.isFinite(contextWindow) || contextWindow <= 0) {
-    return undefined;
-  }
-  return Math.round((pct / 100) * contextWindow);
+  return percentOfWindow(Number.parseFloat(match[1]), contextWindow);
 }
 
 /**
- * Resolves the soft/critical token thresholds.
- *
- *   1. Per-model override (`modelMinLimits` / `modelMaxLimits[provider/modelId]`) wins outright.
- *   2. Otherwise the tighter of the global absolute limit and `*ContextPercent` of the window.
- *      Taking the smaller value is what keeps `minContextPercent` / `maxContextPercent` from
- *      being permanently shadowed by the global absolute defaults.
- *   3. A monotonicity guard keeps `min < max` even for hand-written per-model overrides.
+ * Resolves the soft/critical token thresholds: a per-model override wins outright, otherwise the
+ * tighter of the global absolute limit and `*ContextPercent` of the window (so the percentage knobs
+ * are never shadowed by the absolute defaults); a monotonicity guard then keeps `min < max`.
  */
 export function resolveContextLimits(
-  limits: PiDcpConfig["contextLimits"],
+  limits: ContextLimits,
   contextUsage: DcpContextUsage | undefined,
   modelKey?: string,
 ): ResolvedContextLimits {
-  const contextWindow =
-    contextUsage && Number.isFinite(contextUsage.contextWindow) && contextUsage.contextWindow > 0
-      ? contextUsage.contextWindow
-      : undefined;
+  const window = contextUsage?.contextWindow;
 
   const resolveOne = (
     perModel: Record<string, ContextLimitValue>,
     globalLimit: ContextLimitValue | undefined,
     fallbackPercent: number,
   ): number | undefined => {
-    if (modelKey && perModel[modelKey] !== undefined) {
-      const resolved = resolveContextTokenLimit(perModel[modelKey], contextWindow);
-      if (resolved !== undefined) return resolved;
-    }
-    const absVal = resolveContextTokenLimit(globalLimit, contextWindow);
-    const pctVal =
-      contextWindow !== undefined && fallbackPercent > 0 && fallbackPercent <= 100
-        ? Math.round((fallbackPercent / 100) * contextWindow)
-        : undefined;
-    if (absVal !== undefined && pctVal !== undefined) return Math.min(absVal, pctVal);
-    return absVal ?? pctVal;
+    const override = modelKey ? resolveContextTokenLimit(perModel[modelKey], window) : undefined;
+    if (override !== undefined) return override;
+
+    const absolute = resolveContextTokenLimit(globalLimit, window);
+    const fromPercent = percentOfWindow(fallbackPercent, window);
+    if (absolute !== undefined && fromPercent !== undefined) return Math.min(absolute, fromPercent);
+    return absolute ?? fromPercent;
   };
 
   let min = resolveOne(limits.modelMinLimits, limits.minContextLimit, limits.minContextPercent);
   const max = resolveOne(limits.modelMaxLimits, limits.maxContextLimit, limits.maxContextPercent);
+  if (min === undefined || max === undefined || min < max) return { min, max };
 
-  if (min !== undefined && max !== undefined && min >= max) {
-    const minPercent = limits.minContextPercent;
-    const maxPercent = limits.maxContextPercent;
-    const corrected =
-      minPercent > 0 && maxPercent > 0
-        ? Math.round(max * (minPercent / maxPercent))
-        : Math.round(max * 0.5);
-    min = Math.max(1, Math.min(corrected, max - 1));
-  }
-
+  // Keep the configured min/max ratio so both knobs still scale, then force min strictly below max.
+  const { minContextPercent: minPct, maxContextPercent: maxPct } = limits;
+  const scaled =
+    minPct > 0 && maxPct > 0 ? Math.round(max * (minPct / maxPct)) : Math.round(max * 0.5);
+  min = Math.max(1, Math.min(scaled, max - 1));
   return { min, max };
 }
 
 /**
- * Estimates token footprint of active top-level compression summaries (via `estimateTokensFromChars`)
- * so `summaryBuffer` can subtract them when checking the max threshold, preventing
- * cascading emergency-compression loops.
+ * Token footprint of the active top-level summaries, subtracted by `summaryBuffer` before the max
+ * threshold check so an over-long folded prefix cannot cascade into emergency compression.
  */
 export function estimateActiveSummaryTokens(state: DcpRuntimeState): number {
   let chars = 0;
   for (const slot of state.timelineSlots) {
-    if (slot.kind !== "block") continue;
-    const block = state.blocksById.get(slot.blockId);
-    if (!block) continue;
-    chars += estimateBlockSummaryChars(block);
+    if (slot.kind === "block") chars += estimateBlockSummaryChars(slot);
   }
   return estimateTokensFromChars(chars);
 }
 
+function usagePercentOf(contextUsage: DcpContextUsage, rawTokens: number): number {
+  if (typeof contextUsage.percent === "number" && Number.isFinite(contextUsage.percent)) {
+    return contextUsage.percent;
+  }
+  const window = contextUsage.contextWindow;
+  if (!Number.isFinite(window) || window <= 0) return 0;
+  return (rawTokens / window) * 100;
+}
+
+/** Both pressure APIs compare raw usage to the soft limit and buffered usage to the ceiling. */
+function pressureView(
+  limits: ContextLimits,
+  state: DcpRuntimeState,
+  usage: DcpContextUsage | undefined,
+  modelKey?: string,
+) {
+  const rawTokens = usage?.tokens ?? 0;
+  const { min, max } =
+    limits.enabled && usage?.tokens != null
+      ? resolveContextLimits(limits, usage, modelKey)
+      : { min: undefined, max: undefined };
+  const buffer = limits.summaryBuffer && max !== undefined ? estimateActiveSummaryTokens(state) : 0;
+  return {
+    rawTokens,
+    effectiveTokensForMax: buffer > 0 ? Math.max(0, rawTokens - buffer) : rawTokens,
+    contextWindow: usage?.contextWindow ?? 0,
+    usagePercent: usage ? usagePercentOf(usage, rawTokens) : 0,
+    resolvedMin: min,
+    resolvedMax: max,
+  };
+}
+
+type PressureView = ReturnType<typeof pressureView>;
+
+function crossedLimits(view: PressureView) {
+  const { rawTokens, effectiveTokensForMax, resolvedMin, resolvedMax } = view;
+  return {
+    overMinLimit: resolvedMin !== undefined && rawTokens >= resolvedMin,
+    overMaxLimit: resolvedMax !== undefined && effectiveTokensForMax >= resolvedMax,
+  };
+}
+
 export function evaluateContextThresholds(
-  limits: PiDcpConfig["contextLimits"],
+  limits: ContextLimits,
   state: DcpRuntimeState,
   contextUsage: DcpContextUsage | undefined,
   modelKey?: string,
-): { overMinLimit: boolean; overMaxLimit: boolean } {
-  if (!limits.enabled || !contextUsage || contextUsage.tokens == null) {
-    return { overMinLimit: false, overMaxLimit: false };
-  }
-
-  const { min, max } = resolveContextLimits(limits, contextUsage, modelKey);
-  const rawTokens = contextUsage.tokens;
-  const overMinLimit = min !== undefined ? rawTokens >= min : false;
-
-  let effectiveTokensForMax = rawTokens;
-  if (limits.summaryBuffer && max !== undefined) {
-    const summaryTokens = estimateActiveSummaryTokens(state);
-    if (summaryTokens > 0) {
-      effectiveTokensForMax = Math.max(0, rawTokens - summaryTokens);
-    }
-  }
-  const overMaxLimit = max !== undefined ? effectiveTokensForMax >= max : false;
-
-  return { overMinLimit, overMaxLimit };
+) {
+  return crossedLimits(pressureView(limits, state, contextUsage, modelKey));
 }
 
 /** Incremental-watermark baseline captured at the moment a nudge fires. */
@@ -148,26 +159,18 @@ export interface NudgeBaseline {
   topBlockCount: number;
 }
 
-export interface PressureEvaluation {
+export interface PressureEvaluation extends PressureView {
   level: PressureLevel;
   triggerKind: PressureTriggerKind;
-  rawTokens: number;
-  effectiveTokensForMax: number;
-  contextWindow: number;
-  usagePercent: number;
-  resolvedMin: number | undefined;
-  resolvedMax: number | undefined;
   metrics: IdSpaceMetrics;
   /** True when a threshold was crossed but there is nothing worth compressing. */
   gatedByLowYield: boolean;
 }
 
 /**
- * Session-scoped pressure tracker.
- *
- * It stores only the incremental watermark (tokens/percent/blocks at the last trigger) plus the
- * step count of the last iteration nudge — never a rendered snapshot, never anything written to
- * the session JSONL. That keeps every non-triggering turn byte-stable for prompt caching.
+ * Session-scoped pressure tracker: the incremental watermark (tokens/percent/blocks at the last
+ * trigger) plus the last iteration-nudge step count — never a rendered snapshot, never session
+ * JSONL — so every non-triggering turn stays byte-stable for prompt caching.
  */
 export class DcpNudgeTracker {
   private baseline: NudgeBaseline | null = null;
@@ -209,13 +212,10 @@ export class DcpNudgeTracker {
   }
 
   /**
-   * Resets the watermark when the underlying state changed shape:
-   * - `topBlockCount` differs (a `compress` created a block, or `/tree` switched branch)
-   * - usage dropped more than 10% below the baseline (built-in compaction or trim)
-   * - usage fell back below the soft threshold
-   *
-   * `assistantStepsSinceUser` is optional: when it shrinks below the last iteration nudge's
-   * step count, a new user turn started, so the iteration gate is re-armed for that turn.
+   * Resets the watermark when the state changed shape: `topBlockCount` moved (a `compress` created a
+   * block, or `/tree` switched branch), usage dropped >10% below the baseline (built-in compaction
+   * or trim), or usage fell below the soft threshold. A step count shrinking below the last
+   * iteration nudge's means a new user turn, so the iteration gate is re-armed.
    */
   syncWithState(
     usage: DcpContextUsage,
@@ -234,11 +234,11 @@ export class DcpNudgeTracker {
     const baseline = this.baseline;
     if (!baseline || usage.tokens == null) return;
 
-    const dropped = usage.tokens < baseline.tokens * 0.9;
-    const belowMin = resolvedMin !== undefined && usage.tokens < resolvedMin;
-    if (baseline.topBlockCount !== topBlockCount || dropped || belowMin) {
-      this.clear();
-    }
+    const stale =
+      baseline.topBlockCount !== topBlockCount ||
+      usage.tokens < baseline.tokens * 0.9 ||
+      (resolvedMin !== undefined && usage.tokens < resolvedMin);
+    if (stale) this.clear();
   }
 
   clear(): void {
@@ -247,20 +247,35 @@ export class DcpNudgeTracker {
   }
 }
 
-function usagePercentOf(contextUsage: DcpContextUsage, rawTokens: number): number {
-  if (typeof contextUsage.percent === "number" && Number.isFinite(contextUsage.percent)) {
-    return contextUsage.percent;
-  }
-  const window = contextUsage.contextWindow;
-  if (!Number.isFinite(window) || window <= 0) return 0;
-  return (rawTokens / window) * 100;
+/** Soft tier: a step knob grew since the watermark, or the iteration gate is due. */
+function softTriggerKind(
+  limits: ContextLimits,
+  view: PressureView,
+  watermark: DcpNudgeTracker,
+  assistantStepsSinceUser: number,
+): PressureTriggerKind {
+  const threshold = limits.iterationNudgeThreshold;
+  const iterationSteps = watermark.getIterationSteps();
+  const iterationDue =
+    assistantStepsSinceUser >= threshold &&
+    (iterationSteps === null || assistantStepsSinceUser - iterationSteps >= threshold);
+
+  const baseline = watermark.getBaseline();
+  // No watermark yet: crossing the soft range for the first time is news at any step size.
+  if (baseline === null) return iterationDue ? "iteration" : "soft";
+
+  const stepTokens = limits.nudgeStepTokens ?? 0;
+  const stepPercent = limits.nudgeStepPercent ?? 0;
+  const grewByTokens = stepTokens > 0 && view.rawTokens - baseline.tokens >= stepTokens;
+  const grewByPercent = stepPercent > 0 && view.usagePercent - baseline.percent >= stepPercent;
+  if (grewByTokens || grewByPercent) return "soft";
+
+  return iterationDue ? "iteration" : "none";
 }
 
-/**
- * Pure pressure evaluation: resolve thresholds and apply the gates against a local watermark.
- */
+/** Pure: resolve thresholds and apply the gates against a local watermark. */
 export function evaluateContextPressure(
-  limits: PiDcpConfig["contextLimits"],
+  limits: ContextLimits,
   state: DcpRuntimeState,
   contextUsage: DcpContextUsage | undefined,
   tracker: DcpNudgeTracker,
@@ -269,104 +284,51 @@ export function evaluateContextPressure(
   validationOptions?: ValidationOptions,
 ): PressureEvaluation {
   const metrics = computeIdSpaceMetrics(state, validationOptions);
-  const rawTokens = contextUsage?.tokens ?? 0;
-  const contextWindow = contextUsage?.contextWindow ?? 0;
-
-  const base: PressureEvaluation = {
+  // Report the host's observation even when disabled or invalid; only valid usage drives gates.
+  const valid =
+    contextUsage &&
+    contextUsage.tokens != null &&
+    Number.isFinite(contextUsage.tokens) &&
+    contextUsage.tokens >= 0;
+  const view = pressureView(
+    valid ? limits : { ...limits, enabled: false },
+    state,
+    contextUsage,
+    modelKey,
+  );
+  const evaluation: PressureEvaluation = {
+    ...view,
     level: "none",
     triggerKind: "none",
-    rawTokens,
-    effectiveTokensForMax: rawTokens,
-    contextWindow,
-    usagePercent: contextUsage ? usagePercentOf(contextUsage, rawTokens) : 0,
-    resolvedMin: undefined,
-    resolvedMax: undefined,
     metrics,
     gatedByLowYield: false,
   };
+  if (!valid || !limits.enabled) return evaluation;
 
-  if (
-    !limits.enabled ||
-    !contextUsage ||
-    contextUsage.tokens == null ||
-    !Number.isFinite(rawTokens) ||
-    rawTokens < 0
-  ) {
-    return base;
-  }
-
-  const { min, max } = resolveContextLimits(limits, contextUsage, modelKey);
-  const watermark = tracker.fork();
-  watermark.syncWithState(contextUsage, metrics.topBlockCount, min, assistantStepsSinceUser);
-
-  let effectiveTokensForMax = rawTokens;
-  if (limits.summaryBuffer && max !== undefined) {
-    const summaryTokens = estimateActiveSummaryTokens(state);
-    if (summaryTokens > 0) {
-      effectiveTokensForMax = Math.max(0, rawTokens - summaryTokens);
-    }
-  }
-
-  const overMinLimit = min !== undefined && rawTokens >= min;
-  const overMaxLimit = max !== undefined && effectiveTokensForMax >= max;
-
-  const resolved: PressureEvaluation = {
-    ...base,
-    effectiveTokensForMax,
-    resolvedMin: min,
-    resolvedMax: max,
-  };
+  const { overMinLimit, overMaxLimit } = crossedLimits(view);
 
   // Below both thresholds there is nothing to nag about, gated or not
-  if (!overMinLimit && !overMaxLimit) {
-    return resolved;
-  }
+  if (!overMinLimit && !overMaxLimit) return evaluation;
 
   // Net-yield gate: without compressible prefix content (and without 2+ blocks to merge)
   // any nudge would be busywork, even past the critical threshold.
   const hasYield =
     metrics.compressibleActiveTokens >= limits.minCompressibleTokens ||
     metrics.safeTopBlockCount >= 2;
-  if (!hasYield) {
-    return { ...resolved, gatedByLowYield: true };
-  }
+  if (!hasYield) return { ...evaluation, gatedByLowYield: true };
 
-  if (overMaxLimit) {
-    return { ...resolved, level: "critical", triggerKind: "critical" };
-  }
+  if (overMaxLimit) return { ...evaluation, level: "critical", triggerKind: "critical" };
 
-  const stepPercent = typeof limits.nudgeStepPercent === "number" ? limits.nudgeStepPercent : 0;
-  const stepTokens = typeof limits.nudgeStepTokens === "number" ? limits.nudgeStepTokens : 0;
-  const percent = resolved.usagePercent;
-
-  const iterationSteps = watermark.getIterationSteps();
-  const iterationDue =
-    assistantStepsSinceUser >= limits.iterationNudgeThreshold &&
-    (iterationSteps === null ||
-      assistantStepsSinceUser - iterationSteps >= limits.iterationNudgeThreshold);
-
-  const baseline = watermark.getBaseline();
-  if (baseline === null) {
-    return {
-      ...resolved,
-      level: "soft",
-      triggerKind: iterationDue ? "iteration" : "soft",
-    };
-  }
-
-  const deltaTokens = rawTokens - baseline.tokens;
-  const deltaPercent = percent - baseline.percent;
-  const grewByStep =
-    (stepTokens > 0 && deltaTokens >= stepTokens) ||
-    (stepPercent > 0 && deltaPercent >= stepPercent);
-
-  if (grewByStep) {
-    return { ...resolved, level: "soft", triggerKind: "soft" };
-  }
-  if (iterationDue) {
-    return { ...resolved, level: "soft", triggerKind: "iteration" };
-  }
-  return resolved;
+  // The real watermark advances only in commitNudgePressure.
+  const watermark = tracker.fork();
+  watermark.syncWithState(
+    contextUsage,
+    metrics.topBlockCount,
+    view.resolvedMin,
+    assistantStepsSinceUser,
+  );
+  const triggerKind = softTriggerKind(limits, view, watermark, assistantStepsSinceUser);
+  return triggerKind === "none" ? evaluation : { ...evaluation, level: "soft", triggerKind };
 }
 
 export interface NudgePressure {
@@ -387,6 +349,7 @@ export function evaluateNudgePressure(
     if (isHumanUserMessage(state, node)) break;
     if (node.role === "assistant") assistantSteps++;
   }
+
   const policy = resolveModelPolicy(config, modelKey);
   const evaluation = evaluateContextPressure(
     policy.contextLimits,
@@ -412,7 +375,9 @@ export function createNudgeEvent(
   const { triggerKind, rawTokens, resolvedMin, resolvedMax, contextWindow, usagePercent, metrics } =
     evaluation;
   if (triggerKind === "none") return undefined;
+
   const policy = resolveModelPolicy(config, modelKey);
+  const limits = policy.contextLimits;
   const requestKey = `context-pressure:${afterEntryId}`;
   return {
     version: 1,
@@ -444,8 +409,8 @@ export function createNudgeEvent(
       idSpaceSnapshot: renderIdSpaceSnapshot(state, {
         includePriority: true,
         heading: "--- Current ID Space ---",
-        blockMergeDominancePercent: policy.contextLimits.blockMergeDominancePercent,
-        minCompressibleTokens: policy.contextLimits.minCompressibleTokens,
+        blockMergeDominancePercent: limits.blockMergeDominancePercent,
+        minCompressibleTokens: limits.minCompressibleTokens,
       }),
     }),
   };
@@ -458,11 +423,7 @@ export function commitNudgePressure(
   { evaluation, assistantSteps }: NudgePressure,
   emitted: boolean,
 ): void {
-  tracker.syncWithState(
-    usage,
-    evaluation.metrics.topBlockCount,
-    evaluation.resolvedMin,
-    assistantSteps,
-  );
-  if (emitted) tracker.recordTrigger(usage, evaluation.metrics.topBlockCount, assistantSteps);
+  const { metrics, resolvedMin } = evaluation;
+  tracker.syncWithState(usage, metrics.topBlockCount, resolvedMin, assistantSteps);
+  if (emitted) tracker.recordTrigger(usage, metrics.topBlockCount, assistantSteps);
 }

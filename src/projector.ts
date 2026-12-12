@@ -1,6 +1,5 @@
-import { topLevel } from "./tree-store.ts";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { isHumanUserMessage } from "./tree-store.ts";
+import { isHumanUserMessage, topLevel } from "./tree-store.ts";
 import { BASE_PROTECTED_TOOLS } from "./config.ts";
 import {
   createNudgeEvent,
@@ -23,13 +22,19 @@ import {
 
 const PURGE_ERROR_ARG_THRESHOLD = 500;
 
+/** Pruning placeholders: the only text a superseded slot is ever replaced with. */
+const DEDUPED_RESULT_TEXT = "[DCP deduped: identical call superseded by later output]";
+const SUPERSEDED_WRITE_TEXT = "[DCP superseded: file later overwritten]";
+
+/**
+ * One slot of the projected conversation. Only `active_message` slots carry a durable entry id,
+ * so they alone may anchor a replayed reminder or receive an alias marker.
+ */
 type TaggedMessage =
-  | { kind: "synthetic_block"; alias: string; message: StandardAgentMessage }
+  | { kind: "synthetic_block"; message: StandardAgentMessage }
   | {
       kind: "active_message";
-      alias: string;
-      entryId: string;
-      msgIdx: number;
+      node: BranchNode;
       message: StandardAgentMessage;
     }
   | { kind: "passthrough"; message: AgentMessage };
@@ -64,7 +69,7 @@ export function deliverNudge(
   if (!isStandardAgentMessage(anchor)) return messages;
   const result = messages.slice();
   if (event.deliveryStrategy === "tail-append") {
-    result[anchorIndex] = appendTextToMessage(anchor, `\n\n${event.text}`);
+    result[anchorIndex] = withAppendedText(structuredClone(anchor), `\n\n${event.text}`);
   } else {
     result.splice(anchorIndex + 1, 0, {
       role: "user",
@@ -73,10 +78,6 @@ export function deliverNudge(
     });
   }
   return result;
-}
-
-function deepCloneMessage<T>(message: T): T {
-  return structuredClone(message);
 }
 
 /**
@@ -107,15 +108,16 @@ export function canonicalJson(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
-/** A textual view of the same content the request carries, not a read of the raw log.
- * Structured tool calls are rendered as inert text; thinking and images are not copied.
+/**
+ * A textual view of the same content the request carries, not a read of the raw log.
+ * `proseOnly` drops structured tool calls; thinking and images are never copied.
  */
-function visibleMessageText(message: StandardAgentMessage): string | undefined {
+function visibleMessageText(message: StandardAgentMessage, proseOnly = false): string | undefined {
   if (typeof message.content === "string") return message.content;
   const parts: string[] = [];
   for (const block of message.content) {
     if (block.type === "text") parts.push(block.text);
-    else if (block.type === "toolCall") {
+    else if (!proseOnly && block.type === "toolCall") {
       try {
         parts.push(`[toolCall:${block.name}] ${JSON.stringify(block.arguments ?? {})}`);
       } catch {
@@ -126,63 +128,58 @@ function visibleMessageText(message: StandardAgentMessage): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
-/** Visible prose text only (excludes structured `[toolCall:...]` blocks). */
-function visibleMessageProseText(message: StandardAgentMessage): string | undefined {
-  if (typeof message.content === "string") return message.content;
-  const parts: string[] = [];
-  for (const block of message.content) {
-    if (block.type === "text") parts.push(block.text);
-  }
-  return parts.length ? parts.join("\n") : undefined;
+/** Records the visible body of a tagged message for inline references; no-op when disabled. */
+function captureVisibleMessage(
+  visibleBlocks: Map<string, VisibleContextBlock> | undefined,
+  alias: string,
+  entryId: string,
+  message: StandardAgentMessage,
+): void {
+  if (!visibleBlocks) return;
+  const text = visibleMessageText(message);
+  if (text === undefined) return;
+  const proseText = visibleMessageText(message, true);
+  visibleBlocks.set(alias, {
+    kind: "message",
+    id: entryId,
+    text,
+    ...(proseText !== undefined ? { proseText } : {}),
+  });
 }
 
 export function buildBlockPlaceholderText(block: HydratedDcpBlock): string {
   return `[DCP Block #${block.alias} | depth:${block.depth} | priority:${block.priority} | covers ${block.coveredMessageCount} msgs | ${block.title}]\n${block.summary}`;
 }
 
-function appendTextToMessage(message: StandardAgentMessage, suffix: string): StandardAgentMessage {
-  const cloned = deepCloneMessage(message);
-  const content = cloned.content;
-
+/**
+ * Appends `suffix` to the trailing text block, adding one when the content has no text.
+ * Returns a copy: blocks other than the edited one stay shared with `message`.
+ */
+function withAppendedText(message: StandardAgentMessage, suffix: string): StandardAgentMessage {
+  const content = message.content;
   if (typeof content === "string") {
-    return withContent(cloned, `${content}${suffix}`);
+    return withContent(message, `${content}${suffix}`);
   }
-  if (Array.isArray(content)) {
-    // Append to the last text block if present; otherwise push a new text block
-    const blocks = [...(content as MessageContentBlock[])];
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const blk = blocks[i];
-      if (blk && blk.type === "text" && typeof (blk as { text?: unknown }).text === "string") {
-        blocks[i] = {
-          ...blk,
-          text: `${(blk as { text: string }).text}${suffix}`,
-        } as MessageContentBlock;
-        return withContent(cloned, blocks);
-      }
+  const blocks = Array.isArray(content) ? [...content] : [];
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block?.type === "text" && typeof block.text === "string") {
+      blocks[i] = { ...block, text: `${block.text}${suffix}` };
+      return withContent(message, blocks);
     }
-    blocks.push({ type: "text", text: suffix.trimStart() });
-    return withContent(cloned, blocks);
   }
-  return withContent(cloned, [{ type: "text", text: suffix.trimStart() }]);
+  blocks.push({ type: "text", text: suffix.trimStart() });
+  return withContent(message, blocks);
 }
 
-function prependTextToUserMessage(
-  message: StandardAgentMessage,
-  prefix: string,
-): StandardAgentMessage {
-  const cloned = deepCloneMessage(message);
-  const content = cloned.content;
-
+/** Prepends `prefix` as its own leading text block, above the message's original content. */
+function withPrependedText(message: StandardAgentMessage, prefix: string): StandardAgentMessage {
+  const content = message.content;
   if (typeof content === "string") {
-    return withContent(cloned, `${prefix}\n\n---\n\n${content}`);
+    return withContent(message, `${prefix}\n\n---\n\n${content}`);
   }
-  if (Array.isArray(content)) {
-    return withContent(cloned, [
-      { type: "text", text: `${prefix}\n\n---\n\n` },
-      ...(content as MessageContentBlock[]),
-    ]);
-  }
-  return withContent(cloned, `${prefix}`);
+  if (!Array.isArray(content)) return withContent(message, prefix);
+  return withContent(message, [{ type: "text", text: `${prefix}\n\n---\n\n` }, ...content]);
 }
 
 function extractWritePath(args: Record<string, unknown> | undefined): string | null {
@@ -193,212 +190,158 @@ function extractWritePath(args: Record<string, unknown> | undefined): string | n
     : null;
 }
 
+/** A `toolCall` block's live arguments, reachable from the projected slot that carries it. */
+interface ToolCallSite {
+  itemIdx: number;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+/** Index tool call arguments by call id; pruning rules rewrite these very objects. */
+function indexToolCallSites(items: TaggedMessage[]): Map<string, ToolCallSite> {
+  const calls = new Map<string, ToolCallSite>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind !== "active_message" || item.message.role !== "assistant") continue;
+    if (!Array.isArray(item.message.content)) continue;
+    for (const block of item.message.content) {
+      if (block?.type !== "toolCall" || typeof block.id !== "string") continue;
+      calls.set(block.id, {
+        itemIdx: i,
+        toolName: typeof block.name === "string" ? block.name : "",
+        args:
+          block.arguments && typeof block.arguments === "object"
+            ? (block.arguments as Record<string, unknown>)
+            : {},
+      });
+    }
+  }
+  return calls;
+}
+
+/** Human user turns that follow each slot; a slot is protected while that count is small. */
+function humanTurnsAfter(items: TaggedMessage[], state: DcpRuntimeState): number[] {
+  const turnsAfter = new Array<number>(items.length);
+  let laterTurns = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    turnsAfter[i] = laterTurns;
+    const item = items[i];
+    if (item.kind === "active_message" && isHumanUserMessage(state, item.node)) {
+      laterTurns++;
+    }
+  }
+  return turnsAfter;
+}
+
+type ToolResultMessage = Extract<StandardAgentMessage, { role: "toolResult" }>;
+
+/** `tool::canonicalArgs` of the call a tool result answers, or undefined when not dedupable. */
+function dedupeSignature(
+  result: ToolResultMessage,
+  calls: Map<string, ToolCallSite>,
+  protectedTools: Set<string>,
+): string | undefined {
+  const callId = result.toolCallId;
+  if (typeof callId !== "string") return undefined;
+  const call = calls.get(callId);
+  if (!call || protectedTools.has(call.toolName)) return undefined;
+  return `${call.toolName}::${canonicalJson(call.args)}`;
+}
+
 /**
- * Stage 2: Optional stateless passive pruning on active uncompressed messages only.
- * Never mutates inputs; protects the most recent `protectedRecentTurns` user turns
- * and any tool listed in `protectedTools` (always including `compress`).
+ * Stage 2: optional stateless passive pruning on active uncompressed messages only.
+ * `items` is the private working copy, so every rule overwrites it in place and the request
+ * messages are never touched. Protects the most recent `protectedRecentTurns` human turns and
+ * any tool listed in `protectedTools` (always including `compress`).
  */
 function applyPassivePruning(
   items: TaggedMessage[],
   state: DcpRuntimeState,
   config: PiDcpConfig["passivePruning"],
-): TaggedMessage[] {
-  if (!config.enabled) return items;
+): void {
+  if (!config.enabled) return;
 
-  const protectedToolSet = new Set<string>([
+  const protectedTools = new Set<string>([
     ...BASE_PROTECTED_TOOLS,
     ...(config.protectedTools ?? []),
   ]);
+  const turnsAfter = humanTurnsAfter(items, state);
+  // Non-tagged slots and the newest turns are never pruned; 0 disables turn protection.
+  const prunable = (idx: number): boolean =>
+    items[idx].kind === "active_message" && turnsAfter[idx] >= config.protectedRecentTurns;
+  const calls = indexToolCallSites(items);
 
-  // Assign turn index to each item (extension notifications do not age protected turns)
-  const turnIndices: number[] = [];
-  let currentTurn = 0;
-  for (const item of items) {
-    if (
-      item.kind === "active_message" &&
-      isHumanUserMessage(state, state.orderedMessages[item.msgIdx])
-    ) {
-      currentTurn++;
+  // Rules 1 and 2 share one reverse traversal: when the newest occurrence of an operation is
+  // seen first, every earlier occurrence of it is the stale one and gets overwritten in place.
+  const seenSignatures = new Set<string>();
+  const seenWritePaths = new Set<string>();
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind !== "active_message") continue;
+
+    if (item.message.role === "toolResult") {
+      // Rule 1: identical (toolName + canonical args) results keep only the latest text.
+      if (!config.deduplicateTools) continue;
+      const signature = dedupeSignature(item.message, calls, protectedTools);
+      if (signature === undefined) continue;
+      if (seenSignatures.has(signature) && prunable(i)) {
+        item.message = withContent(item.message, [{ type: "text", text: DEDUPED_RESULT_TEXT }]);
+      }
+      seenSignatures.add(signature);
+      continue;
     }
-    turnIndices.push(currentTurn);
+
+    // Rule 2: an earlier `write` to a file written again later loses its `content` argument.
+    if (!config.supersedeWrites || protectedTools.has("write")) continue;
+    if (item.message.role !== "assistant" || !Array.isArray(item.message.content)) continue;
+    // Blocks of one message are written in order too: the last write to a path is the survivor.
+    for (let b = item.message.content.length - 1; b >= 0; b--) {
+      const block = item.message.content[b];
+      if (block?.type !== "toolCall" || block.name !== "write") continue;
+      const args =
+        block.arguments && typeof block.arguments === "object"
+          ? (block.arguments as Record<string, unknown>)
+          : undefined;
+      const filePath = extractWritePath(args);
+      if (!args || !filePath) continue;
+      if (seenWritePaths.has(filePath) && prunable(i) && "content" in args) {
+        args.content = SUPERSEDED_WRITE_TEXT;
+      }
+      seenWritePaths.add(filePath);
+    }
   }
-  const latestTurn = currentTurn;
-  const isProtected = (idx: number): boolean => {
-    if (items[idx].kind !== "active_message") return true;
-    if (config.protectedRecentTurns <= 0) return false;
-    return latestTurn - turnIndices[idx] < config.protectedRecentTurns;
-  };
 
-  // Build map from toolCallId -> { assistantItemIdx, toolName, args }
-  const callInfoById = new Map<
-    string,
-    { itemIdx: number; blockIdx: number; toolName: string; args: Record<string, unknown> }
-  >();
-
+  // Rule 3: failed calls older than `purgeErrorAfterTurns` keep their error text but lose
+  // input arguments above the size threshold, in both the call and its own turn.
+  if (!config.purgeErrors) return;
+  const threshold = Math.max(1, config.purgeErrorAfterTurns);
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (item.kind !== "active_message" || item.message.role !== "assistant") continue;
-    if (!Array.isArray(item.message.content)) continue;
-    for (let b = 0; b < item.message.content.length; b++) {
-      const blk = item.message.content[b];
-      if (blk && blk.type === "toolCall" && typeof blk.id === "string") {
-        callInfoById.set(blk.id, {
-          itemIdx: i,
-          blockIdx: b,
-          toolName: typeof blk.name === "string" ? blk.name : "",
-          args:
-            blk.arguments && typeof blk.arguments === "object"
-              ? (blk.arguments as Record<string, unknown>)
-              : {},
-        });
+    if (item.kind !== "active_message" || item.message.role !== "toolResult") continue;
+    if (item.message.isError !== true || !prunable(i)) continue;
+    if (turnsAfter[i] < threshold) continue;
+    const callId = item.message.toolCallId;
+    const call = typeof callId === "string" ? calls.get(callId) : undefined;
+    if (!call || !prunable(call.itemIdx) || protectedTools.has(call.toolName)) continue;
+    for (const [key, value] of Object.entries(call.args)) {
+      if (typeof value === "string" && value.length > PURGE_ERROR_ARG_THRESHOLD) {
+        call.args[key] = `[DCP purged: input of failed call older than ${threshold} turns]`;
       }
     }
   }
-
-  // Clone items so Stage 2 remains strictly pure
-  const result: TaggedMessage[] = items.map((item): TaggedMessage => {
-    if (item.kind === "passthrough") {
-      return { kind: "passthrough", message: deepCloneMessage(item.message) };
-    }
-    if (item.kind === "synthetic_block") {
-      return {
-        kind: "synthetic_block",
-        alias: item.alias,
-        message: deepCloneMessage(item.message),
-      };
-    }
-    return {
-      kind: "active_message",
-      alias: item.alias,
-      entryId: item.entryId,
-      msgIdx: item.msgIdx,
-      message: deepCloneMessage(item.message),
-    };
-  });
-
-  // Rule 1: Deduplication — identical (toolName + canonical args), keep only latest toolResult
-  if (config.deduplicateTools) {
-    const signatureToResultIndices = new Map<string, number[]>();
-    for (let i = 0; i < result.length; i++) {
-      const item = result[i];
-      if (item.kind !== "active_message" || item.message.role !== "toolResult") continue;
-      const callId = item.message.toolCallId;
-      if (typeof callId !== "string") continue;
-      const callInfo = callInfoById.get(callId);
-      if (!callInfo) continue;
-      if (protectedToolSet.has(callInfo.toolName)) continue;
-
-      const sig = `${callInfo.toolName}::${canonicalJson(callInfo.args)}`;
-      const list = signatureToResultIndices.get(sig) ?? [];
-      list.push(i);
-      signatureToResultIndices.set(sig, list);
-    }
-
-    for (const indices of signatureToResultIndices.values()) {
-      if (indices.length <= 1) continue;
-      // Keep the last occurrence; prune earlier ones that are outside protectedRecentTurns
-      for (let k = 0; k < indices.length - 1; k++) {
-        const idx = indices[k];
-        if (isProtected(idx)) continue;
-        const dedupTarget = result[idx];
-        if (dedupTarget.kind !== "active_message") continue;
-        dedupTarget.message = withContent(dedupTarget.message, [
-          {
-            type: "text",
-            text: "[DCP deduped: identical call superseded by later output]",
-          },
-        ]);
-      }
-    }
-  }
-
-  // Rule 2: Supersede Writes — earlier `write` calls to the same file path have `content` replaced
-  if (config.supersedeWrites && !protectedToolSet.has("write")) {
-    const pathToWriteCalls = new Map<string, Array<{ itemIdx: number; blockIdx: number }>>();
-    for (let i = 0; i < result.length; i++) {
-      const item = result[i];
-      if (item.kind !== "active_message" || item.message.role !== "assistant") continue;
-      if (!Array.isArray(item.message.content)) continue;
-      for (let b = 0; b < item.message.content.length; b++) {
-        const blk = item.message.content[b];
-        if (blk && blk.type === "toolCall" && blk.name === "write") {
-          const filePath = extractWritePath(blk.arguments as Record<string, unknown> | undefined);
-          if (!filePath) continue;
-          const list = pathToWriteCalls.get(filePath) ?? [];
-          list.push({ itemIdx: i, blockIdx: b });
-          pathToWriteCalls.set(filePath, list);
-        }
-      }
-    }
-
-    for (const calls of pathToWriteCalls.values()) {
-      if (calls.length <= 1) continue;
-      for (let k = 0; k < calls.length - 1; k++) {
-        const { itemIdx, blockIdx } = calls[k];
-        if (isProtected(itemIdx)) continue;
-        const writeTarget = result[itemIdx];
-        if (writeTarget.kind !== "active_message") continue;
-        if (!Array.isArray(writeTarget.message.content)) continue;
-        const contentArr = writeTarget.message.content as MessageContentBlock[];
-        const blk = contentArr[blockIdx];
-        if (blk && blk.type === "toolCall" && blk.arguments && typeof blk.arguments === "object") {
-          const args = blk.arguments as Record<string, unknown>;
-          if ("content" in args) {
-            args.content = "[DCP superseded: file later overwritten]";
-          }
-        }
-      }
-    }
-  }
-
-  // Rule 3: Purge Errors — for isError toolResults older than purgeErrorAfterTurns,
-  // keep error result text itself, purge large (>500 chars) input args in corresponding toolCall
-  if (config.purgeErrors) {
-    const threshold = Math.max(1, config.purgeErrorAfterTurns);
-    for (let i = 0; i < result.length; i++) {
-      const item = result[i];
-      if (item.kind !== "active_message" || item.message.role !== "toolResult") continue;
-      if (item.message.isError !== true) continue;
-      if (isProtected(i)) continue;
-
-      const ageTurns = latestTurn - turnIndices[i];
-      if (ageTurns < threshold) continue;
-
-      const callId = item.message.toolCallId;
-      if (typeof callId !== "string") continue;
-      const callInfo = callInfoById.get(callId);
-      if (!callInfo || isProtected(callInfo.itemIdx)) continue;
-      if (protectedToolSet.has(callInfo.toolName)) continue;
-
-      const callTarget = result[callInfo.itemIdx];
-      if (callTarget.kind !== "active_message") continue;
-      if (!Array.isArray(callTarget.message.content)) continue;
-      const contentArr = callTarget.message.content as MessageContentBlock[];
-      const blk = contentArr[callInfo.blockIdx];
-      if (blk && blk.type === "toolCall" && blk.arguments && typeof blk.arguments === "object") {
-        const args = blk.arguments as Record<string, unknown>;
-        for (const [key, val] of Object.entries(args)) {
-          if (typeof val === "string" && val.length > PURGE_ERROR_ARG_THRESHOLD) {
-            args[key] = `[DCP purged: input of failed call older than ${threshold} turns]`;
-          }
-        }
-      }
-    }
-  }
-
-  return result;
 }
 
 type BranchNode = DcpRuntimeState["orderedMessages"][number];
 
 /** Identity fields preserved by content-only transforms (e.g. pi-lens edits). */
 function messageIdentity(message: StandardAgentMessage): string {
-  const toolIds =
-    message.role === "toolResult"
-      ? [message.toolCallId]
-      : message.role === "assistant" && Array.isArray(message.content)
-        ? message.content.flatMap((b) => (b?.type === "toolCall" ? [b.id] : []))
-        : [];
+  const toolIds: string[] = [];
+  if (message.role === "toolResult") toolIds.push(message.toolCallId);
+  if (message.role === "assistant" && Array.isArray(message.content)) {
+    for (const block of message.content) {
+      if (block?.type === "toolCall") toolIds.push(block.id);
+    }
+  }
   return JSON.stringify([message.role, message.timestamp, toolIds]);
 }
 
@@ -465,7 +408,7 @@ function alignBranchMessages(
   return aligned;
 }
 
-type FoldInterval = { block: HydratedDcpBlock; start: number; end: number };
+type FoldInterval = { block: HydratedDcpBlock; end: number };
 
 /**
  * A persisted block owns an inclusive runtime interval, not just a set of
@@ -476,26 +419,22 @@ type FoldInterval = { block: HydratedDcpBlock; start: number; end: number };
 function resolveFoldIntervals(
   aligned: Map<number, BranchNode>,
 ): Map<number, FoldInterval> | undefined {
-  const intervals = new Map<string, FoldInterval>();
-  const ownerAt = new Map<number, string>();
-  for (const [index, node] of aligned) {
-    const block = topLevel(node);
-    if (block.kind !== "block") continue;
-    ownerAt.set(index, block.blockId);
-    const range = intervals.get(block.blockId);
-    if (range) range.end = index;
-    else intervals.set(block.blockId, { block, start: index, end: index });
-  }
-
   const byStart = new Map<number, FoldInterval>();
-  let previousEnd = -1;
-  for (const range of intervals.values()) {
-    if (range.start <= previousEnd) return undefined;
-    for (let i = range.start; i <= range.end; i++) {
-      if (aligned.has(i) && ownerAt.get(i) !== range.block.blockId) return undefined;
+  const seen = new Set<HydratedDcpBlock>();
+  let current: FoldInterval | undefined;
+  for (const [index, node] of aligned) {
+    const owner = topLevel(node);
+    if (owner.kind === "message") {
+      current = undefined;
+    } else if (current?.block === owner) {
+      current.end = index;
+    } else {
+      // The same owner cannot appear again after a different durable slot.
+      if (seen.has(owner)) return undefined;
+      seen.add(owner);
+      current = { block: owner, end: index };
+      byStart.set(index, current);
     }
-    byStart.set(range.start, range);
-    previousEnd = range.end;
   }
   return byStart;
 }
@@ -521,6 +460,101 @@ function isSafeBoundary(messages: StandardAgentMessage[]): boolean {
   return false;
 }
 
+function foldMessages(
+  inputMessages: AgentMessage[],
+  aligned: Map<number, BranchNode>,
+  intervals: Map<number, FoldInterval>,
+  visibleBlocks?: Map<string, VisibleContextBlock>,
+): TaggedMessage[] {
+  // Stage 1: build the one private working copy in request order. Folded intervals collapse into
+  // a single block placeholder; every other message is cloned so no later stage can touch the
+  // request or the raw log.
+  const items: TaggedMessage[] = [];
+
+  /** Append a slot, folding it into the previous one where role alternation requires it. */
+  const append = (item: TaggedMessage): void => {
+    const previous = items.at(-1);
+    if (item.kind === "synthetic_block" && previous?.kind === "synthetic_block") {
+      previous.message = withContent(
+        previous.message,
+        `${String(previous.message.content)}\n\n---\n\n${String(item.message.content)}`,
+      );
+      return;
+    }
+    if (
+      item.kind === "active_message" &&
+      item.message.role === "user" &&
+      previous?.kind === "synthetic_block"
+    ) {
+      // The summaries of the top-level blocks above a user turn become that turn's header, so
+      // adjacent blocks never emit consecutive `user` roles. The slot keeps the user alias and
+      // entry id, which stay the anchors for markers and reminder replay.
+      items[items.length - 1] = {
+        ...item,
+        message: withPrependedText(item.message, String(previous.message.content)),
+      };
+      return;
+    }
+    items.push(item);
+  };
+
+  let coveredThrough = -1;
+  for (let index = 0; index < inputMessages.length; index++) {
+    const raw = inputMessages[index];
+    if (index <= coveredThrough) {
+      // System messages carry Pi's prompt/tool configuration, not conversational history.
+      // Preserve control-plane updates in their original traversal order.
+      if (raw.role === "system") append({ kind: "passthrough", message: structuredClone(raw) });
+      continue;
+    }
+
+    const interval = intervals.get(index);
+    if (interval) {
+      const { block } = interval;
+      append({
+        kind: "synthetic_block",
+        message: {
+          role: "user",
+          content: buildBlockPlaceholderText(block),
+          timestamp: block.createdAt,
+        },
+      });
+      if (visibleBlocks) {
+        // Captured before merging, so a reference still reads exactly the persisted block body.
+        visibleBlocks.set(block.alias, {
+          kind: "block",
+          id: block.blockId,
+          text: block.summary,
+          proseText: block.summary,
+        });
+      }
+      coveredThrough = interval.end;
+      continue;
+    }
+
+    const node = aligned.get(index);
+    if (!node || !isStandardAgentMessage(raw)) {
+      // Unmatched messages outside folded intervals keep their original order and no DCP ID.
+      append({ kind: "passthrough", message: structuredClone(raw) });
+      continue;
+    }
+
+    const cloned = structuredClone(raw);
+    const message = cloned.role === "assistant" ? stripAssistantMessageEcho(cloned) : cloned;
+    if (message.role === "user" && visibleBlocks) {
+      // Captured before a block header is merged in, so a reference points at the user's words.
+      captureVisibleMessage(visibleBlocks, node.alias, node.entryId, message);
+    }
+    append({
+      kind: "active_message",
+      node,
+      message,
+    });
+  }
+
+  return items;
+}
+
 /** Pure projection plus optional proposed write; no tracker mutation, clock read or I/O. */
 export function planContextProjection(
   inputMessages: AgentMessage[],
@@ -528,163 +562,39 @@ export function planContextProjection(
   config: PiDcpConfig,
   options: ProjectContextOptions = {},
 ): NudgeProjectionPlan {
-  const standard = inputMessages.filter(isStandardAgentMessage);
   const aligned = alignBranchMessages(inputMessages, state.orderedMessages);
-  if (!aligned) {
+  const intervals = aligned && resolveFoldIntervals(aligned);
+  if (!aligned || !intervals) {
     // Never fold, tag or replay against a guessed durable identity.
     return { messages: inputMessages };
   }
 
-  const intervals = resolveFoldIntervals(aligned);
-  if (!intervals) return { messages: inputMessages };
-
-  // Stage 1: Fold inclusive runtime intervals in place, preserving order outside them.
-  const stage1: TaggedMessage[] = [];
-  let coveredThrough = -1;
-
-  for (let i = 0; i < inputMessages.length; i++) {
-    const rawMsg = inputMessages[i];
-    if (i <= coveredThrough) {
-      // System messages carry Pi's prompt/tool configuration, not conversational
-      // history. Preserve control-plane updates in their original traversal order.
-      if (rawMsg.role === "system") {
-        stage1.push({ kind: "passthrough", message: deepCloneMessage(rawMsg) });
-      }
-      continue;
-    }
-
-    const interval = intervals.get(i);
-    if (interval) {
-      const { block, end } = interval;
-      stage1.push({
-        kind: "synthetic_block",
-        alias: block.alias,
-        message: {
-          role: "user",
-          content: buildBlockPlaceholderText(block),
-          timestamp: block.createdAt,
-        },
-      });
-      coveredThrough = end;
-      continue;
-    }
-
-    const node = aligned.get(i);
-    if (node && isStandardAgentMessage(rawMsg)) {
-      const cloned = deepCloneMessage(rawMsg);
-      const cleaned = cloned.role === "assistant" ? stripAssistantMessageEcho(cloned) : cloned;
-      stage1.push({
-        kind: "active_message",
-        alias: node.alias,
-        entryId: node.entryId,
-        msgIdx: node.index,
-        message: cleaned,
-      });
-    } else {
-      // Unmatched messages outside folded intervals keep their original order and no DCP ID.
-      stage1.push({ kind: "passthrough", message: deepCloneMessage(rawMsg) });
-    }
-  }
-
-  // Capture logical block/user bodies BEFORE role normalization merges their boundaries.
-  // Non-user messages are refreshed after passive pruning below.
   const visibleBlocks = config.inlineReferences?.enabled
     ? new Map<string, VisibleContextBlock>()
     : undefined;
-  if (visibleBlocks) {
-    for (const item of stage1) {
-      if (item.kind === "synthetic_block") {
-        const block = state.byAlias.get(item.alias);
-        if (block?.kind === "block") {
-          visibleBlocks.set(item.alias, {
-            kind: "block",
-            id: block.blockId,
-            text: block.summary,
-            proseText: block.summary,
-          });
-        }
-      } else if (item.kind === "active_message" && item.message.role === "user") {
-        const text = visibleMessageText(item.message);
-        if (text !== undefined) {
-          const proseText = visibleMessageProseText(item.message);
-          visibleBlocks.set(item.alias, {
-            kind: "message",
-            id: item.entryId,
-            text,
-            ...(proseText !== undefined ? { proseText } : {}),
-          });
-        }
-      }
+  const items = foldMessages(inputMessages, aligned, intervals, visibleBlocks);
+
+  // Stage 2: optional stateless passive pruning (only on active uncompressed messages)
+  applyPassivePruning(items, state, config.passivePruning);
+
+  // Stage 3: capture the remaining visible bodies after pruning but before markers, then inject the
+  // short alias marker on active messages only.
+  for (const item of items) {
+    if (item.kind !== "active_message") continue;
+    if (item.message.role !== "user") {
+      captureVisibleMessage(visibleBlocks, item.node.alias, item.node.entryId, item.message);
     }
+    item.message = withAppendedText(item.message, `\n@${item.node.alias}@`);
   }
 
-  // Stage 1b: Adjacent role normalization for synthetic blocks
-  // Prevents consecutive `user`-role messages when multiple top-level blocks are adjacent
-  // or when a synthetic block immediately precedes an active `user` message.
-  const normalized: TaggedMessage[] = [];
-  for (const item of stage1) {
-    const prev = normalized[normalized.length - 1];
-    if (item.kind === "synthetic_block" && prev?.kind === "synthetic_block") {
-      prev.message = withContent(
-        prev.message,
-        `${String(prev.message.content)}\n\n---\n\n${String(item.message.content)}`,
-      );
-    } else if (
-      item.kind === "active_message" &&
-      item.message.role === "user" &&
-      prev?.kind === "synthetic_block"
-    ) {
-      // Merge the synthetic block summary header above the active user message so role alternation stays valid
-      // while preserving item.alias and item.entryId for Stage 3/4.
-      normalized[normalized.length - 1] = {
-        kind: "active_message",
-        alias: item.alias,
-        entryId: item.entryId,
-        msgIdx: item.msgIdx,
-        message: prependTextToUserMessage(item.message, String(prev.message.content)),
-      };
-    } else {
-      normalized.push(item);
-    }
-  }
-
-  // Stage 2: Optional stateless passive pruning (only on active uncompressed messages)
-  const stage2 = applyPassivePruning(normalized, state, config.passivePruning);
-  if (visibleBlocks) {
-    for (const item of stage2) {
-      if (item.kind !== "active_message" || item.message.role === "user") continue;
-      const text = visibleMessageText(item.message);
-      if (text !== undefined) {
-        const proseText = visibleMessageProseText(item.message);
-        visibleBlocks.set(item.alias, {
-          kind: "message",
-          id: item.entryId,
-          text,
-          ...(proseText !== undefined ? { proseText } : {}),
-        });
-      }
-    }
-  }
-
-  // Stage 3: Short alias marker injection (\n@mN@) on active messages only
-  const stage3: TaggedMessage[] = stage2.map((item) => {
-    if (item.kind === "active_message" && item.alias) {
-      return {
-        ...item,
-        message: appendTextToMessage(item.message, `\n@${item.alias}@`),
-      };
-    }
-    return item;
-  });
-
-  // Replay only at surviving Stage 1 slots. Do this after pruning/tagging so event text
+  // Replay only at surviving Stage 1 slots. This happens after pruning and tagging, so event text
   // is never pruned, normalized with a block/user, or tagged as a persistent message.
   const messages: AgentMessage[] = [];
-  for (const item of stage3) {
+  for (const item of items) {
     let message = item.message;
     const siblings: AgentMessage[] = [];
     if (item.kind === "active_message") {
-      for (const event of state.nudgesByAfterEntryId.get(item.entryId) ?? []) {
+      for (const event of state.nudgesByAfterEntryId.get(item.node.entryId) ?? []) {
         const [anchor, sibling] = deliverNudge([message], 0, event);
         message = anchor;
         if (sibling) siblings.push(sibling);
@@ -694,8 +604,8 @@ export function planContextProjection(
   }
 
   const { contextUsage, nudgeTracker, modelKey, createdAt } = options;
-  const tail = stage3.at(-1);
   const projection = visibleBlocks ? { messages, visibleBlocks } : { messages };
+  const tail = items.at(-1);
   // Pi still measures the pre-fold prompt until a later assistant reports usage.
   // Keep replaying anchored reminders, but neither plan a new one nor advance the watermark.
   if (
@@ -709,11 +619,11 @@ export function planContextProjection(
   const pressure = evaluateNudgePressure(state, config, nudgeTracker, contextUsage, modelKey);
   if (
     createdAt === undefined ||
-    state.nudgesByAfterEntryId.has(tail.entryId) ||
+    state.nudgesByAfterEntryId.has(tail.node.entryId) ||
     // Recovery omits the failed assistant/tool batch. Even if this reveals a different
     // anchor, it is a retry of the preceding request, not a new delivery opportunity.
     state.hasOmittedTail ||
-    !isSafeBoundary(standard)
+    !isSafeBoundary(inputMessages.filter(isStandardAgentMessage))
   )
     return { ...projection, pressure };
 
@@ -722,7 +632,7 @@ export function planContextProjection(
       ? "tail-append"
       : "user-event";
   const pendingNudge = createNudgeEvent(
-    tail.entryId,
+    tail.node.entryId,
     strategy,
     state,
     config,

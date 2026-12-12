@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./id-space.ts";
 import { buildBlockPlaceholderText } from "./projector.ts";
-import type { DcpRuntimeState } from "./types.ts";
+import type { DcpRuntimeState, HydratedDcpBlock } from "./types.ts";
 
 export interface BrowserTopic {
   alias: string;
@@ -37,23 +37,20 @@ export function buildBrowserSnapshot(
   enabled = true,
   options: IdSpaceRenderOptions = {},
 ): BrowserSnapshot {
-  const active = new Set(
-    state.timelineSlots.flatMap((slot) => (slot.kind === "block" ? [slot.blockId] : [])),
-  );
-  const topics = [...state.blocksById.values()].reverse().map((block) => {
-    const parent = block.parent;
-    return {
-      alias: block.alias,
-      title: block.title,
-      status: active.has(block.blockId)
-        ? "active"
-        : parent
-          ? "folded → " + parent.alias
-          : "inactive",
-      markdown: buildBlockPlaceholderText(block),
-    };
-  });
+  const active = new Set(state.timelineSlots);
+  const topics = [...state.blocksById.values()].reverse().map((block) => ({
+    alias: block.alias,
+    title: block.title,
+    status: topicStatus(block, active.has(block)),
+    markdown: buildBlockPlaceholderText(block),
+  }));
   return { idSpace: renderIdSpaceSnapshot(state, options), topics, enabled };
+}
+
+/** A block is active while it owns a timeline slot; otherwise its parent explains the folding. */
+function topicStatus(block: HydratedDcpBlock, active: boolean): string {
+  if (active) return "active";
+  return block.parent ? "folded → " + block.parent.alias : "inactive";
 }
 
 // Content from history is data, not terminal control sequences. Keep Markdown,
@@ -65,17 +62,63 @@ function safeText(text: string): string {
   );
 }
 
+/** Titles are persisted summaries: collapse any layout to a single display line. */
+function oneLine(text: string): string {
+  return safeText(text).replace(/\s+/g, " ");
+}
+
+/** " · 3–17/40" position indicator of one scrollable pane. */
+function rangeLabel(offset: number, rows: number, count: number): string {
+  return ` · ${count > 0 ? offset + 1 : 0}–${Math.min(count, offset + rows)}/${count}`;
+}
+
+/** Theme accessors shared by the panes; built once per render. */
+interface Style {
+  theme: Pick<Theme, "fg" | "bold">;
+  accent(text: string): string;
+  dim(text: string): string;
+}
+
 interface BrowserUI {
   rows(): number;
   refresh(): void;
   close(): void;
-  theme: Pick<Theme, "fg" | "bold">;
+  theme: Style["theme"];
   markdown(text: string, width: number): readonly string[];
+}
+
+/** Scroll state of one pane: content length, viewport height, first visible line. */
+interface Pane {
+  offset: number;
+  rows: number;
+  count: number;
 }
 
 function clamp(n: number, max: number): number {
   return Math.max(0, Math.min(n, Math.max(0, max)));
 }
+
+/**
+ * Keeps a pane's offset inside its content and renders its label line plus visible slice.
+ * `label` receives the position indicator and whether the pane actually scrolls.
+ */
+function slicePane(
+  pane: Pane,
+  content: readonly string[],
+  label: (range: string, scrollable: boolean) => string,
+): string[] {
+  pane.count = content.length;
+  pane.offset = clamp(pane.offset, content.length - pane.rows);
+  const scrollable = pane.rows > 0 && content.length > pane.rows;
+  const lines = [label(rangeLabel(pane.offset, pane.rows, content.length), scrollable)];
+  if (pane.rows > 0) {
+    lines.push(...content.slice(pane.offset, pane.offset + pane.rows));
+  }
+  return lines;
+}
+
+const INDEX_FOOTER = "↑↓ PgUp/PgDn · Enter open · i fold · Tab focus · Esc close";
+const DETAIL_FOOTER = "↑↓ PgUp/PgDn Home/End · Esc back · q close";
 
 /**
  * A single overlay with a collapsible, independently scrollable ID-space header.
@@ -85,16 +128,13 @@ export class DcpBrowser implements Component {
   private expanded = true;
   private focus: "header" | "topics" = "topics";
   private selected = 0;
-  private topicOffset = 0;
-  private headerOffset = 0;
-  private detailOffset = 0;
   private detail = false;
-  private headerCount = 0;
-  private headerRows = 0;
-  private topicRows = 1;
-  private detailCount = 0;
-  private detailRows = 1;
   private cache?: { topic: BrowserTopic; width: number; lines: readonly string[] };
+  private readonly panes = {
+    header: { offset: 0, rows: 0, count: 0 },
+    topics: { offset: 0, rows: 1, count: 0 },
+    detail: { offset: 0, rows: 1, count: 0 },
+  };
 
   constructor(
     private readonly snapshot: BrowserSnapshot,
@@ -108,7 +148,7 @@ export class DcpBrowser implements Component {
   private toggleHeader(): void {
     this.expanded = !this.expanded;
     this.focus = this.expanded ? "header" : "topics";
-    if (!this.expanded) this.headerOffset = 0;
+    if (!this.expanded) this.panes.header.offset = 0;
   }
 
   handleInput(data: string): void {
@@ -132,35 +172,46 @@ export class DcpBrowser implements Component {
       if (this.focus === "header") this.toggleHeader();
       else if (this.snapshot.topics[this.selected]) {
         this.detail = true;
-        this.detailOffset = 0;
+        this.panes.detail.offset = 0;
       }
-    } else {
-      const rows = this.detail
-        ? this.detailRows
-        : this.focus === "header"
-          ? this.headerRows
-          : this.topicRows;
-      const delta = key(Key.up)
-        ? -1
-        : key(Key.down)
-          ? 1
-          : key(Key.pageUp)
-            ? -Math.max(1, rows - 1)
-            : key(Key.pageDown)
-              ? Math.max(1, rows - 1)
-              : 0;
-      const home = key(Key.home),
-        end = key(Key.end);
-      if (!delta && !home && !end) return;
-      const next = (offset: number, max: number) =>
-        clamp(home ? 0 : end ? max : offset + delta, max);
-      if (this.detail)
-        this.detailOffset = next(this.detailOffset, this.detailCount - this.detailRows);
-      else if (this.focus === "header")
-        this.headerOffset = next(this.headerOffset, this.headerCount - this.headerRows);
-      else this.selected = next(this.selected, this.snapshot.topics.length - 1);
+    } else if (!this.scrollBy(key)) {
+      return;
     }
     this.ui.refresh();
+  }
+
+  /** Moves the pane that currently has focus; false when the key moves no viewport. */
+  private scrollBy(key: (id: Parameters<typeof matchesKey>[1]) => boolean): boolean {
+    const pane = this.panes[this.detail ? "detail" : this.focus];
+    const page = Math.max(1, pane.rows - 1);
+    let delta = 0;
+    if (key(Key.up)) delta = -1;
+    else if (key(Key.down)) delta = 1;
+    else if (key(Key.pageUp)) delta = -page;
+    else if (key(Key.pageDown)) delta = page;
+
+    const home = key(Key.home);
+    const end = key(Key.end);
+    if (!delta && !home && !end) return false;
+
+    // The topic index moves its selection; the header and detail panes move their offset.
+    const selecting = pane === this.panes.topics;
+    const max = selecting ? this.snapshot.topics.length - 1 : pane.count - pane.rows;
+    let target = (selecting ? this.selected : pane.offset) + delta;
+    if (home) target = 0;
+    if (end) target = max;
+    if (selecting) this.selected = clamp(target, max);
+    else pane.offset = clamp(target, max);
+    return true;
+  }
+
+  private style(): Style {
+    const { theme } = this.ui;
+    return {
+      theme,
+      accent: (text: string) => theme.fg("accent", text),
+      dim: (text: string) => theme.fg("dim", text),
+    };
   }
 
   render(width: number): string[] {
@@ -169,113 +220,99 @@ export class DcpBrowser implements Component {
     const framed = width >= 4 && height >= 8;
     const innerWidth = Math.max(1, width - (framed ? 2 : 0));
     const innerHeight = height - (framed ? 2 : 0);
-    const { theme } = this.ui;
-    const accent = (s: string) => theme.fg("accent", s);
-    const dim = (s: string) => theme.fg("dim", s);
-    const lines: string[] = [];
+    const style = this.style();
     const topic = this.snapshot.topics[this.selected];
-    const footer = this.detail
-      ? "↑↓ PgUp/PgDn Home/End · Esc back · q close"
-      : "↑↓ PgUp/PgDn · Enter open · i fold · Tab focus · Esc close";
 
-    if (this.detail && topic) {
-      lines.push(
-        accent(theme.bold("#" + topic.alias + " · " + safeText(topic.title).replace(/\s+/g, " "))),
-      );
-      if (!this.cache || this.cache.topic !== topic || this.cache.width !== innerWidth) {
-        this.cache = {
-          topic,
-          width: innerWidth,
-          lines: this.ui.markdown(safeText(topic.markdown), innerWidth),
-        };
-      }
-      const body = this.cache.lines;
-      this.detailCount = body.length;
-      this.detailRows = Math.max(0, innerHeight - 3);
-      this.detailOffset = clamp(this.detailOffset, body.length - this.detailRows);
-      lines.push(
-        dim(
-          topic.status +
-            " · " +
-            (body.length ? this.detailOffset + 1 : 0) +
-            "–" +
-            Math.min(body.length, this.detailOffset + this.detailRows) +
-            "/" +
-            body.length,
-        ),
-      );
-      lines.push(...body.slice(this.detailOffset, this.detailOffset + this.detailRows));
-    } else {
-      lines.push(accent(theme.bold("DCP · Context browser")));
-      const header =
-        (this.expanded ? "▾" : "▸") +
-        " ID Space (i)" +
-        (this.snapshot.enabled ? "" : " · DCP disabled for model");
-      const idLines = safeText(this.snapshot.idSpace)
-        .split("\n")
-        .flatMap((line) => wrapTextWithAnsi(line, innerWidth));
-      this.headerCount = idLines.length;
-      this.headerRows = this.expanded
-        ? Math.min(idLines.length, Math.max(0, Math.floor((innerHeight - 5) / 2)))
-        : 0;
-      this.headerOffset = clamp(this.headerOffset, idLines.length - this.headerRows);
-      const headerSuffix =
-        this.headerRows && idLines.length > this.headerRows
-          ? " · " +
-            (this.headerOffset + 1) +
-            "–" +
-            (this.headerOffset + this.headerRows) +
-            "/" +
-            idLines.length
-          : "";
-      lines.push((this.focus === "header" ? accent : dim)(header + headerSuffix));
-      if (this.headerRows)
-        lines.push(
-          ...idLines.slice(this.headerOffset, this.headerOffset + this.headerRows).map(dim),
-        );
-      lines.push(dim("Topics · " + this.snapshot.topics.length + " · newest first"));
-      this.topicRows = Math.max(0, innerHeight - lines.length - 1);
-      this.selected = clamp(this.selected, this.snapshot.topics.length - 1);
-      if (this.selected < this.topicOffset) this.topicOffset = this.selected;
-      if (this.selected >= this.topicOffset + this.topicRows) {
-        this.topicOffset = this.selected - Math.max(1, this.topicRows) + 1;
-      }
-      this.topicOffset = clamp(this.topicOffset, this.snapshot.topics.length - this.topicRows);
-      if (!this.snapshot.topics.length && this.topicRows)
-        lines.push(dim("No compression records on this branch."));
-      for (
-        let i = this.topicOffset;
-        i < Math.min(this.snapshot.topics.length, this.topicOffset + this.topicRows);
-        i++
-      ) {
-        const row = this.snapshot.topics[i];
-        const selected = i === this.selected;
-        const label =
-          (selected ? "› " : "  ") +
-          "#" +
-          row.alias +
-          " [" +
-          row.status +
-          "] " +
-          safeText(row.title).replace(/\s+/g, " ");
-        lines.push(selected && this.focus === "topics" ? accent(label) : label);
-      }
-    }
-    // Always leave room for the footer in small viewports; never overrun TUI width.
+    const lines =
+      this.detail && topic
+        ? this.renderDetail(topic, innerWidth, innerHeight, style)
+        : this.renderIndex(innerWidth, innerHeight, style);
+
+    // Always leave room for the footer in small viewports; never overrun the TUI width.
     const body = lines.slice(0, Math.max(0, innerHeight - 1));
     while (body.length < innerHeight - 1) body.push("");
-    body.push(dim(footer));
+    body.push(style.dim(this.detail ? DETAIL_FOOTER : INDEX_FOOTER));
     const fit = (line: string) => {
       const text = truncateToWidth(line, innerWidth, "");
       return text + " ".repeat(Math.max(0, innerWidth - visibleWidth(text)));
     };
     if (!framed) return body.map(fit);
-    const border = (s: string) => theme.fg("border", s);
+
+    const border = (text: string) => style.theme.fg("border", text);
     return [
       border("┌" + "─".repeat(innerWidth) + "┐"),
       ...body.map((line) => border("│") + fit(line) + border("│")),
       border("└" + "─".repeat(innerWidth) + "┘"),
     ];
+  }
+
+  /** Exact Markdown of the selected block, scrolled independently of the index. */
+  private renderDetail(
+    topic: BrowserTopic,
+    innerWidth: number,
+    innerHeight: number,
+    style: Style,
+  ): string[] {
+    const title = style.accent(style.theme.bold(`#${topic.alias} · ${oneLine(topic.title)}`));
+    if (!this.cache || this.cache.topic !== topic || this.cache.width !== innerWidth) {
+      this.cache = {
+        topic,
+        width: innerWidth,
+        lines: this.ui.markdown(safeText(topic.markdown), innerWidth),
+      };
+    }
+
+    this.panes.detail.rows = Math.max(0, innerHeight - 3);
+    const range = (indicator: string) => style.dim(topic.status + indicator);
+    return [title, ...slicePane(this.panes.detail, this.cache.lines, range)];
+  }
+
+  /** Collapsible ID-space header plus the newest-first topic index. */
+  private renderIndex(innerWidth: number, innerHeight: number, style: Style): string[] {
+    const { accent, dim } = style;
+    const lines = [accent(style.theme.bold("DCP · Context browser"))];
+
+    const header =
+      (this.expanded ? "▾" : "▸") +
+      " ID Space (i)" +
+      (this.snapshot.enabled ? "" : " · DCP disabled for model");
+    const idLines = safeText(this.snapshot.idSpace)
+      .split("\n")
+      .flatMap((line) => wrapTextWithAnsi(line, innerWidth));
+    const headerPane = this.panes.header;
+    headerPane.rows = this.expanded
+      ? Math.min(idLines.length, Math.max(0, Math.floor((innerHeight - 5) / 2)))
+      : 0;
+    const headerStyle = this.focus === "header" ? accent : dim;
+    const [label, ...visible] = slicePane(headerPane, idLines, (range, scrollable) =>
+      headerStyle(header + (scrollable ? range : "")),
+    );
+    lines.push(label, ...visible.map(dim));
+
+    // The topic list takes the rows left below the header and follows the selection.
+    const topics = this.panes.topics;
+    lines.push(dim("Topics · " + this.snapshot.topics.length + " · newest first"));
+    topics.count = this.snapshot.topics.length;
+    topics.rows = Math.max(0, innerHeight - lines.length - 1);
+    this.selected = clamp(this.selected, topics.count - 1);
+    if (this.selected < topics.offset) topics.offset = this.selected;
+    else if (this.selected >= topics.offset + topics.rows) {
+      topics.offset = this.selected - Math.max(1, topics.rows) + 1;
+    }
+    topics.offset = clamp(topics.offset, topics.count - topics.rows);
+    if (!topics.count && topics.rows) lines.push(dim("No compression records on this branch."));
+    for (let i = topics.offset; i < Math.min(topics.count, topics.offset + topics.rows); i++) {
+      lines.push(this.topicLabel(i, accent));
+    }
+    return lines;
+  }
+
+  private topicLabel(index: number, accent: (text: string) => string): string {
+    const row = this.snapshot.topics[index];
+    const selected = index === this.selected;
+    const label =
+      (selected ? "› " : "  ") + "#" + row.alias + " [" + row.status + "] " + oneLine(row.title);
+    return selected && this.focus === "topics" ? accent(label) : label;
   }
 }
 
