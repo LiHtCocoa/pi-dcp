@@ -31,7 +31,7 @@ demand (see [Recall](#recall--expanding-blocks-back)).
 
 | Piece | What it does |
 | --- | --- |
-| Verified kernel | Dafny 4.11.0 fold/projection/delivery core (`Core.dfy`, `Kernel.dfy`, `Proofs.dfy`) compiled to checked-in `build/core.cjs` |
+| Verified kernel | Dafny 4.11.0 fold/projection/delivery core (`kernel/*.dfy`) compiled to checked-in `build/core.cjs` |
 | `compress` tool | Folds a contiguous range of messages (`@mN@`) and/or top-level blocks (`#bK`) into one block |
 | ID space | `@mN@` for branch-local messages, `#bK` for top-level blocks; both assigned monotonically per branch |
 | Persistence | Branch-local custom entries: `pi-dcp:block`, `pi-dcp:nudge` and `pi-dcp:user-origin` |
@@ -393,9 +393,9 @@ current branch. Blocks may nest freely; `depth` is derived, never supplied.
 
 ## Formally verified kernel
 
-Core state-machine invariants are specified and proved in Dafny 4.11.0 (`Core.dfy`, `Kernel.dfy`,
-`Proofs.dfy`, `Demo.dfy`) and compiled into the deterministic checked-in runtime `build/core.cjs`
-via `src/kernel.ts`:
+Core state-machine invariants are specified and proved in Dafny 4.11.0 (`kernel/Core.dfy`,
+`kernel/Kernel.dfy`, `kernel/Proofs.dfy`, `kernel/Demo.dfy`) and compiled into the deterministic
+checked-in runtime `build/core.cjs` via `src/kernel.ts`:
 
 * Partition ownership & contiguity (`P1`), frame & protected-suffix preservation (`P2`), tool-call/result
   pair atomicity (`P3`), monotonic revision staleness (`P4`), deterministic prefix replay (`P5`),
@@ -403,8 +403,9 @@ via `src/kernel.ts`:
 * Alignment-checked projection plans, leak-free recall slicing, inline-scope identity resolution,
   passive pruning eligibility, and at-most-once nudge delivery gating.
 
-See [SPEC.md](./SPEC.md) for theorem mappings and host assumptions, and [CONTRACTS.md](./CONTRACTS.md)
-for the end-to-end acceptance matrix between the kernel and the TypeScript/Pi adapter.
+See [docs/SPEC.md](./docs/SPEC.md) for theorem mappings and host assumptions, and
+[docs/CONTRACTS.md](./docs/CONTRACTS.md) for the end-to-end acceptance matrix between the kernel
+and the TypeScript/Pi adapter.
 
 ## Development
 
@@ -418,19 +419,23 @@ npm run format     # Format .dfy (Dafny) and .ts/.mjs (Prettier)
 npm run size       # Physical line counts across src, kernel, proof, tests, generatedRuntime
 ```
 
-When editing `Core.dfy` or `Kernel.dfy`, install Dafny 4.11.0, run `npm run build`, and commit the
-updated LF-normalized `build/core.cjs` (verified by `git diff --exit-code build/core.cjs` in CI).
+When editing `kernel/Core.dfy` or `kernel/Kernel.dfy`, install Dafny 4.11.0, run `npm run build`,
+and commit the updated LF-normalized `build/core.cjs` (verified by `git diff --exit-code build/core.cjs`
+in CI).
 
 Layout:
 
 ```text
-Core.dfy              # pure fold state machine & partition semantics
-Kernel.dfy            # executable kernel API compiled to build/core.cjs
-Proofs.dfy            # Dafny proofs (P1–P7, projection, recall, pruning, delivery)
-Demo.dfy              # executable counterexample witnesses
-SPEC.md               # formal specification & host assumptions
-CONTRACTS.md          # kernel / refinement / host / product contract matrix
-build/core.cjs        # pre-built LF-normalized JS kernel (checked in, zero-build install)
+kernel/
+  Core.dfy            # pure fold state machine & partition semantics
+  Kernel.dfy          # executable kernel API compiled to build/core.cjs
+  Proofs.dfy          # Dafny proofs (P1–P7, projection, recall, pruning, delivery)
+  Demo.dfy            # executable counterexample witnesses
+docs/
+  SPEC.md             # formal specification & host assumptions
+  CONTRACTS.md        # kernel / refinement / host / product contract matrix
+build/
+  core.cjs            # pre-built LF-normalized JS kernel (checked in, zero-build install)
 src/
   index.ts            # extension entry: hooks + compress tool + /dcp command
   kernel.ts           # narrow ABI adapter over build/core.cjs

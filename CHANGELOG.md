@@ -4,8 +4,9 @@
 
 ### Added
 
-- **Dafny-verified fold kernel** (`Core.dfy`, `Kernel.dfy`, `Proofs.dfy`, `Demo.dfy`, `SPEC.md`,
-  `CONTRACTS.md`). Core invariants for range authorization, tool-pair atomicity, monotonic
+- **Dafny-verified fold kernel** (`kernel/Core.dfy`, `kernel/Kernel.dfy`, `kernel/Proofs.dfy`,
+  `kernel/Demo.dfy`, `docs/SPEC.md`, `docs/CONTRACTS.md`). Core invariants for range authorization,
+  tool-pair atomicity, monotonic
   revisions, contiguous partition ownership, projection alignment, recall slicing, inline-scope
   identity checks, passive pruning eligibility, and at-most-once nudge delivery are formally
   verified with Dafny 4.11.0 (`dafny audit` 0 findings, 99 verified proof obligations).

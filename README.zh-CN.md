@@ -28,7 +28,7 @@ m21..m48  ──compress──▶  #b2  "修复与验证"
 
 | 部件 | 作用 |
 | --- | --- |
-| 形式化验证内核 | Dafny 4.11.0 证明的折叠/投影/投递核心（`Core.dfy`、`Kernel.dfy`、`Proofs.dfy`），预编译为随包提交的 `build/core.cjs` |
+| 形式化验证内核 | Dafny 4.11.0 证明的折叠/投影/投递核心（`kernel/*.dfy`），预编译为随包提交的 `build/core.cjs` |
 | `compress` 工具 | 把一段连续的消息（`@mN@`）和/或顶层块（`#bK`）折叠成一个块 |
 | ID 空间 | `@mN@` 为分支内消息号，`#bK` 为顶层块号，均按分支单调分配 |
 | 持久化 | 分支局部 custom entry：`pi-dcp:block`、`pi-dcp:nudge` 与 `pi-dcp:user-origin`（schema v1） |
@@ -361,14 +361,14 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 ## 形式化验证内核
 
-核心状态机不变量使用 Dafny 4.11.0 规约并证明（`Core.dfy`、`Kernel.dfy`、`Proofs.dfy`、`Demo.dfy`），
+核心状态机不变量使用 Dafny 4.11.0 规约并证明（`kernel/Core.dfy`、`kernel/Kernel.dfy`、`kernel/Proofs.dfy`、`kernel/Demo.dfy`），
 编译为确定性、LF 归一化的 `build/core.cjs`，经 `src/kernel.ts` 接入运行时：
 
 * 分区唯一归属与连续性（`P1`）、选区外不变与保护后缀隔离（`P2`）、工具调用/结果配对原子性（`P3`）、
   单调版本防过期提交（`P4`）、确定性前缀重放（`P5`）、折叠严格进展（`P6`）以及精确授权等价（`P7`）。
 * 对齐校验投影计划、无泄漏召回切片、内联引用身份核对、被动裁剪资格与至多一次提醒投递门控。
 
-定理映射与宿主前提见 [SPEC.md](./SPEC.md)，内核与 TS/Pi 适配层的端到端验收矩阵见 [CONTRACTS.md](./CONTRACTS.md)。
+定理映射与宿主前提见 [docs/SPEC.md](./docs/SPEC.md)，内核与 TS/Pi 适配层的端到端验收矩阵见 [docs/CONTRACTS.md](./docs/CONTRACTS.md)。
 
 ## 开发
 
@@ -382,19 +382,22 @@ npm run format     # 格式化 .dfy（Dafny）与 .ts/.mjs（Prettier）
 npm run size       # 统计 src、kernel、proof、tests、generatedRuntime 物理行数
 ```
 
-修改 `Core.dfy` 或 `Kernel.dfy` 时，请安装 Dafny 4.11.0、运行 `npm run build` 并一并提交更新后的
+修改 `kernel/Core.dfy` 或 `kernel/Kernel.dfy` 时，请安装 Dafny 4.11.0、运行 `npm run build` 并一并提交更新后的
 `build/core.cjs`（CI 会执行 `git diff --exit-code build/core.cjs` 校验一致性）。
 
 目录结构：
 
 ```text
-Core.dfy              # 纯折叠状态机与分区语义
-Kernel.dfy            # 编译到 build/core.cjs 的可执行核接口
-Proofs.dfy            # Dafny 证明（P1–P7、投影、召回、裁剪、投递）
-Demo.dfy              # 可执行反例见证
-SPEC.md               # 形式化规约与宿主假设
-CONTRACTS.md          # 内核 / 精化 / 宿主 / 产品契约矩阵
-build/core.cjs        # 预编译的 LF 归一化 JS 内核（随仓库提交，用户零构建安装）
+kernel/
+  Core.dfy            # 纯折叠状态机与分区语义
+  Kernel.dfy          # 编译到 build/core.cjs 的可执行核接口
+  Proofs.dfy          # Dafny 证明（P1–P7、投影、召回、裁剪、投递）
+  Demo.dfy            # 可执行反例见证
+docs/
+  SPEC.md             # 形式化规约与宿主假设
+  CONTRACTS.md        # 内核 / 精化 / 宿主 / 产品契约矩阵
+build/
+  core.cjs            # 预编译的 LF 归一化 JS 内核（随仓库提交，用户零构建安装）
 src/
   index.ts            # 扩展入口：钩子 + compress 工具 + /dcp 命令
   kernel.ts           # build/core.cjs 的薄 ABI 适配层

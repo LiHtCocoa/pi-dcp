@@ -1,18 +1,18 @@
 # Product contract matrix
 
 This document defines the acceptance boundary for `pi-dcp` v2.0.0. It separates the formally
-verified Dafny fold kernel (`Core.dfy`, `Kernel.dfy`, `Proofs.dfy`) from the TypeScript/Pi adapter
+verified Dafny fold kernel (`kernel/Core.dfy`, `kernel/Kernel.dfy`, `kernel/Proofs.dfy`) from the TypeScript/Pi adapter
 layer (`src/`). A feature is accepted only when both its kernel invariants (where applicable) and
 its observable adapter/host behavior have explicit evidence.
 
 ## Architecture & Verification Baseline
 
 - **Handwritten runtime**: 14 flat TypeScript modules under `src/` (2,791 physical lines) + 227
-  lines of Dafny kernel (`Core.dfy`, `Kernel.dfy`) = 3,018 handwritten runtime lines, compiled to a
+  lines of Dafny kernel (`kernel/Core.dfy`, `kernel/Kernel.dfy`) = 3,018 handwritten runtime lines, compiled to a
   deterministic checked-in `build/core.cjs` artifact (LF-normalized; zero build step for end users).
 - **Formal verification**: Dafny 4.11.0 (`dafny audit` 0 findings; 99 proof obligations verified in
-  `Proofs.dfy`; 9 executable counterexample/witness checks in `Demo.dfy`; 22 build checks in
-  `Kernel.dfy`). See [SPEC.md](./SPEC.md) for theorem mappings (`P1`–`P7`) and host assumptions.
+  `kernel/Proofs.dfy`; 9 executable counterexample/witness checks in `kernel/Demo.dfy`; 22 build checks in
+  `kernel/Kernel.dfy`). See [SPEC.md](./SPEC.md) for theorem mappings (`P1`–`P7`) and host assumptions.
 - **Automated test suites**:
   - `test/refinement.test.ts` — finite-model refinement checks bridging the TypeScript adapter and
     Dafny kernel preconditions.
@@ -34,7 +34,7 @@ its observable adapter/host behavior have explicit evidence.
 
 | Area | Minimum observable contract | Required evidence | Status |
 | --- | --- | --- | --- |
-| Fold selection | IDs resolve from the current branch; ranges are chronological, non-empty, and do not split tool-call/result ownership. | Kernel + adversarial refinement cases | Covered (`Proofs.dfy`, `test/refinement.test.ts`, `test/contracts.test.ts`) |
+| Fold selection | IDs resolve from the current branch; ranges are chronological, non-empty, and do not split tool-call/result ownership. | Kernel + adversarial refinement cases | Covered (`kernel/Proofs.dfy`, `test/refinement.test.ts`, `test/contracts.test.ts`) |
 | Fold transaction | A valid request appends exactly one durable block; invalid, stale, missing-edge, or aborted requests do not mutate the branch. | Product and host tests | Covered (`test/contracts.test.ts`, `test/interop.test.ts`, `scripts/host.mjs`) |
 | Projection | Folded messages disappear from active context; summaries and retained messages survive edits, branch changes, compaction, sparse records, and nested blocks without leakage. | Refinement and product tests | Covered (`test/refinement.test.ts`, `test/contracts.test.ts`, `test/projector.test.ts`) |
 | Persistence/reload | Rebuilding from the Pi branch gives the same ID space, ownership, projection, and block visibility as the live session. | Host test with fresh session/reload | Covered (`test/contracts.test.ts`, `test/tree-store.test.ts`) |

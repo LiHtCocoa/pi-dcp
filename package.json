@@ -30,9 +30,9 @@
   "files": [
     "src",
     "build/core.cjs",
-    "Core.dfy",
-    "Kernel.dfy",
-    "SPEC.md",
+    "kernel/Core.dfy",
+    "kernel/Kernel.dfy",
+    "docs/SPEC.md",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -47,18 +47,18 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "verify": "dafny verify Proofs.dfy --verify-included-files",
-    "build": "dafny build Kernel.dfy -t js -o build/core.js --spill-translation --verify-included-files && node scripts/link.mjs",
-    "demo": "dafny run Demo.dfy -t js --verify-included-files",
+    "verify": "dafny verify kernel/Proofs.dfy --verify-included-files",
+    "build": "dafny build kernel/Kernel.dfy -t js -o build/core.js --spill-translation --verify-included-files && node scripts/link.mjs",
+    "demo": "dafny run kernel/Demo.dfy -t js --verify-included-files",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "host": "node scripts/host.mjs",
     "size": "node scripts/size.mjs",
-    "format": "dafny format Core.dfy Kernel.dfy Proofs.dfy Demo.dfy && prettier --write src test scripts vitest.config.ts",
+    "format": "dafny format kernel/Core.dfy kernel/Kernel.dfy kernel/Proofs.dfy kernel/Demo.dfy && prettier --write src test scripts vitest.config.ts",
     "format:check": "prettier --check src test scripts vitest.config.ts",
     "check:js": "npm run format:check && npm run typecheck && npm test && npm run host && npm run size",
-    "check": "dafny format --check Core.dfy Kernel.dfy Proofs.dfy Demo.dfy && dafny audit Proofs.dfy && npm run verify && npm run demo && npm run build && npm run check:js"
+    "check": "dafny format --check kernel/Core.dfy kernel/Kernel.dfy kernel/Proofs.dfy kernel/Demo.dfy && dafny audit kernel/Proofs.dfy && npm run verify && npm run demo && npm run build && npm run check:js"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

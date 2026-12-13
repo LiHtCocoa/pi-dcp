@@ -5,12 +5,12 @@
   `npm run check` (Dafny format/audit/verify/demo/build, Prettier, strict TypeScript, Vitest, Pi
   host smoke, and `size`). When editing only TypeScript/tests/docs without changing `.dfy` files
   and without Dafny installed, `npm run check:js` runs the full JS/TS/host check suite.
-- Keep the formal kernel in `Core.dfy` / `Kernel.dfy` (proofs in `Proofs.dfy`, counterexample
-  witnesses in `Demo.dfy`), TypeScript adapter code in `src/`, tests and fixtures in `test/`, and
-  development automation in `scripts/`.
-- Whenever `Core.dfy` or `Kernel.dfy` changes, run `npm run build` and commit the updated
-  LF-normalized `build/core.cjs`. CI runs `git diff --exit-code build/core.cjs` to ensure the
-  checked-in runtime matches the verified Dafny sources.
+- Keep the formal kernel in `kernel/` (`kernel/Core.dfy`, `kernel/Kernel.dfy`, `kernel/Proofs.dfy`,
+  `kernel/Demo.dfy`), formal specification and contract docs in `docs/`, TypeScript adapter code in
+  `src/`, tests and fixtures in `test/`, and development automation in `scripts/`.
+- Whenever `kernel/Core.dfy` or `kernel/Kernel.dfy` changes, run `npm run build` and commit the
+  updated LF-normalized `build/core.cjs`. CI runs `git diff --exit-code build/core.cjs` to ensure
+  the checked-in runtime matches the verified Dafny sources.
 - Keep Pi hooks and side effects at the boundary; separate persisted IDs from branch-local
   projections. Prefer domain names and small typed functions over generic helpers or parallel
   state caches.
@@ -19,8 +19,9 @@
   Explain invariants, recovery paths, and ordering, not what a line already says. Never trade type
   safety, failure handling, branch compatibility, or tests for brevity.
 - Compare `npm run size` after formatting both revisions with the same settings. It reports
-  physical line counts across `src`, `kernel` (`Core.dfy` + `Kernel.dfy`), `handwrittenRuntime`
-  (`src + kernel`), `proof` (`Proofs.dfy`), `demo`, `tests`, `scripts`, and `generatedRuntime`
+  physical line counts across `src`, `kernel` (`kernel/Core.dfy` + `kernel/Kernel.dfy`),
+  `handwrittenRuntime` (`src + kernel`), `proof` (`kernel/Proofs.dfy`), `demo`, `tests`, `scripts`,
+  and `generatedRuntime`
   (`build/core.cjs`). No formatter escapes, packing statements, moving logic outside the count, or
   dropping useful comments to hit a number. Size is a review signal, not a gate; report actual
   counts honestly.
