@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { isHumanUserMessage, topLevel } from "./tree-store.ts";
+import { toolCalls } from "./tree-store.ts";
 import { BASE_PROTECTED_TOOLS } from "./config.ts";
 import {
   createNudgeEvent,
@@ -17,6 +17,7 @@ import {
   type PiDcpConfig,
   type StandardAgentMessage,
   type VisibleContextBlock,
+  type TimelineSlot,
   isStandardAgentMessage,
 } from "./types.ts";
 
@@ -190,62 +191,27 @@ function extractWritePath(args: Record<string, unknown> | undefined): string | n
     : null;
 }
 
-/** A `toolCall` block's live arguments, reachable from the projected slot that carries it. */
-interface ToolCallSite {
-  itemIdx: number;
-  toolName: string;
-  args: Record<string, unknown>;
-}
-
-/** Index tool call arguments by call id; pruning rules rewrite these very objects. */
-function indexToolCallSites(items: TaggedMessage[]): Map<string, ToolCallSite> {
-  const calls = new Map<string, ToolCallSite>();
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (item.kind !== "active_message" || item.message.role !== "assistant") continue;
-    if (!Array.isArray(item.message.content)) continue;
-    for (const block of item.message.content) {
-      if (block?.type !== "toolCall" || typeof block.id !== "string") continue;
-      calls.set(block.id, {
-        itemIdx: i,
-        toolName: typeof block.name === "string" ? block.name : "",
-        args:
-          block.arguments && typeof block.arguments === "object"
-            ? (block.arguments as Record<string, unknown>)
-            : {},
-      });
+// Read arguments from the projected copy, never the persisted exchange: an upstream
+// extension may have edited the content without changing the aligned call IDs.
+function indexVisibleCalls(items: TaggedMessage[], protectedTools: Set<string>) {
+  const sites = new Map<
+    string,
+    { item: TaggedMessage; name: string; args: Record<string, unknown> }
+  >();
+  for (const item of items) {
+    if (item.kind !== "active_message") continue;
+    for (const call of toolCalls(item.message)) {
+      if (typeof call.id !== "string") continue;
+      const name = typeof call.name === "string" ? call.name : "";
+      if (protectedTools.has(name)) {
+        sites.delete(call.id);
+        continue;
+      }
+      const args = call.arguments && typeof call.arguments === "object" ? call.arguments : {};
+      sites.set(call.id, { item, name, args });
     }
   }
-  return calls;
-}
-
-/** Human user turns that follow each slot; a slot is protected while that count is small. */
-function humanTurnsAfter(items: TaggedMessage[], state: DcpRuntimeState): number[] {
-  const turnsAfter = new Array<number>(items.length);
-  let laterTurns = 0;
-  for (let i = items.length - 1; i >= 0; i--) {
-    turnsAfter[i] = laterTurns;
-    const item = items[i];
-    if (item.kind === "active_message" && isHumanUserMessage(state, item.node)) {
-      laterTurns++;
-    }
-  }
-  return turnsAfter;
-}
-
-type ToolResultMessage = Extract<StandardAgentMessage, { role: "toolResult" }>;
-
-/** `tool::canonicalArgs` of the call a tool result answers, or undefined when not dedupable. */
-function dedupeSignature(
-  result: ToolResultMessage,
-  calls: Map<string, ToolCallSite>,
-  protectedTools: Set<string>,
-): string | undefined {
-  const callId = result.toolCallId;
-  if (typeof callId !== "string") return undefined;
-  const call = calls.get(callId);
-  if (!call || protectedTools.has(call.toolName)) return undefined;
-  return `${call.toolName}::${canonicalJson(call.args)}`;
+  return sites;
 }
 
 /**
@@ -254,22 +220,17 @@ function dedupeSignature(
  * messages are never touched. Protects the most recent `protectedRecentTurns` human turns and
  * any tool listed in `protectedTools` (always including `compress`).
  */
-function applyPassivePruning(
-  items: TaggedMessage[],
-  state: DcpRuntimeState,
-  config: PiDcpConfig["passivePruning"],
-): void {
+function applyPassivePruning(items: TaggedMessage[], config: PiDcpConfig["passivePruning"]): void {
   if (!config.enabled) return;
 
   const protectedTools = new Set<string>([
     ...BASE_PROTECTED_TOOLS,
     ...(config.protectedTools ?? []),
   ]);
-  const turnsAfter = humanTurnsAfter(items, state);
-  // Non-tagged slots and the newest turns are never pruned; 0 disables turn protection.
-  const prunable = (idx: number): boolean =>
-    items[idx].kind === "active_message" && turnsAfter[idx] >= config.protectedRecentTurns;
-  const calls = indexToolCallSites(items);
+  // Only visible durable messages carry a turn distance; injected items never qualify.
+  const prunable = (item: TaggedMessage) =>
+    item.kind === "active_message" && item.node.laterTurns >= config.protectedRecentTurns;
+  const calls = indexVisibleCalls(items, protectedTools);
 
   // Rules 1 and 2 share one reverse traversal: when the newest occurrence of an operation is
   // seen first, every earlier occurrence of it is the stale one and gets overwritten in place.
@@ -282,9 +243,10 @@ function applyPassivePruning(
     if (item.message.role === "toolResult") {
       // Rule 1: identical (toolName + canonical args) results keep only the latest text.
       if (!config.deduplicateTools) continue;
-      const signature = dedupeSignature(item.message, calls, protectedTools);
-      if (signature === undefined) continue;
-      if (seenSignatures.has(signature) && prunable(i)) {
+      const call = calls.get(item.message.toolCallId);
+      if (!call) continue;
+      const signature = `${call.name}::${canonicalJson(call.args)}`;
+      if (seenSignatures.has(signature) && prunable(item)) {
         item.message = withContent(item.message, [{ type: "text", text: DEDUPED_RESULT_TEXT }]);
       }
       seenSignatures.add(signature);
@@ -293,18 +255,13 @@ function applyPassivePruning(
 
     // Rule 2: an earlier `write` to a file written again later loses its `content` argument.
     if (!config.supersedeWrites || protectedTools.has("write")) continue;
-    if (item.message.role !== "assistant" || !Array.isArray(item.message.content)) continue;
-    // Blocks of one message are written in order too: the last write to a path is the survivor.
-    for (let b = item.message.content.length - 1; b >= 0; b--) {
-      const block = item.message.content[b];
-      if (block?.type !== "toolCall" || block.name !== "write") continue;
-      const args =
-        block.arguments && typeof block.arguments === "object"
-          ? (block.arguments as Record<string, unknown>)
-          : undefined;
+    // Writes in one batch also supersede earlier writes in the same batch.
+    for (const call of toolCalls(item.message).reverse()) {
+      if (call.name !== "write") continue;
+      const args = call.arguments;
       const filePath = extractWritePath(args);
       if (!args || !filePath) continue;
-      if (seenWritePaths.has(filePath) && prunable(i) && "content" in args) {
+      if (seenWritePaths.has(filePath) && prunable(item) && "content" in args) {
         args.content = SUPERSEDED_WRITE_TEXT;
       }
       seenWritePaths.add(filePath);
@@ -315,14 +272,12 @@ function applyPassivePruning(
   // input arguments above the size threshold, in both the call and its own turn.
   if (!config.purgeErrors) return;
   const threshold = Math.max(1, config.purgeErrorAfterTurns);
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
+  for (const item of items) {
     if (item.kind !== "active_message" || item.message.role !== "toolResult") continue;
-    if (item.message.isError !== true || !prunable(i)) continue;
-    if (turnsAfter[i] < threshold) continue;
-    const callId = item.message.toolCallId;
-    const call = typeof callId === "string" ? calls.get(callId) : undefined;
-    if (!call || !prunable(call.itemIdx) || protectedTools.has(call.toolName)) continue;
+    if (item.message.isError !== true || !prunable(item)) continue;
+    if (item.node.laterTurns < threshold) continue;
+    const call = calls.get(item.message.toolCallId);
+    if (!call || !prunable(call.item)) continue;
     for (const [key, value] of Object.entries(call.args)) {
       if (typeof value === "string" && value.length > PURGE_ERROR_ARG_THRESHOLD) {
         call.args[key] = `[DCP purged: input of failed call older than ${threshold} turns]`;
@@ -335,13 +290,10 @@ type BranchNode = DcpRuntimeState["orderedMessages"][number];
 
 /** Identity fields preserved by content-only transforms (e.g. pi-lens edits). */
 function messageIdentity(message: StandardAgentMessage): string {
-  const toolIds: string[] = [];
-  if (message.role === "toolResult") toolIds.push(message.toolCallId);
-  if (message.role === "assistant" && Array.isArray(message.content)) {
-    for (const block of message.content) {
-      if (block?.type === "toolCall") toolIds.push(block.id);
-    }
-  }
+  const toolIds =
+    message.role === "toolResult"
+      ? [message.toolCallId]
+      : toolCalls(message).map((call) => call.id);
   return JSON.stringify([message.role, message.timestamp, toolIds]);
 }
 
@@ -366,19 +318,19 @@ function groupBy<T>(items: Iterable<T>, key: (item: T) => string): Map<string, T
 function alignBranchMessages(
   inputMessages: AgentMessage[],
   nodes: BranchNode[],
-): Map<number, BranchNode> | undefined {
+): number[] | undefined {
   const candidates = inputMessages.flatMap((message, index) =>
     isStandardAgentMessage(message) ? [{ message, index }] : [],
   );
   const byIdentity = groupBy(candidates, ({ message }) => messageIdentity(message));
   const expected = groupBy(nodes, ({ message }) => messageIdentity(message));
-  const positions = new Map<string, number>();
+  const positions = new Array<number>(nodes.length);
 
   for (const [identity, originals] of expected) {
     const matches = byIdentity.get(identity);
     if (!matches || matches.length < originals.length) return undefined;
     if (originals.length === 1 && matches.length === 1) {
-      positions.set(originals[0].entryId, matches[0].index);
+      positions[originals[0].index] = matches[0].index;
       continue;
     }
 
@@ -392,51 +344,15 @@ function alignBranchMessages(
       // Extra identical candidates are indistinguishable from the durable message.
       if (!matching || matching.length !== group.length) return undefined;
       for (let i = 0; i < group.length; i++) {
-        positions.set(group[i].entryId, matching[i].index);
+        positions[group[i].index] = matching[i].index;
       }
     }
   }
 
-  const aligned = new Map<number, BranchNode>();
-  let previous = -1;
-  for (const node of nodes) {
-    const index = positions.get(node.entryId);
-    if (index === undefined || index <= previous) return undefined;
-    aligned.set(index, node);
-    previous = index;
+  for (let i = 1; i < positions.length; i++) {
+    if (positions[i] <= positions[i - 1]) return undefined;
   }
-  return aligned;
-}
-
-type FoldInterval = { block: HydratedDcpBlock; end: number };
-
-/**
- * A persisted block owns an inclusive runtime interval, not just a set of
- * matched messages. Its first/last surviving leaf entries anchor the interval;
- * intervening injected conversation messages are covered without assigning IDs.
- * Reject corrupt overlapping/non-contiguous ownership before removing anything.
- */
-function resolveFoldIntervals(
-  aligned: Map<number, BranchNode>,
-): Map<number, FoldInterval> | undefined {
-  const byStart = new Map<number, FoldInterval>();
-  const seen = new Set<HydratedDcpBlock>();
-  let current: FoldInterval | undefined;
-  for (const [index, node] of aligned) {
-    const owner = topLevel(node);
-    if (owner.kind === "message") {
-      current = undefined;
-    } else if (current?.block === owner) {
-      current.end = index;
-    } else {
-      // The same owner cannot appear again after a different durable slot.
-      if (seen.has(owner)) return undefined;
-      seen.add(owner);
-      current = { block: owner, end: index };
-      byStart.set(index, current);
-    }
-  }
-  return byStart;
+  return positions;
 }
 
 /** No halfway tool batch may be split by a standalone reminder. */
@@ -454,7 +370,7 @@ function isSafeBoundary(messages: StandardAgentMessage[]): boolean {
     }
     if (message.role !== "assistant" || !Array.isArray(message.content)) return false;
     if (message.stopReason === "error" || message.stopReason === "aborted") return false;
-    const callIds = message.content.flatMap((b) => (b?.type === "toolCall" ? [b.id] : []));
+    const callIds = toolCalls(message).map((call) => call.id);
     return callIds.length === resultIds.size && callIds.every((id) => resultIds.delete(id));
   }
   return false;
@@ -462,8 +378,8 @@ function isSafeBoundary(messages: StandardAgentMessage[]): boolean {
 
 function foldMessages(
   inputMessages: AgentMessage[],
-  aligned: Map<number, BranchNode>,
-  intervals: Map<number, FoldInterval>,
+  timeline: TimelineSlot[],
+  positions: number[],
   visibleBlocks?: Map<string, VisibleContextBlock>,
 ): TaggedMessage[] {
   // Stage 1: build the one private working copy in request order. Folded intervals collapse into
@@ -498,6 +414,7 @@ function foldMessages(
     items.push(item);
   };
 
+  let nextSlot = 0;
   let coveredThrough = -1;
   for (let index = 0; index < inputMessages.length; index++) {
     const raw = inputMessages[index];
@@ -508,9 +425,17 @@ function foldMessages(
       continue;
     }
 
-    const interval = intervals.get(index);
-    if (interval) {
-      const { block } = interval;
+    // The branch already partitions retained messages into contiguous slots. Match only
+    // their endpoints to the request; injected conversation inside a block folds with it.
+    const slot = timeline[nextSlot];
+    const first = slot?.kind === "block" ? slot.leaves[0] : slot;
+    if (!first || positions[first.index] !== index || !isStandardAgentMessage(raw)) {
+      append({ kind: "passthrough", message: structuredClone(raw) });
+      continue;
+    }
+    nextSlot++;
+    if (slot.kind === "block") {
+      const block = slot;
       append({
         kind: "synthetic_block",
         message: {
@@ -528,17 +453,11 @@ function foldMessages(
           proseText: block.summary,
         });
       }
-      coveredThrough = interval.end;
+      coveredThrough = positions[block.leaves[block.leaves.length - 1].index];
       continue;
     }
 
-    const node = aligned.get(index);
-    if (!node || !isStandardAgentMessage(raw)) {
-      // Unmatched messages outside folded intervals keep their original order and no DCP ID.
-      append({ kind: "passthrough", message: structuredClone(raw) });
-      continue;
-    }
-
+    const node = slot;
     const cloned = structuredClone(raw);
     const message = cloned.role === "assistant" ? stripAssistantMessageEcho(cloned) : cloned;
     if (message.role === "user" && visibleBlocks) {
@@ -562,9 +481,8 @@ export function planContextProjection(
   config: PiDcpConfig,
   options: ProjectContextOptions = {},
 ): NudgeProjectionPlan {
-  const aligned = alignBranchMessages(inputMessages, state.orderedMessages);
-  const intervals = aligned && resolveFoldIntervals(aligned);
-  if (!aligned || !intervals) {
+  const positions = state.contiguous && alignBranchMessages(inputMessages, state.orderedMessages);
+  if (!positions) {
     // Never fold, tag or replay against a guessed durable identity.
     return { messages: inputMessages };
   }
@@ -572,10 +490,10 @@ export function planContextProjection(
   const visibleBlocks = config.inlineReferences?.enabled
     ? new Map<string, VisibleContextBlock>()
     : undefined;
-  const items = foldMessages(inputMessages, aligned, intervals, visibleBlocks);
+  const items = foldMessages(inputMessages, state.timelineSlots, positions, visibleBlocks);
 
   // Stage 2: optional stateless passive pruning (only on active uncompressed messages)
-  applyPassivePruning(items, state, config.passivePruning);
+  applyPassivePruning(items, config.passivePruning);
 
   // Stage 3: capture the remaining visible bodies after pruning but before markers, then inject the
   // short alias marker on active messages only.

@@ -37,19 +37,18 @@ export function buildBrowserSnapshot(
   enabled = true,
   options: IdSpaceRenderOptions = {},
 ): BrowserSnapshot {
-  const active = new Set(state.timelineSlots);
   const topics = [...state.blocksById.values()].reverse().map((block) => ({
     alias: block.alias,
     title: block.title,
-    status: topicStatus(block, active.has(block)),
+    status: topicStatus(block),
     markdown: buildBlockPlaceholderText(block),
   }));
   return { idSpace: renderIdSpaceSnapshot(state, options), topics, enabled };
 }
 
 /** A block is active while it owns a timeline slot; otherwise its parent explains the folding. */
-function topicStatus(block: HydratedDcpBlock, active: boolean): string {
-  if (active) return "active";
+function topicStatus(block: HydratedDcpBlock): string {
+  if (block.slotIndex >= 0) return "active";
   return block.parent ? "folded → " + block.parent.alias : "inactive";
 }
 

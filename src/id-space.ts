@@ -1,6 +1,6 @@
 import type { DcpRuntimeState, HydratedDcpBlock, TimelineSlot } from "./types.ts";
 import { estimateTokensFromChars, formatTokenCount } from "./tokens.ts";
-import { getTopLevelBlocks, isHumanUserMessage } from "./tree-store.ts";
+import { getTopLevelBlocks } from "./tree-store.ts";
 import {
   findActiveTurnStartSlotIdx,
   lastClosedEnd,
@@ -58,12 +58,6 @@ export interface ActiveRange {
   totalChars: number;
 }
 
-export function estimateBlockSummaryChars(
-  block: Pick<HydratedDcpBlock, "title" | "summary">,
-): number {
-  return block.title.length + block.summary.length + 64;
-}
-
 export function shouldRecommendBlockMerge(
   metrics: Pick<IdSpaceMetrics, "safeTopBlockCount" | "blockSharePercent">,
   blockMergeDominancePercent = 50,
@@ -71,12 +65,8 @@ export function shouldRecommendBlockMerge(
   return metrics.safeTopBlockCount >= 2 && metrics.blockSharePercent >= blockMergeDominancePercent;
 }
 
-function chars(slot: TimelineSlot) {
-  return slot.kind === "message" ? slot.textLength : estimateBlockSummaryChars(slot);
-}
-
 function sumChars(slots: TimelineSlot[]) {
-  return slots.reduce((sum, slot) => sum + chars(slot), 0);
+  return slots.reduce((sum, slot) => sum + slot.textLength, 0);
 }
 
 function tokenLabel(chars: number) {
@@ -88,6 +78,7 @@ function span(first: string, last: string) {
 }
 
 function safePrefix(state: DcpRuntimeState, options: ValidationOptions) {
+  if (!state.contiguous) return [];
   const limit =
     options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
   return state.timelineSlots.slice(0, limit);
@@ -176,25 +167,16 @@ function candidate(slots: TimelineSlot[]) {
 function analyze(state: DcpRuntimeState, options: IdSpaceRenderOptions) {
   const { safe, active, blocks, metrics } = measure(state, options);
   const dominates = shouldRecommendBlockMerge(metrics, options.blockMergeDominancePercent);
-  const users = active.filter((node) => isHumanUserMessage(state, node));
+  const users = active.filter((node) => node.human);
   // Display all human turns, but base candidates only on the safe prefix.
-  let before = safe.length - 1;
-  while (before >= 0) {
-    const slot = safe[before];
-    if (slot.kind === "message" && isHumanUserMessage(state, slot)) break;
-    before--;
-  }
-  const latest = safe[before];
+  const latest = users.filter((node) => node.slotIndex < safe.length).at(-1);
+  const before = latest?.slotIndex ?? 0;
 
   function closedPrefix(limit: number, includeBlocks = false) {
     let start = 0;
     if (!includeBlocks) {
-      for (let i = limit - 1; i >= 0; i--) {
-        if (safe[i].kind === "block") {
-          start = i + 1;
-          break;
-        }
-      }
+      const lastBlock = blocks.filter((block) => block.slotIndex < limit).at(-1);
+      if (lastBlock) start = lastBlock.slotIndex + 1;
     }
     if (start >= limit) return;
     const end = lastClosedEnd(state, start, limit);
@@ -296,7 +278,7 @@ function describeBlocks(blocks: HydratedDcpBlock[], view: Analysis, includePrior
   for (const block of blocks) {
     const priority = !includePriority ? "" : `, p:${block.priority}`;
     lines.push(
-      `- ${block.alias} (depth:${block.depth}, ${block.coveredMessageCount} msgs, ~${tokenLabel(chars(block))} tok${priority}): ${block.title}`,
+      `- ${block.alias} (depth:${block.depth}, ${block.coveredMessageCount} msgs, ~${tokenLabel(block.textLength)} tok${priority}): ${block.title}`,
     );
   }
   if (merge) {

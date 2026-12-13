@@ -1,13 +1,8 @@
 import { parseContextLimit, resolveModelPolicy } from "./config.ts";
-import {
-  computeIdSpaceMetrics,
-  estimateBlockSummaryChars,
-  renderIdSpaceSnapshot,
-  type IdSpaceMetrics,
-} from "./id-space.ts";
+import { computeIdSpaceMetrics, renderIdSpaceSnapshot, type IdSpaceMetrics } from "./id-space.ts";
 import { formatPressureNudge, type PressureLevel, type PressureTriggerKind } from "./prompts.ts";
 import { estimateTokensFromChars } from "./tokens.ts";
-import { isHumanUserMessage } from "./tree-store.ts";
+import { getTopLevelBlocks } from "./tree-store.ts";
 import type {
   ContextLimitValue,
   DcpContextUsage,
@@ -83,10 +78,7 @@ export function resolveContextLimits(
  * an over-long folded prefix cannot cascade into emergency compression.
  */
 function estimateActiveSummaryTokens(state: DcpRuntimeState): number {
-  let chars = 0;
-  for (const slot of state.timelineSlots) {
-    if (slot.kind === "block") chars += estimateBlockSummaryChars(slot);
-  }
+  const chars = getTopLevelBlocks(state).reduce((sum, block) => sum + block.textLength, 0);
   return estimateTokensFromChars(chars);
 }
 
@@ -313,13 +305,7 @@ export function evaluateNudgePressure(
   usage: DcpContextUsage,
   modelKey?: string,
 ): NudgePressure {
-  let assistantSteps = 0;
-  for (let i = state.orderedMessages.length - 1; i >= 0; i--) {
-    const node = state.orderedMessages[i];
-    if (isHumanUserMessage(state, node)) break;
-    if (node.role === "assistant") assistantSteps++;
-  }
-
+  const { assistantSteps } = state;
   const policy = resolveModelPolicy(config, modelKey);
   const evaluation = evaluateContextPressure(
     policy.contextLimits,

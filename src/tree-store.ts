@@ -14,6 +14,7 @@ import {
   type SessionReader,
   type StandardAgentMessage,
   type TimelineSlot,
+  type ToolExchange,
   isStandardAgentMessage,
 } from "./types.ts";
 
@@ -127,12 +128,9 @@ function isValidUserOriginRecord(data: unknown): data is DcpUserOriginRecord {
   );
 }
 
-/** True when a branch message is an actual human/RPC user turn (not extension-injected `sendUserMessage`). */
-export function isHumanUserMessage(
-  state: Pick<DcpRuntimeState, "nonHumanUserEntryIds">,
-  node: BranchMessageNode | undefined,
-): boolean {
-  return Boolean(node && node.role === "user" && !state.nonHumanUserEntryIds.has(node.entryId));
+export function toolCalls(message: StandardAgentMessage) {
+  if (message.role !== "assistant" || !Array.isArray(message.content)) return [];
+  return message.content.filter((part) => part?.type === "toolCall");
 }
 
 // Match Pi 1.7: only the last edit in the retained context wins for each entry.
@@ -163,7 +161,7 @@ function retainedContext(branchEntries: SessionEntry[]) {
  * - Monotonic m1, m2, ... numbering by raw branch order (omitted messages leave gaps).
  * - Monotonic b1, b2, ... numbering for all pi-dcp:block entries (subsumed blocks keep their index).
  * - Never parses @mN@ markers from message text (anti-hallucination hard isolation).
- * - Cycle-safe recursion when resolving block -> leaf entry IDs and entry -> ancestor block chains.
+ * - Each retained message has one owner, even for duplicate or cyclic child references.
  */
 export function buildRuntimeStateFromBranch(
   branchEntries: SessionEntry[],
@@ -207,7 +205,10 @@ export function buildRuntimeStateFromBranch(
         entryId: entry.id,
         alias,
         index,
-        role: message.role,
+        human: false,
+        laterTurns: 0,
+        slotIndex: -1,
+        exchanges: [],
         timestamp: parseEntryTimestamp(entry, message),
         message,
         textLength: computeMessageTextLength(message),
@@ -241,6 +242,8 @@ export function buildRuntimeStateFromBranch(
         ...record,
         kind: "block",
         parent: undefined,
+        slotIndex: -1,
+        textLength: record.title.length + record.summary.length + 64,
         leaves: [],
         alias: `b${blocksById.size + 1}`,
         entryId: String(entry.id),
@@ -251,25 +254,19 @@ export function buildRuntimeStateFromBranch(
   }
 
   linkBlocks(blocksById, byEntryId);
-  // Emit a root at its first retained message. Empty blocks have no timeline position.
-  const roots = new Set<TimelineSlot>();
-  for (const node of orderedMessages) {
-    const root = topLevel(node);
-    if (root.kind === "message" || root.leaves.length) roots.add(root);
-  }
   return {
     leafId,
     branchEntryCount: branchEntries.length,
     nudgeEvents,
     nudgesByAfterEntryId,
-    nonHumanUserEntryIds,
+    ...buildTimeline(orderedMessages, nonHumanUserEntryIds),
     awaitingPostCompressionUsage,
     hasOmittedTail,
     orderedMessages,
     byEntryId,
     blocksById,
     byAlias,
-    timelineSlots: [...roots],
+    pendingCompress: linkTools(orderedMessages),
   };
 }
 
@@ -301,35 +298,68 @@ function linkBlocks(
       }
     }
   }
-
-  collectLeaves(blocks, messages);
 }
 
-function collectLeaves(
-  blocks: Map<string, HydratedDcpBlock>,
-  messages: Map<string, BranchMessageNode>,
-) {
-  // Leaf coverage follows the original records, not ownership: corrupt overlapping
-  // blocks can still recall the same message. Mark before descending to break cycles.
-  const visited = new Set<HydratedDcpBlock>();
-  function collect(block: HydratedDcpBlock) {
-    if (visited.has(block)) return;
-    visited.add(block);
-    const leaves = new Set<BranchMessageNode>();
-    for (const child of block.children) {
-      if (child?.kind === "message") {
-        const node = messages.get(child.id);
-        if (node) leaves.add(node);
-      } else if (child?.kind === "block") {
-        const nested = blocks.get(child.id);
-        if (!nested) continue;
-        collect(nested);
-        for (const node of nested.leaves) leaves.add(node);
-      }
+// Resolve ownership once, in retained branch order. A duplicate child must not leak
+// into a second block's recall or count twice when validating the same range.
+function buildTimeline(messages: BranchMessageNode[], nonHuman: Set<string>) {
+  const timelineSlots: TimelineSlot[] = [];
+  let contiguous = true;
+  let assistantSteps = 0;
+  for (const node of messages) {
+    node.human = node.message.role === "user" && !nonHuman.has(node.entryId);
+    if (node.human) assistantSteps = 0;
+    if (node.message.role === "assistant") assistantSteps++;
+
+    let root: TimelineSlot = node;
+    while (root.parent) {
+      root = root.parent;
+      root.leaves.push(node);
     }
-    block.leaves = [...leaves].sort((a, b) => a.index - b.index);
+    if (root.slotIndex < 0) {
+      root.slotIndex = timelineSlots.length;
+      timelineSlots.push(root);
+    } else if (root !== timelineSlots.at(-1)) contiguous = false;
+    node.slotIndex = root.slotIndex;
   }
-  for (const block of blocks.values()) collect(block);
+  // Pressure counts raw assistant steps, but pruning protects only visible human turns.
+  let turns = 0;
+  for (let i = timelineSlots.length - 1; i >= 0; i--) {
+    const slot = timelineSlots[i];
+    if (slot.kind !== "message") continue;
+    slot.laterTurns = turns;
+    if (slot.human) turns++;
+  }
+  return { timelineSlots, contiguous, assistantSteps };
+}
+
+// Keep one result list per ID, not a copy per occurrence of a reused call ID.
+// Results point back to the last caller, matching the host's ID lookup.
+function linkTools(messages: BranchMessageNode[]) {
+  const exchanges = new Map<string, ToolExchange>();
+  function exchange(id: string): ToolExchange {
+    const group = exchanges.get(id) ?? { results: [] };
+    exchanges.set(id, group);
+    return group;
+  }
+  let pending: BranchMessageNode | undefined;
+  for (const node of messages) {
+    const { message } = node;
+    if (message.role !== "toolResult" || typeof message.toolCallId !== "string") continue;
+    const group = exchange(message.toolCallId);
+    group.results.push(node);
+    node.exchanges.push(group);
+  }
+  for (const node of messages) {
+    for (const call of toolCalls(node.message)) {
+      if (typeof call.id !== "string") continue;
+      const group = exchange(call.id);
+      group.caller = node;
+      node.exchanges.push(group);
+      if (!group.results.length && call.name === "compress") pending = node;
+    }
+  }
+  return pending;
 }
 
 /**

@@ -544,7 +544,7 @@ describe("id-space metrics & char sizing", () => {
       }),
     ];
     const state = buildRuntimeStateFromBranch(entries, "e5");
-    expect(state.nonHumanUserEntryIds.has("e3")).toBe(true);
+    expect(state.byEntryId.get("e3")?.human).toBe(false);
 
     const ssot = renderIdSpaceSnapshot(state, {
       currentToolCallId: "tc_cur",

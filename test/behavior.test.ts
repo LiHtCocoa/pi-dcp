@@ -417,6 +417,47 @@ describe("behavior: id space", () => {
   });
 });
 
+describe("behavior: shared timeline", () => {
+  it("does not hide intervening messages or suggest compression for a split block", () => {
+    const messages = [userMsg("one"), assistantMsg("keep this"), userMsg("three")];
+    const state = stateOf([
+      ...messages.map((message, i) => messageEntry(`e${i + 1}`, message)),
+      blockEntry("cb", {
+        blockId: "split",
+        title: "Damaged block",
+        summary: "Not a contiguous interval",
+        children: messageRefs("e1", "e3"),
+      }),
+    ]);
+    expect(projectContextMessages(messages, state, DEFAULT_PI_DCP_CONFIG)).toEqual(messages);
+    expect(validateCompressRange(state, "b1", "m2").ok).toBe(false);
+    expect(generateValidPresets(state)).toEqual([]);
+    expect(computeIdSpaceMetrics(state).compressibleActiveCount).toBe(0);
+  });
+
+  it("closes over all results of a call and counts a repeated child only once", () => {
+    const state = stateOf([
+      userEntry("e1", "before"),
+      toolCallEntry("e2", [{ id: "job" }]),
+      toolResultEntry("e3", "job", "partial"),
+      toolResultEntry("e4", "job", "done"),
+      blockEntry("cb", {
+        blockId: "first",
+        title: "Earlier turn",
+        summary: "Duplicate child",
+        children: messageRefs("e1", "e1"),
+      }),
+    ]);
+    expect(validateCompressRange(state, "b1", "m3").ok).toBe(false);
+    expect(validateCompressRange(state, "b1", "m2", { autoCloseToolPairs: true })).toMatchObject({
+      ok: true,
+      endAlias: "m4",
+      coveredEntryIds: ["e1", "e2", "e3", "e4"],
+      autoExpandedEnd: { includedAliases: ["m3", "m4"] },
+    });
+  });
+});
+
 describe("behavior: projection", () => {
   it("folds blocks, merges them with the following user turn, and tags only active messages", () => {
     const messages = [

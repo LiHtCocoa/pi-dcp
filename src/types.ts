@@ -113,27 +113,38 @@ export interface DcpBlockRecord {
   createdAt: number;
 }
 
-export interface HydratedDcpBlock extends DcpBlockRecord {
-  kind: "block";
-  parent?: HydratedDcpBlock;
-  /** Retained messages in branch order, including nested blocks. */
-  leaves: BranchMessageNode[];
-  /** Monotonic branch-local runtime alias ("b1", "b2", ...) — never persisted */
+interface TimelineNode {
   alias: string;
-  /** Pi custom entry.id where this block was appended */
   entryId: string;
+  parent?: HydratedDcpBlock;
+  /** Visible root position for messages and top-level blocks; -1 for nested or empty blocks. */
+  slotIndex: number;
+  textLength: number;
 }
 
-export interface BranchMessageNode {
+export interface HydratedDcpBlock extends DcpBlockRecord, TimelineNode {
+  kind: "block";
+  /** Retained messages in branch order, including nested blocks. */
+  leaves: BranchMessageNode[];
+}
+
+export interface BranchMessageNode extends TimelineNode {
   kind: "message";
-  parent?: HydratedDcpBlock;
-  entryId: string;
-  alias: string;
   index: number;
-  role: "user" | "assistant" | "toolResult";
+  /** User turns injected by extensions do not count as human input. */
+  human: boolean;
+  /** Number of later human turns on the visible timeline (used by pruning). */
+  laterTurns: number;
   timestamp: number;
   message: StandardAgentMessage;
-  textLength: number;
+  /** Parallel calls keep their original order. A result belongs to just one exchange. */
+  exchanges: ToolExchange[];
+}
+
+/** Shared by call ID, even if an imported transcript reuses that ID. */
+export interface ToolExchange {
+  caller?: BranchMessageNode;
+  results: BranchMessageNode[];
 }
 
 export type TimelineSlot = BranchMessageNode | HydratedDcpBlock;
@@ -144,8 +155,10 @@ export interface DcpRuntimeState {
 
   nudgeEvents: DcpNudgeEventV1[];
   nudgesByAfterEntryId: Map<string, DcpNudgeEventV1[]>;
-  /** `role === "user"` entry IDs originated by extensions (e.g. `pi.sendUserMessage`), not human input. */
-  nonHumanUserEntryIds: Set<string>;
+  assistantSteps: number;
+  /** A split owner cannot be represented by a single visible interval. */
+  contiguous: boolean;
+  pendingCompress?: BranchMessageNode;
   /** Latest compression has not yet been reflected in a retained assistant usage sample. */
   awaitingPostCompressionUsage: boolean;
   /** Latest raw standard entry was omitted by a context edit (e.g. auto-retry). */
