@@ -1,7 +1,7 @@
 /**
  * Token estimation and display helpers.
  *
- * Zero-dependency leaf module: safe to import from `config.ts`, `id-space.ts`, `nudges.ts`,
+ * Zero-dependency leaf module: safe to import from `config.ts`, `display.ts`, `pressure.ts`,
  * `prompts.ts` and `index.ts` without introducing a cycle.
  *
  * Nothing here is persisted. `DcpBlockRecord.estimatedSavedChars` and

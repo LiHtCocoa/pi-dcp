@@ -1,5 +1,4 @@
 import { formatTokenCount } from "./tokens.ts";
-import type { PressurePromptPolicy } from "./types.ts";
 
 /**
  * System prompt section injected via `before_agent_start` (`event.systemPromptOptions.sections.dcp`).
@@ -20,7 +19,7 @@ export const DCP_INLINE_REFERENCE_PROMPT = [
   "In `compress.summary`, embed visible text from the selected range with ![[m12]] (message), ![[m12.text]] (prose only, excluding tool calls), or ![[b3]] (block summary).",
   "When the user’s exact wording matters, prefer User: ![[m12]] over retyping instructions or paraphrasing them across summaries.",
   "For details that need to stay exact and follow a predictable pattern, use JavaScript RegExp: ![[match(m18, /^FAIL.*$/gm)]] keeps only lines starting with FAIL.",
-  "When calling `compress` from codemode with Markdown or backticks, write the full summary (not just a preamble) as visible assistant text immediately before the call and pass `summary: \"![[self]]\"`.",
+  'When calling `compress` from codemode with Markdown or backticks, write the full summary (not just a preamble) as visible assistant text immediately before the call and pass `summary: "![[self]]"`.',
 ].join("\n");
 
 /** Two-tier pressure level: a soft fold-now hint, or a ceiling stop-and-compress warning. */
@@ -42,7 +41,7 @@ export interface PressurePromptContext {
   assistantSteps?: number;
   /** Full snapshot including its heading line, rendered with the advisory heading. */
   idSpaceSnapshot: string;
-  pressure?: PressurePromptPolicy;
+  pressure?: typeof DEFAULT_PRESSURE_PROMPTS;
   /** When true, append a concise just-in-time hint for `![[self]]` in codemode. */
   inlineReferencesEnabled?: boolean;
   /** When false, suppresses the codemode-specific `![[self]]` hint (defaults to true when omitted). */
@@ -54,7 +53,7 @@ const SOFT_ACTION = "Consider folding completed ranges with `compress` using the
 const CEILING_ACTION =
   "Call `compress` to bring context back under budget before starting new work (finish an in-progress atomic step first if needed).";
 
-export const DEFAULT_PRESSURE_PROMPTS: PressurePromptPolicy = {
+export const DEFAULT_PRESSURE_PROMPTS = {
   softAction: SOFT_ACTION,
   iterationAction: SOFT_ACTION,
   ceilingAction: CEILING_ACTION,
@@ -79,13 +78,11 @@ export function formatPressureNudge(ctx: PressurePromptContext): string {
   } else if (ctx.triggerKind === "iteration") {
     header = `Context budget: ${budget} (${Math.max(
       0,
-      Math.round(ctx.assistantSteps ?? 0)
+      Math.round(ctx.assistantSteps ?? 0),
     )} assistant turns since the last user message).`;
     action = pressure.iterationAction;
   } else {
-    header = `Context budget: ${budget} (past ${formatTokenCount(
-      ctx.softTarget
-    )} soft target).`;
+    header = `Context budget: ${budget} (past ${formatTokenCount(ctx.softTarget)} soft target).`;
     action = pressure.softAction;
   }
 

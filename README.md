@@ -85,7 +85,7 @@ Typical flow:
 IDs are validated before the block is written. If only the end cuts a tool batch, `compress`
 automatically extends it through the contiguous matching results in the safe prefix. The tool
 reports the requested and actual ends and the added aliases (`details.autoExpandedEnd`). This
-is a validator option (`autoCloseToolPairs`) enabled by the tool, not a config key. It never
+is built into the tool, not a config key. It never
 moves the start, absorbs unrelated messages or crosses into the executing assistant batch.
 
 For invalid ranges, including splits that cannot be closed safely, the error includes:
@@ -391,11 +391,13 @@ current branch. Blocks may nest freely; `depth` is derived, never supplied.
 
 ## Development
 
+See [code conventions and size measurement](./CONTRIBUTING.md) before refactoring.
+
 ```bash
 npm install
-npm run typecheck
-npm test
+npm run format
 npm run check
+npm run size
 ```
 
 Layout:
@@ -403,18 +405,34 @@ Layout:
 ```text
 src/
   index.ts            # extension entry: hooks + compress tool
-  types.ts            # block records, runtime state, config shape, message narrowing
-  config.ts           # two-level config loading, merging, validation warnings
-  tree-store.ts       # rebuild the block tree from getBranch(), assign mN/bK aliases
-  validator.ts        # ID normalization and range validation
-  tokens.ts           # chars<->tokens estimate + `X.Xk` formatting (zero-dependency leaf)
-  id-space.ts         # SSOT snapshot + guaranteed-valid retry presets
-  projector.ts        # pure context projection (fold, prune, tag, nudge)
-  nudges.ts           # threshold resolution, pressure evaluation, tail nudge injection
+  compression.ts      # range selection, summary resolution, wire records and responses
+  inline-parser.ts    # inline reference syntax in Markdown
+  inline.ts           # materialize references within the visible range
+  regex-worker.mjs    # isolate regex evaluation
+  user-origin.ts      # track extension-injected user messages
+  browser.ts          # read-only /dcp browser
+  protocol.ts         # persisted records and cross-extension contracts
+  config-schema.ts    # user configuration shape
+  config.ts           # configuration loading, validation and effective model policy
+  history.ts          # branch recovery, intervals, aliases and tool exchanges
+  messages.ts         # standard message and content operations
+  ranges.ts           # boundaries, selection, metrics and candidates
+  display.ts          # ID space snapshots and tool responses
+  projection.ts       # alignment, folding, markers, reminder replay and visible text
+  pruning.ts          # passive pruning of projection copies only
+  session.ts          # branch cache, visibility, reminders and commits
+  pressure.ts         # pressure decisions and watermarks
+  tokens.ts           # token estimation and formatting
   prompts.ts          # system prompt section and the pressure nudge formatter
   strip.ts            # remove echoed @mN@ markers and reminder tags
   recall-enricher.ts  # tool_result enrichment for session_search
+scripts/size.mjs      # count physical lines in every file under src
+scripts/differential.mjs  # compare behavior against a baseline checkout
 test/
+  behavior.test.ts               # frozen range, projection, pressure and recall behavior
+  browser.test.ts                # read-only browsing and navigation
+  inline.test.ts                 # Markdown, scope and regex evaluation
+  c4-nudges.test.ts              # nudge persistence and replay
   tokens.test.ts                 # token estimation and formatting
   tree-store.test.ts             # alias assignment, branch rebuilds
   validator-and-id-space.test.ts # validation and preset generation
@@ -425,7 +443,7 @@ test/
   interop.test.ts                # pi-dcp standalone + cross-extension lifecycle
 ```
 
-The interop test runs only when a sibling `pi-session-search` checkout exists
+Only the cross-extension case in `interop.test.ts` runs when a sibling `pi-session-search` checkout exists
 (`../pi-session-search`, or set `PI_SESSION_SEARCH_PATH`); otherwise it is skipped, so this
 repository stays independently cloneable.
 
