@@ -7,12 +7,12 @@ import { msg } from "./helpers.ts";
 import {
   ancestors,
   buildRuntimeStateFromBranch,
-  getTopLevelBlocks,
   messagesOf,
   topLevel,
   type DcpRuntimeState,
   type HydratedDcpBlock,
 } from "../src/history.ts";
+const getTopLevelBlocks = (s: DcpRuntimeState) => s.timelineSlots.filter((x) => x.kind === "block");
 import {
   canonicalJson,
   computeMessageTextLength,

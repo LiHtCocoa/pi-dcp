@@ -7,26 +7,19 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { assistantMsg, msg, textOf, userMsg } from "./helpers.ts";
 import * as configModule from "../src/config.ts";
 import {
+  DCP_INLINE_REFERENCE_PROMPT,
+  DCP_SYSTEM_PROMPT,
   DEFAULT_PI_DCP_CONFIG,
+  DEFAULT_PRESSURE_PROMPTS,
+  formatPressureNudge,
   isDcpEnabledForModel,
   loadPiDcpConfigWithWarnings,
   resolvePolicy,
   type PiDcpConfig,
-  resolveContextTokenLimit,
 } from "../src/config.ts";
 import piDcpExtension from "../src/index.ts";
-import { advanceWatermark, IDLE_WATERMARK, syncWatermark } from "../src/pressure.ts";
-import {
-  planContextProjection,
-  projectContextMessages,
-  evaluateContextPressure,
-} from "./context.ts";
-import {
-  DCP_INLINE_REFERENCE_PROMPT,
-  DCP_SYSTEM_PROMPT,
-  DEFAULT_PRESSURE_PROMPTS,
-  formatPressureNudge,
-} from "../src/prompts.ts";
+import { IDLE_WATERMARK } from "../src/session.ts";
+import { planContextProjection, projectContextMessages } from "./context.ts";
 import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import {
   DCP_CUSTOM_TYPE,
@@ -74,10 +67,6 @@ function makeMsgEntry(id: string, message: AgentMessage): SessionEntry {
 
 describe("contextLimits resolution & config trust/warnings", () => {
   it("resolves 3-tier context limits (per-model > global > percent fallback)", () => {
-    expect(resolveContextTokenLimit(150_000, 200_000)).toBe(150_000);
-    expect(resolveContextTokenLimit("75%", 200_000)).toBe(150_000);
-    expect(resolveContextTokenLimit("0%", 200_000)).toBeUndefined();
-
     const limits: PiDcpConfig["contextLimits"] = {
       ...DEFAULT_PI_DCP_CONFIG.contextLimits,
       minContextLimit: 100_000,
@@ -109,56 +98,52 @@ describe("contextLimits resolution & config trust/warnings", () => {
   });
 
   it("applies summaryBuffer so active summary tokens do not trigger cascading max nudges", () => {
-    const msgs: AgentMessage[] = [userMsg("u1"), assistantMsg("a1"), userMsg("u2")];
-    const entries: SessionEntry[] = [
-      ...msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)),
-      {
-        type: "custom",
-        id: "cb1",
-        parentId: null,
-        timestamp: "2026-12-01T10:01:00.000Z",
-        customType: DCP_CUSTOM_TYPE,
-        data: {
-          version: DCP_SCHEMA_VERSION,
-          blockId: "blk_big",
-          title: "Large summary",
-          summary: "S".repeat(40_000), // ~10,000 estimated tokens
-          priority: 2,
-          depth: 0,
-          children: [
-            { kind: "message", id: "e1" },
-            { kind: "message", id: "e2" },
-          ],
-          coveredMessageCount: 2,
-          estimatedSavedChars: 5000,
-          createdAt: 1000,
-        },
-      },
+    const msgs: AgentMessage[] = [
+      userMsg("u1"),
+      assistantMsg("a1"),
+      userMsg("u2".padEnd(6_000, ".")),
+      msg({
+        role: "assistant",
+        content: [{ type: "text", text: "a2" }],
+        usage: { totalTokens: 205_000 },
+      }),
+      userMsg("u3"),
     ];
-    const state = buildRuntimeStateFromBranch(entries, "cb1");
-    const limits: PiDcpConfig["contextLimits"] = {
+    const entries: SessionEntry[] = [
+      makeMsgEntry("e1", msgs[0]),
+      makeMsgEntry("e2", msgs[1]),
+      makeBlockEntry("cb1", "blk_big", "Large summary", ["e1", "e2"], 1000),
+      makeMsgEntry("e3", msgs[2]),
+      makeMsgEntry("e4", msgs[3]),
+      makeMsgEntry("e5", msgs[4]),
+    ];
+    (
+      entries[2] as Extract<SessionEntry, { type: "custom" }> & { data: { summary: string } }
+    ).data.summary = "S".repeat(40_000);
+    const state = buildRuntimeStateFromBranch(entries, "e5");
+    const usage = { tokens: 205_000, contextWindow: 256_000, percent: 80 };
+    const baseLimits: PiDcpConfig["contextLimits"] = {
       ...DEFAULT_PI_DCP_CONFIG.contextLimits,
       minContextLimit: 100_000,
       maxContextLimit: 200_000,
-      summaryBuffer: true,
+      maxContextPercent: 95,
     };
 
-    const usage = { tokens: 205_000, contextWindow: 256_000, percent: 80 };
-
-    // 205,000 raw tokens minus ~10,000 summary tokens = ~195,000 < 200,000 max
-    const buffered = evaluateContextPressure(limits, state, usage, IDLE_WATERMARK, 0);
-    expect(buffered.overMinLimit).toBe(true);
-    expect(buffered.overMaxLimit).toBe(false);
-
-    // Without summaryBuffer, 205,000 >= 200,000 triggers max limit
-    const unbuffered = evaluateContextPressure(
-      { ...limits, summaryBuffer: false },
+    const buffered = planContextProjection(
+      msgs,
       state,
-      usage,
-      IDLE_WATERMARK,
-      0,
+      { ...DEFAULT_PI_DCP_CONFIG, contextLimits: { ...baseLimits, summaryBuffer: true } },
+      { contextUsage: usage, watermark: IDLE_WATERMARK, createdAt: 100 },
     );
-    expect(unbuffered.overMaxLimit).toBe(true);
+    expect(buffered.pendingNudge?.trigger).toBe("soft");
+
+    const unbuffered = planContextProjection(
+      msgs,
+      state,
+      { ...DEFAULT_PI_DCP_CONFIG, contextLimits: { ...baseLimits, summaryBuffer: false } },
+      { contextUsage: usage, watermark: IDLE_WATERMARK, createdAt: 100 },
+    );
+    expect(unbuffered.pendingNudge?.trigger).toBe("critical");
   });
 
   it("gates project config on projectTrusted, emits warnings on invalid JSON/percent, and respects disabledModels", () => {
@@ -460,146 +445,6 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     expect(overridden.min!).toBeLessThan(overridden.max!);
   });
 
-  it("fires on either step (OR semantics) and stays quiet when neither step is reached", () => {
-    let watermark = IDLE_WATERMARK;
-    const build = (count: number) =>
-      Array.from({ length: count }, (_, i) =>
-        msg({
-          role: i % 2 === 0 ? "user" : "assistant",
-          content: [{ type: "text", text: `turn ${i}`.padEnd(3_000, ".") }],
-        }),
-      );
-    const entries = build(4).map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries, "e4");
-    const limits: PiDcpConfig["contextLimits"] = {
-      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleTokens: 25,
-    };
-    const usageNow = (tokens: number, percent: number) => ({
-      tokens,
-      contextWindow: 200_000,
-      percent,
-    });
-    const evaluate = (tokens: number, percent: number) =>
-      evaluateContextPressure(limits, state, usageNow(tokens, percent), watermark, 0);
-
-    // First crossing past min (100k): soft
-    expect(evaluate(110_000, 55).triggerKind).toBe("soft");
-    watermark = advanceWatermark(watermark, usageNow(110_000, 55), 0, 0);
-
-    // Neither step (25k tokens / 10pt) reached -> silent, however many turns go by
-    expect(evaluate(120_000, 60).triggerKind).toBe("none");
-    expect(evaluate(126_000, 64).triggerKind).toBe("none");
-
-    // Token step only: +26k tokens but just +5pt
-    expect(evaluate(136_000, 60).triggerKind).toBe("soft");
-    watermark = advanceWatermark(watermark, usageNow(136_000, 60), 0, 0);
-
-    // Percent step only: +11pt (to 71) but only +10k tokens
-    expect(evaluate(146_000, 71).triggerKind).toBe("soft");
-    watermark = advanceWatermark(watermark, usageNow(146_000, 71), 0, 0);
-
-    // A single knob can carry the trigger on its own; the other may be off entirely
-    const tokenOnly: PiDcpConfig["contextLimits"] = {
-      ...limits,
-      nudgeStepPercent: null,
-      nudgeStepTokens: 2_000,
-    };
-    let t2 = IDLE_WATERMARK;
-    t2 = advanceWatermark(t2, usageNow(110_000, 55), 0, 0);
-    expect(
-      evaluateContextPressure(tokenOnly, state, usageNow(113_000, 56), t2, 0).triggerKind,
-    ).toBe("soft");
-    expect(
-      evaluateContextPressure(tokenOnly, state, usageNow(111_000, 55), t2, 0).triggerKind,
-    ).toBe("none");
-
-    // Critical wins over the step logic regardless of the watermark
-    expect(evaluate(190_000, 95).triggerKind).toBe("critical");
-  });
-
-  it("resets the watermark after compress (block count change) or a drop below the soft threshold", () => {
-    let watermark = IDLE_WATERMARK;
-    const usage = { tokens: 150_000, contextWindow: 200_000, percent: 75 };
-    watermark = advanceWatermark(watermark, usage, 0, 0);
-    expect(watermark.baseline).not.toBeNull();
-
-    // A new top-level block appears -> baseline invalidated
-    watermark = syncWatermark(watermark, usage, 1, 100_000);
-    expect(watermark.baseline).toBeNull();
-
-    // Re-armed, then usage drops below min -> invalidated again
-    watermark = advanceWatermark(watermark, usage, 1, 0);
-    watermark = syncWatermark(
-      watermark,
-      { tokens: 90_000, contextWindow: 200_000, percent: 45 },
-      1,
-      100_000,
-    );
-    expect(watermark.baseline).toBeNull();
-
-    // A large drop with the same block count also counts as a reset
-    watermark = advanceWatermark(watermark, usage, 1, 0);
-    watermark = syncWatermark(
-      watermark,
-      { tokens: 120_000, contextWindow: 200_000, percent: 60 },
-      1,
-      50_000,
-    );
-    expect(watermark.baseline).toBeNull();
-  });
-
-  it("gates on net yield: nothing compressible and <2 blocks stays silent, 2+ blocks may fire", () => {
-    const tight: PiDcpConfig["contextLimits"] = {
-      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleTokens: 1_000,
-    };
-    const hot = { tokens: 190_000, contextWindow: 200_000, percent: 95 };
-
-    // Only the active compress turn exists: nothing in the safe prefix, no blocks to merge
-    const onlyActiveTurn: SessionEntry[] = [
-      makeMsgEntry(
-        "e1",
-        msg({
-          role: "assistant",
-          content: [
-            {
-              type: "toolCall",
-              id: "tc_live",
-              name: "compress",
-              arguments: { startId: "m1", endId: "m2" },
-            },
-          ],
-        }),
-      ),
-    ];
-    const gatedState = buildRuntimeStateFromBranch(onlyActiveTurn, "e1");
-    const gated = evaluateContextPressure(tight, gatedState, hot, IDLE_WATERMARK, 0, undefined, {
-      currentToolCallId: "tc_live",
-    });
-    expect(gated.metrics.compressibleActiveChars).toBe(0);
-    expect(gated.metrics.compressibleActiveTokens).toBe(0);
-    expect(gated.metrics.topBlockCount).toBe(0);
-    expect(gated.gatedByLowYield).toBe(true);
-    expect(gated.triggerKind).toBe("none");
-
-    // Two top-level blocks and no loose messages: hierarchical merging is still a valid action
-    const blockEntries: SessionEntry[] = [
-      makeMsgEntry("e1", userMsg("a")),
-      makeMsgEntry("e2", assistantMsg("b")),
-      makeMsgEntry("e3", userMsg("c")),
-      makeMsgEntry("e4", assistantMsg("d")),
-      makeBlockEntry("cb1", "blk_1", "First", ["e1", "e2"], 1000),
-      makeBlockEntry("cb2", "blk_2", "Second", ["e3", "e4"], 2000),
-    ];
-    const blockState = buildRuntimeStateFromBranch(blockEntries, "cb2");
-    expect(blockState.timelineSlots.filter((s) => s.kind === "block")).toHaveLength(2);
-
-    const allowed = evaluateContextPressure(tight, blockState, hot, IDLE_WATERMARK, 0);
-    expect(allowed.gatedByLowYield).toBe(false);
-    expect(allowed.triggerKind).toBe("critical");
-  });
-
   it("validates the new step knobs and falls back when both are disabled", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-step-test-"));
     try {
@@ -631,127 +476,6 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
-
-  it("keeps the step gate working when the host reports percent: null", () => {
-    let watermark = IDLE_WATERMARK;
-    const msgs: AgentMessage[] = [
-      userMsg("u1".padEnd(8_000, ".")),
-      msg({ role: "assistant", content: [{ type: "text", text: "a1" }] }),
-      userMsg("u2"),
-    ];
-    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries, "e3");
-    const limits: PiDcpConfig["contextLimits"] = {
-      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleTokens: 25,
-    };
-
-    // `percent: null` forces the watermark to derive the percentage from tokens/window
-    const evaluate = (tokens: number) =>
-      evaluateContextPressure(
-        limits,
-        state,
-        { tokens, contextWindow: 200_000, percent: null },
-        watermark,
-        0,
-      ).triggerKind;
-
-    expect(evaluate(110_000)).toBe("soft");
-    watermark = advanceWatermark(
-      watermark,
-      { tokens: 110_000, contextWindow: 200_000, percent: null },
-      0,
-      0,
-    );
-
-    // The derived baseline percent (~55) must be stored, not 0: +1 token is nowhere near 10pt
-    expect(watermark.baseline?.percent).toBeCloseTo(55, 5);
-    expect(evaluate(110_001)).toBe("none");
-    expect(evaluate(115_000)).toBe("none");
-
-    // ...while a real step still fires
-    expect(evaluate(140_000)).toBe("soft");
-  });
-
-  it("re-arms the iteration gate when a new user turn resets the step counter", () => {
-    let watermark = IDLE_WATERMARK;
-    const threshold = DEFAULT_PI_DCP_CONFIG.contextLimits.iterationNudgeThreshold;
-
-    // Turn 1 hits the iteration threshold; the baseline is already armed so only iteration can fire
-    watermark = advanceWatermark(
-      watermark,
-      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
-      0,
-      0,
-    );
-    watermark = advanceWatermark(
-      watermark,
-      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
-      0,
-      threshold,
-    );
-    expect(watermark.lastIterationSteps).toBe(threshold);
-
-    // A new user turn restarts the counter, so the gate must re-arm instead of waiting 2x
-    watermark = syncWatermark(
-      watermark,
-      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
-      0,
-      100_000,
-      0,
-    );
-    expect(watermark.lastIterationSteps).toBeNull();
-
-    // Reaching the threshold again fires on the very next opportunity
-    const msgs: AgentMessage[] = [
-      userMsg("u".padEnd(8_000, ".")),
-      ...Array.from({ length: threshold }, (_, i) =>
-        msg({ role: "assistant", content: [{ type: "text", text: `step ${i}` }] }),
-      ),
-    ];
-    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries, `e${msgs.length}`);
-    const evaluation = evaluateContextPressure(
-      { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleTokens: 25 },
-      state,
-      { tokens: 150_000, contextWindow: 200_000, percent: 75 },
-      watermark,
-      threshold,
-    );
-    expect(evaluation.triggerKind).toBe("iteration");
-  });
-
-  it("only reports gatedByLowYield when a threshold was actually crossed", () => {
-    const msgs: AgentMessage[] = [userMsg("tiny")];
-    const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
-    const state = buildRuntimeStateFromBranch(entries, "e1");
-    const limits: PiDcpConfig["contextLimits"] = {
-      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
-      minCompressibleTokens: 1_000,
-    };
-
-    // Below min: nothing to report, and definitely not "gated"
-    const below = evaluateContextPressure(
-      limits,
-      state,
-      { tokens: 5_000, contextWindow: 200_000, percent: 2.5 },
-      IDLE_WATERMARK,
-      0,
-    );
-    expect(below.triggerKind).toBe("none");
-    expect(below.gatedByLowYield).toBe(false);
-
-    // Above max but nothing compressible: gated
-    const above = evaluateContextPressure(
-      limits,
-      state,
-      { tokens: 190_000, contextWindow: 200_000, percent: 95 },
-      IDLE_WATERMARK,
-      0,
-    );
-    expect(above.triggerKind).toBe("none");
-    expect(above.gatedByLowYield).toBe(true);
   });
 
   it("treats user reminder-shaped text as text, not as a persisted event", () => {
@@ -1015,18 +739,15 @@ describe("static model role policies", () => {
       const worker = resolvePolicy(config, "a/model").pressure;
       expect(worker).toMatchObject({
         enabled: true,
-        nudgeForce: "strong",
         iterationNudgeThreshold: 3,
       });
       const quiet = resolvePolicy(config, "b/model").pressure;
       expect(quiet).toMatchObject({
         enabled: false,
-        nudgeForce: "soft",
         iterationNudgeThreshold: 12,
       });
       expect(resolvePolicy(config, "unmapped/model").pressure).toMatchObject({
         enabled: true,
-        nudgeForce: "soft",
         iterationNudgeThreshold: 12,
       });
       const messages: AgentMessage[] = [
@@ -1308,35 +1029,7 @@ describe("inlineReferences config", () => {
   });
 });
 
-describe("pressure watermark: immutable value, committed only after the append", () => {
-  const usage = (tokens: number) => ({ tokens, contextWindow: 200_000, percent: tokens / 2_000 });
-
-  it("never advances the session watermark from a plan alone", () => {
-    const state = buildRuntimeStateFromBranch([
-      makeMsgEntry("e1", userMsg("u".padEnd(8_000, "."))),
-      makeMsgEntry("e2", assistantMsg("done")),
-      makeMsgEntry("e3", userMsg("next")),
-    ]);
-    const limits = { ...DEFAULT_PI_DCP_CONFIG.contextLimits, minCompressibleTokens: 25 };
-    let watermark = IDLE_WATERMARK;
-    const idle = watermark;
-
-    const planned = evaluateContextPressure(limits, state, usage(120_000), watermark, 0);
-    expect(planned.triggerKind).toBe("soft");
-    expect(watermark).toBe(idle);
-
-    // A same-shape observation returns the same value, so unchanged turns stay byte-stable.
-    expect(syncWatermark(idle, usage(120_000), 0, 100_000)).toBe(idle);
-
-    // Committing is the only way forward, and it never rewrites the value it replaced.
-    watermark = advanceWatermark(idle, usage(120_000), 0, 0);
-    expect(watermark.baseline?.tokens).toBe(120_000);
-    expect(idle.baseline).toBeNull();
-    expect(evaluateContextPressure(limits, state, usage(120_000), watermark, 0).triggerKind).toBe(
-      "none",
-    );
-  });
-
+describe("config immutability", () => {
   it("loads its limits without mutating the shared defaults", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-cfg-immutable-"));
     try {

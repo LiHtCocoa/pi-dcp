@@ -1,10 +1,13 @@
 {
   "name": "pi-dcp",
-  "version": "1.1.0",
-  "description": "Branch-aware hierarchical context compression for Pi Coding Agent: fold completed work into lossless, nestable summary blocks with a single compress tool, and expand them back on demand.",
+  "version": "2.0.0",
+  "description": "Branch-aware hierarchical context compression for Pi Coding Agent with a Dafny-verified fold kernel: fold completed work into lossless, nestable summary blocks with a single compress tool, and expand them back on demand.",
   "type": "module",
   "license": "MIT",
   "author": "LiHtCocoa",
+  "engines": {
+    "node": ">=22"
+  },
   "keywords": [
     "pi",
     "pi-package",
@@ -26,6 +29,10 @@
   },
   "files": [
     "src",
+    "build/core.cjs",
+    "Core.dfy",
+    "Kernel.dfy",
+    "SPEC.md",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -40,17 +47,22 @@
     ".": "./src/index.ts"
   },
   "scripts": {
+    "verify": "dafny verify Proofs.dfy --verify-included-files",
+    "build": "dafny build Kernel.dfy -t js -o build/core.js --spill-translation --verify-included-files && node scripts/link.mjs",
+    "demo": "dafny run Demo.dfy -t js --verify-included-files",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "format": "prettier --write src test scripts vitest.config.ts",
-    "format:check": "prettier --check src test scripts vitest.config.ts",
+    "host": "node scripts/host.mjs",
     "size": "node scripts/size.mjs",
-    "check": "npm run format:check && npm run typecheck && npm test"
+    "format": "dafny format Core.dfy Kernel.dfy Proofs.dfy Demo.dfy && prettier --write src test scripts vitest.config.ts",
+    "format:check": "prettier --check src test scripts vitest.config.ts",
+    "check:js": "npm run format:check && npm run typecheck && npm test && npm run host && npm run size",
+    "check": "dafny format --check Core.dfy Kernel.dfy Proofs.dfy Demo.dfy && dafny audit Proofs.dfy && npm run verify && npm run demo && npm run build && npm run check:js"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
-    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
@@ -65,6 +77,7 @@
     "vitest": "^2.1.8"
   },
   "dependencies": {
+    "bignumber.js": "9.3.1",
     "micromark": "^4.0.2",
     "micromark-util-types": "^2.0.2"
   }

@@ -31,6 +31,7 @@ demand (see [Recall](#recall--expanding-blocks-back)).
 
 | Piece | What it does |
 | --- | --- |
+| Verified kernel | Dafny 4.11.0 fold/projection/delivery core (`Core.dfy`, `Kernel.dfy`, `Proofs.dfy`) compiled to checked-in `build/core.cjs` |
 | `compress` tool | Folds a contiguous range of messages (`@mN@`) and/or top-level blocks (`#bK`) into one block |
 | ID space | `@mN@` for branch-local messages, `#bK` for top-level blocks; both assigned monotonically per branch |
 | Persistence | Branch-local custom entries: `pi-dcp:block`, `pi-dcp:nudge` and `pi-dcp:user-origin` |
@@ -46,7 +47,8 @@ free: a rewind to before a compression simply means those blocks are not on the 
 
 ## Install
 
-Requires Pi **1.7.0** or newer.
+Requires Pi **1.7.0** or newer (Node **22+**). End users do **not** need Dafny or a build step: the
+compiled kernel (`build/core.cjs`) is pre-built and shipped with the package.
 
 ```bash
 pi install git:github.com/LiHtCocoa/pi-dcp
@@ -389,58 +391,79 @@ A range must: reference existing IDs, stay in timeline order, avoid tearing a to
 result, avoid covering only part of a block, avoid including the active turn, and stay inside the
 current branch. Blocks may nest freely; `depth` is derived, never supplied.
 
+## Formally verified kernel
+
+Core state-machine invariants are specified and proved in Dafny 4.11.0 (`Core.dfy`, `Kernel.dfy`,
+`Proofs.dfy`, `Demo.dfy`) and compiled into the deterministic checked-in runtime `build/core.cjs`
+via `src/kernel.ts`:
+
+* Partition ownership & contiguity (`P1`), frame & protected-suffix preservation (`P2`), tool-call/result
+  pair atomicity (`P3`), monotonic revision staleness (`P4`), deterministic prefix replay (`P5`),
+  strict fold progress (`P6`), and exact authorization equivalence (`P7`).
+* Alignment-checked projection plans, leak-free recall slicing, inline-scope identity resolution,
+  passive pruning eligibility, and at-most-once nudge delivery gating.
+
+See [SPEC.md](./SPEC.md) for theorem mappings and host assumptions, and [CONTRACTS.md](./CONTRACTS.md)
+for the end-to-end acceptance matrix between the kernel and the TypeScript/Pi adapter.
+
 ## Development
 
 See [code conventions and size measurement](./CONTRIBUTING.md) before refactoring.
 
 ```bash
 npm install
-npm run format
-npm run check
-npm run size
+npm run check:js   # TypeScript/test/host checks (no Dafny required)
+npm run check      # Full check: Dafny format/audit/verify/demo/build + check:js
+npm run format     # Format .dfy (Dafny) and .ts/.mjs (Prettier)
+npm run size       # Physical line counts across src, kernel, proof, tests, generatedRuntime
 ```
+
+When editing `Core.dfy` or `Kernel.dfy`, install Dafny 4.11.0, run `npm run build`, and commit the
+updated LF-normalized `build/core.cjs` (verified by `git diff --exit-code build/core.cjs` in CI).
 
 Layout:
 
 ```text
+Core.dfy              # pure fold state machine & partition semantics
+Kernel.dfy            # executable kernel API compiled to build/core.cjs
+Proofs.dfy            # Dafny proofs (P1–P7, projection, recall, pruning, delivery)
+Demo.dfy              # executable counterexample witnesses
+SPEC.md               # formal specification & host assumptions
+CONTRACTS.md          # kernel / refinement / host / product contract matrix
+build/core.cjs        # pre-built LF-normalized JS kernel (checked in, zero-build install)
 src/
-  index.ts            # extension entry: hooks + compress tool
-  compression.ts      # range selection, summary resolution, wire records and responses
-  inline-parser.ts    # inline reference syntax in Markdown
-  inline.ts           # materialize references within the visible range
-  regex-worker.mjs    # isolate regex evaluation
-  user-origin.ts      # track extension-injected user messages
-  browser.ts          # read-only /dcp browser
-  protocol.ts         # persisted records and cross-extension contracts
-  config-schema.ts    # user configuration shape
-  config.ts           # configuration loading, validation and effective model policy
-  history.ts          # branch recovery, intervals, aliases and tool exchanges
-  messages.ts         # standard message and content operations
-  ranges.ts           # boundaries, selection, metrics and candidates
-  display.ts          # ID space snapshots and tool responses
-  projection.ts       # alignment, folding, markers, reminder replay and visible text
-  pruning.ts          # passive pruning of projection copies only
-  session.ts          # branch cache, visibility, reminders and commits
-  pressure.ts         # pressure decisions and watermarks
-  tokens.ts           # token estimation and formatting
-  prompts.ts          # system prompt section and the pressure nudge formatter
-  strip.ts            # remove echoed @mN@ markers and reminder tags
-  recall-enricher.ts  # tool_result enrichment for session_search
-scripts/size.mjs      # count physical lines in every file under src
-scripts/differential.mjs  # compare behavior against a baseline checkout
+  index.ts            # extension entry: hooks + compress tool + /dcp command
+  kernel.ts           # narrow ABI adapter over build/core.cjs
+  history.ts          # branch recovery, intervals, aliases, tool edges & checkpoint import
+  compression.ts      # range authorization, inline materialization & block commits
+  ranges.ts           # safe prefix metrics, ID-space snapshots & validated presets
+  projection.ts       # alignment, folding, passive pruning, markers & reminder replay
+  session.ts          # branch cache, pressure watermark, delivery & commit coordination
+  config.ts           # configuration loading, validation, model roles & prompt templates
+  inline.ts           # CommonMark inline parser, scope resolution & regex worker runner
+  regex-worker.mjs    # isolated worker thread for bounded regex matching
+  messages.ts         # standard message helpers, token estimation & echo stripping
+  protocol.ts         # persisted v1 TypeBox schemas & cross-extension contracts
+  browser.ts          # read-only /dcp interactive TUI browser
+  recall-enricher.ts  # tool_result enrichment & overflow management for session_search
+scripts/
+  link.mjs            # wrap Dafny JS output into deterministic LF-normalized build/core.cjs
+  host.mjs            # Pi 1.7 real extension loader smoke test
+  size.mjs            # physical line count breakdown
 test/
-  behavior.test.ts               # frozen range, projection, pressure and recall behavior
-  browser.test.ts                # read-only browsing and navigation
-  inline.test.ts                 # Markdown, scope and regex evaluation
-  c4-nudges.test.ts              # nudge persistence and replay
-  tokens.test.ts                 # token estimation and formatting
-  tree-store.test.ts             # alias assignment, branch rebuilds
-  validator-and-id-space.test.ts # validation and preset generation
-  projector.test.ts              # folding, purity, all three pruning rules
-  nudges-and-config.test.ts      # limit resolution, step gates, config merging
-  strip.test.ts                  # echo stripping, idempotence, false positives
-  recall-enricher.test.ts        # ancestor path, dedupe, overflow, cleanup
-  interop.test.ts                # pi-dcp standalone + cross-extension lifecycle
+  refinement.test.ts        # finite-model refinement against explicit leaf-set oracle
+  contracts.test.ts         # end-to-end black-box product contracts
+  browser.test.ts           # read-only /dcp browsing and navigation
+  inline.test.ts            # Markdown parsing, scope resolution and regex worker bounds
+  c4-nudges.test.ts         # nudge persistence, replay and delivery boundaries
+  tokens.test.ts            # token estimation and formatting
+  tree-store.test.ts        # alias assignment, branch rebuilds and sparse records
+  projector.test.ts         # folding, purity and all three pruning rules
+  policy.test.ts            # policy resolution and role precedence
+  nudges-and-config.test.ts # limit resolution, step gates, config merging and trust
+  strip.test.ts             # echo stripping, idempotence and false positives
+  recall-enricher.test.ts   # ancestor path, dedupe, overflow and cleanup
+  interop.test.ts           # pi-dcp standalone + cross-extension lifecycle
 ```
 
 Only the cross-extension case in `interop.test.ts` runs when a sibling `pi-session-search` checkout exists
@@ -448,14 +471,15 @@ Only the cross-extension case in `interop.test.ts` runs when a sibling `pi-sessi
 repository stays independently cloneable.
 
 Host-provided packages (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-agent-core`,
-`typebox`) are declared as `peerDependencies` — Pi injects them at runtime — and mirrored in
-`devDependencies` so local typechecks run against the real API.
+`@earendil-works/pi-tui`, `typebox`) are declared as `peerDependencies` — Pi injects them at
+runtime — and mirrored in `devDependencies` so local typechecks and host smoke run against the real
+API.
 
 ## Changelog
 
-See [CHANGELOG.md](./CHANGELOG.md). Note that 1.1.0 removes the exported
-`CONTEXT_LIMIT_NUDGE` / `TURN_NUDGE` / `ITERATION_NUDGE` constants in favour of
-`formatPressureNudge()`.
+See [CHANGELOG.md](./CHANGELOG.md). Version 2.0.0 introduces the Dafny-verified kernel (with
+100% backwards-compatible v1 session persistence) and narrows the package root export to the default
+`piDcpExtension`.
 
 ## Limitations
 

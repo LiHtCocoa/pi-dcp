@@ -3,7 +3,7 @@ import {
   CHARS_PER_TOKEN_ESTIMATE,
   estimateTokensFromChars,
   formatTokenCount,
-} from "../src/tokens.ts";
+} from "../src/messages.ts";
 
 describe("tokens", () => {
   it("estimates tokens from characters with a single ceil", () => {

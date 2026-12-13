@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { parseInline, parseExpression } from "../src/inline-parser.ts";
-import { materializeSummary } from "../src/inline.ts";
-import { buildInlineScope } from "../src/index.ts";
+import { parseInline, parseExpression, materializeSummary } from "../src/inline.ts";
+import { buildInlineScope } from "../src/compression.ts";
 
 const scope = new Map([
   ["m1", "source ![[m2]]"],

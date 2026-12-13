@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_PI_DCP_CONFIG, resolveContextTokenLimit, resolvePolicy } from "../src/config.ts";
+import { DEFAULT_PI_DCP_CONFIG, resolvePolicy } from "../src/config.ts";
 import type { PiDcpConfig } from "../src/config.ts";
 
 const baseConfig = (): PiDcpConfig => structuredClone(DEFAULT_PI_DCP_CONFIG);
@@ -52,11 +52,21 @@ describe("resolvePolicy thresholds", () => {
   });
 
   it("parses both limit storage forms", () => {
-    expect(resolveContextTokenLimit(150_000, 200_000)).toBe(150_000);
-    expect(resolveContextTokenLimit("75%", 200_000)).toBe(150_000);
-    expect(resolveContextTokenLimit("0%", 200_000)).toBeUndefined();
-    expect(resolveContextTokenLimit("60%", undefined)).toBeUndefined();
-    expect(resolveContextTokenLimit(undefined, 200_000)).toBeUndefined();
+    const withLimits = (
+      minContextLimit: number | string,
+      maxContextLimit: number | string,
+      win?: number,
+    ) => {
+      const cfg = baseConfig();
+      cfg.contextLimits.minContextPercent = 100;
+      cfg.contextLimits.maxContextPercent = 100;
+      cfg.contextLimits.minContextLimit = minContextLimit;
+      cfg.contextLimits.maxContextLimit = maxContextLimit;
+      return resolvePolicy(cfg, "acme/model", win).pressure;
+    };
+    expect(withLimits(150_000, 200_000, 200_000)).toMatchObject({ min: 150_000, max: 200_000 });
+    expect(withLimits("75%", "90%", 200_000)).toMatchObject({ min: 150_000, max: 180_000 });
+    expect(withLimits("0%", "60%", undefined)).toMatchObject({ min: undefined, max: undefined });
   });
 });
 
@@ -70,7 +80,6 @@ describe("resolvePolicy role overlay", () => {
         contextLimits: {
           minContextLimit: "25%",
           maxContextLimit: "60%",
-          nudgeForce: "strong",
           iterationNudgeThreshold: 3,
           blockMergeDominancePercent: 70,
         },
@@ -88,7 +97,6 @@ describe("resolvePolicy role overlay", () => {
     expect(policy.pressure).toMatchObject({
       min: 25_000,
       max: 60_000,
-      nudgeForce: "strong",
       iterationNudgeThreshold: 3,
       blockMergeDominancePercent: 70,
     });
@@ -109,7 +117,7 @@ describe("resolvePolicy role overlay", () => {
     config.modelRoles = { ...config.modelRoles, "acme/ghost": "missing" };
 
     const other = resolvePolicy(config, "acme/other", 100_000);
-    expect(other.pressure).toMatchObject({ min: 50_000, max: 80_000, nudgeForce: "soft" });
+    expect(other.pressure).toMatchObject({ min: 50_000, max: 80_000 });
     expect(other.prompts.pressure.softAction).toBe(
       DEFAULT_PI_DCP_CONFIG.prompts.pressure.softAction,
     );

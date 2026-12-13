@@ -1,4 +1,5 @@
-/** Context usage snapshot matching Pi's `ctx.getContextUsage()`. */
+import { Type, type Static } from "typebox";
+
 export interface DcpContextUsage {
   tokens: number | null;
   contextWindow: number;
@@ -10,59 +11,56 @@ export const DCP_SCHEMA_VERSION = 1 as const;
 export const DCP_NUDGE_CUSTOM_TYPE = "pi-dcp:nudge" as const;
 export const DCP_USER_ORIGIN_CUSTOM_TYPE = "pi-dcp:user-origin" as const;
 
-export interface DcpUserOriginRecord {
-  version: 1;
-  entryId: string;
-  origin: "extension";
-}
+const version = Type.Literal(DCP_SCHEMA_VERSION);
+const id = Type.String({ pattern: "\\S" });
+const nonneg = Type.Number({ minimum: 0 });
+const count = Type.Integer({ minimum: 0 });
+const optNum = Type.Union([nonneg, Type.Null()]);
 
-export interface DcpNudgeEventV1 {
-  version: 1;
-  eventId: string;
-  source: "pi-dcp";
-  kind: "context-pressure";
-  trigger: "soft" | "iteration" | "critical";
-  afterEntryId: string;
-  requestKey: string;
-  text: string;
-  createdAt: number;
-  deliveryStrategy: "user-event" | "tail-append";
-  observation?: {
-    tokens: number;
-    percent: number | null;
-    softLimit: number | null;
-    maxLimit: number | null;
-    topBlockCount: number;
-    assistantSteps: number;
-  };
-}
+export const Origin = Type.Object({ version, entryId: id, origin: Type.Literal("extension") });
+export type DcpUserOriginRecord = Static<typeof Origin>;
 
-export interface DcpChildRef {
-  kind: "message" | "block";
-  /**
-   * - When kind === "message": Pi's immutable entry.id
-   * - When kind === "block": child DcpBlockRecord.blockId
-   */
-  id: string;
-}
+export const Nudge = Type.Object({
+  version,
+  eventId: id,
+  afterEntryId: id,
+  requestKey: id,
+  source: Type.Literal("pi-dcp"),
+  kind: Type.Literal("context-pressure"),
+  trigger: Type.Union([Type.Literal("soft"), Type.Literal("iteration"), Type.Literal("critical")]),
+  deliveryStrategy: Type.Union([Type.Literal("user-event"), Type.Literal("tail-append")]),
+  text: Type.String({ pattern: "^<dcp-system-reminder>[\\s\\S]*</dcp-system-reminder>$" }),
+  createdAt: nonneg,
+  observation: Type.Optional(
+    Type.Object({
+      tokens: nonneg,
+      percent: optNum,
+      softLimit: optNum,
+      maxLimit: optNum,
+      topBlockCount: count,
+      assistantSteps: count,
+    }),
+  ),
+});
+export type DcpNudgeEventV1 = Static<typeof Nudge>;
 
-export interface DcpBlockRecord {
-  version: typeof DCP_SCHEMA_VERSION;
-  blockId: string;
-  title: string;
-  summary: string;
-  priority: number;
-  depth: number;
-  children: DcpChildRef[];
-  coveredMessageCount: number;
-  estimatedSavedChars: number;
-  createdAt: number;
-}
+export const Block = Type.Object({
+  version,
+  blockId: id,
+  title: Type.String(),
+  summary: Type.String(),
+  priority: Type.Number(),
+  depth: count,
+  children: Type.Array(
+    Type.Object({ kind: Type.Union([Type.Literal("message"), Type.Literal("block")]), id }),
+  ),
+  coveredMessageCount: count,
+  estimatedSavedChars: nonneg,
+  createdAt: nonneg,
+});
+export type DcpBlockRecord = Static<typeof Block>;
+export type DcpChildRef = DcpBlockRecord["children"][number];
 
-/**
- * Structural duck-typing definitions for consuming pi-session-search tool_result details
- * without any source-level import coupling between pi-dcp and pi-session-search.
- */
 export interface IncomingSearchHitMeta {
   sessionId: string;
   sessionFile?: string;
@@ -92,12 +90,13 @@ export interface IncomingSessionSearchDetails {
   incomplete?: boolean;
 }
 
-export function isSessionSearchDetails(value: unknown): value is IncomingSessionSearchDetails {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Record<string, unknown>;
+export const isSessionSearchDetails = (v: unknown): v is IncomingSessionSearchDetails => {
+  const c = v as Record<string, unknown> | null | undefined;
   return (
-    candidate.schema === "pi-session-search/v1" &&
-    typeof candidate.query === "string" &&
-    Array.isArray(candidate.hits)
+    !!c &&
+    typeof c === "object" &&
+    c.schema === "pi-session-search/v1" &&
+    typeof c.query === "string" &&
+    Array.isArray(c.hits)
   );
-}
+};

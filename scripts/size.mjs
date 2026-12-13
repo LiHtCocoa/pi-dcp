@@ -1,20 +1,28 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
 
-function count(directory) {
-  let total = 0;
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) {
-      total += count(path);
-      continue;
-    }
-    const source = readFileSync(path, "utf8");
-    const lines = source.split("\n").length - Number(!source || source.endsWith("\n"));
-    console.log(String(lines).padStart(5), path);
-    total += lines;
-  }
-  return total;
+// Physical lines, including comments and whitespace. Do not mix generated JS with sources.
+function lines(...paths) {
+  return paths.reduce((n, path) => {
+    const text = readFileSync(path, "utf8");
+    return n + (text.match(/\n/g)?.length ?? 0) + Number(!!text && !text.endsWith("\n"));
+  }, 0);
 }
-
-console.log(count("src"), "total");
+function tree(dir) {
+  return lines(
+    ...readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((f) => f.isFile())
+      .map((f) => `${f.parentPath}/${f.name}`),
+  );
+}
+const src = tree("src"),
+  kernel = lines("Core.dfy", "Kernel.dfy");
+console.table({
+  src,
+  kernel,
+  handwrittenRuntime: src + kernel,
+  proof: lines("Proofs.dfy"),
+  demo: lines("Demo.dfy"),
+  tests: tree("test"),
+  scripts: tree("scripts"),
+  generatedRuntime: lines("build/core.cjs"),
+});

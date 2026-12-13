@@ -28,10 +28,11 @@ m21..m48  ──compress──▶  #b2  "修复与验证"
 
 | 部件 | 作用 |
 | --- | --- |
+| 形式化验证内核 | Dafny 4.11.0 证明的折叠/投影/投递核心（`Core.dfy`、`Kernel.dfy`、`Proofs.dfy`），预编译为随包提交的 `build/core.cjs` |
 | `compress` 工具 | 把一段连续的消息（`@mN@`）和/或顶层块（`#bK`）折叠成一个块 |
 | ID 空间 | `@mN@` 为分支内消息号，`#bK` 为顶层块号，均按分支单调分配 |
-| 持久化 | 每块一条 Pi custom entry（`pi-dcp:block`，schema v1），追加到**当前分支** |
-| 投影 | 纯函数 `context` 钩子：折叠已覆盖消息、注入块头、给其余消息打 `@mN@` |
+| 持久化 | 分支局部 custom entry：`pi-dcp:block`、`pi-dcp:nudge` 与 `pi-dcp:user-origin`（schema v1） |
+| 投影 | `context_with_system`：折叠已覆盖消息、注入块头、给活跃消息打 `@mN@` 并重放锚定提醒 |
 | 被动裁剪 | 可选、无状态、偏激进：工具结果去重、写覆盖、旧错误参数清理 |
 | 召回 | `tool_result` 钩子：`session_search` 命中折叠块时展开原文 |
 | 上下文上限 | 可选：用量越过 `minContextLimit` 后锚定注入 `<dcp-system-reminder>` 提醒，达 `maxContextLimit` 升级为紧急提醒 |
@@ -43,7 +44,8 @@ m21..m48  ──compress──▶  #b2  "修复与验证"
 
 ## 安装
 
-需要 Pi **1.7.0** 或更高版本。
+需要 Pi **1.7.0** 或更高版本（Node **22+**）。普通用户**无需**安装 Dafny 或执行任何构建步骤：
+预编译后的验证内核（`build/core.cjs`）已直接随包分发。
 
 ```bash
 pi install git:github.com/LiHtCocoa/pi-dcp
@@ -296,9 +298,10 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 | `nudgeStepPercent` | `10` | OR 条件 1：自上次提醒以来用量需净增的窗口百分点。`null` 或 `0` 关闭该分支。 |
 | `nudgeStepTokens` | `25000` | OR 条件 2：自上次提醒以来用量需净增的 token 数。`null` 或 `0` 关闭该分支。 |
 | `minCompressibleTokens` | `1000` | 净收益门控：安全前缀内至少有这么多可压 token（按 4 字符/token 估算），或已有 2 个以上顶层块可合并，才发提醒。杜绝空转催促。旧字段 `minCompressibleChars` 仍被接受，加载时自动折算。 |
+| `blockMergeDominancePercent` | `50` | 顶层 `b` 块占安全可压上下文的最小比例（>0 且 <=100），达到且至少有 2 个顶层块时快照和预设才推荐合并块（也支持在 `roles.<role>.contextLimits` 按角色覆写）。 |
 | `iterationNudgeThreshold` | `12` | soft 区间内，连续多少个没有用户输入的 assistant 步后可发迭代提醒。 |
 | `nudgeFrequency` | `5` | **已废弃**，不再生效；仅保留以便旧配置文件继续加载。 |
-| `nudgeForce` | `"soft"` | `"soft"` 把轮次提醒挂在前面那条 assistant 消息上；`"strong"` 改挂到用户消息上。 |
+| `nudgeForce` | `"soft"` | 历史遗留字段；仍兼容加载，但不再决定投递策略。 |
 | `summaryBuffer` | `true` | 比较上限前先扣除活跃摘要的估算体积，避免摘要本身触发连锁紧急提醒。 |
 | `prompts.injectSystemPrompt` | `true` | 注入 DCP 系统提示段（仅当 `compress` 是启用工具时）。内容为防回显约定与何时该压缩的判断标准。 |
 
@@ -345,8 +348,10 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 | `session_tree` | `/tree` 或 `/undo` 后重建，并丢弃过期的提醒基准线 |
 | `session_shutdown` | 释放缓存、提醒追踪器与状态项 |
 | `before_agent_start` | 添加或移除 DCP 系统提示段（`prompts.injectSystemPrompt`） |
-| `message_end` | 剔除 assistant 输出里回显的 `@mN@` 标记行与 `<dcp-system-reminder>` 标签 |
-| `context` | 上述纯函数投影，加上锚定提醒 |
+| `input`、`message_end` | 识别扩展注入的用户消息；剔除 assistant 输出里回显的 `@mN@` 标记与提醒标签 |
+| `turn_start`、`agent_end` | 在用户消息落盘后刷入待记录的 `pi-dcp:user-origin` 标记 |
+| `context_with_system` | 刷入来源标记、投影历史、重放提醒并在触发时提交新提醒 |
+| `tool_call`、`tool_execution_end`、`turn_end` | 跟踪调用批次以支持内联引用，并在回合结束时清理请求级状态 |
 | `tool_result` | 增强 `session_search` 结果（未安装该扩展时为空操作） |
 
 ## 校验规则概要
@@ -354,70 +359,88 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 范围必须：ID 存在、保持时间线顺序、不撕开 tool call 与 result、不切掉块的一部分、不包含当前轮次、
 不跨分支。块可自由嵌套，`depth` 由系统推导，不接受传入。
 
+## 形式化验证内核
+
+核心状态机不变量使用 Dafny 4.11.0 规约并证明（`Core.dfy`、`Kernel.dfy`、`Proofs.dfy`、`Demo.dfy`），
+编译为确定性、LF 归一化的 `build/core.cjs`，经 `src/kernel.ts` 接入运行时：
+
+* 分区唯一归属与连续性（`P1`）、选区外不变与保护后缀隔离（`P2`）、工具调用/结果配对原子性（`P3`）、
+  单调版本防过期提交（`P4`）、确定性前缀重放（`P5`）、折叠严格进展（`P6`）以及精确授权等价（`P7`）。
+* 对齐校验投影计划、无泄漏召回切片、内联引用身份核对、被动裁剪资格与至多一次提醒投递门控。
+
+定理映射与宿主前提见 [SPEC.md](./SPEC.md)，内核与 TS/Pi 适配层的端到端验收矩阵见 [CONTRACTS.md](./CONTRACTS.md)。
+
 ## 开发
 
 重构前请阅读[代码规范与行数统计口径](./CONTRIBUTING.md)。
 
 ```bash
 npm install
-npm run format
-npm run check
-npm run size
+npm run check:js   # 仅检查 TS / 测试 / Pi 宿主冒烟（无需安装 Dafny）
+npm run check      # 完整检查：Dafny 格式/审计/验证/演示/构建 + check:js
+npm run format     # 格式化 .dfy（Dafny）与 .ts/.mjs（Prettier）
+npm run size       # 统计 src、kernel、proof、tests、generatedRuntime 物理行数
 ```
+
+修改 `Core.dfy` 或 `Kernel.dfy` 时，请安装 Dafny 4.11.0、运行 `npm run build` 并一并提交更新后的
+`build/core.cjs`（CI 会执行 `git diff --exit-code build/core.cjs` 校验一致性）。
 
 目录结构：
 
 ```text
+Core.dfy              # 纯折叠状态机与分区语义
+Kernel.dfy            # 编译到 build/core.cjs 的可执行核接口
+Proofs.dfy            # Dafny 证明（P1–P7、投影、召回、裁剪、投递）
+Demo.dfy              # 可执行反例见证
+SPEC.md               # 形式化规约与宿主假设
+CONTRACTS.md          # 内核 / 精化 / 宿主 / 产品契约矩阵
+build/core.cjs        # 预编译的 LF 归一化 JS 内核（随仓库提交，用户零构建安装）
 src/
-  index.ts            # 扩展入口：钩子 + compress 工具
-  compression.ts      # 范围选择、摘要解析、持久化记录和工具响应
-  inline-parser.ts    # Markdown 中的内联引用语法
-  inline.ts           # 在可见范围内展开引用
-  regex-worker.mjs    # 隔离执行正则匹配
-  user-origin.ts      # 跟踪扩展注入的用户消息
-  browser.ts          # 只读 /dcp 浏览器
-  tokens.ts           # token 估算与展示
-  protocol.ts         # 持久化记录与跨扩展协议
-  config-schema.ts    # 用户配置结构
-  config.ts           # 配置合并、校验和生效模型策略
-  history.ts          # 分支恢复、区间、别名与工具配对
-  messages.ts         # 标准消息与内容操作
-  ranges.ts           # 安全边界、选区、统计与候选
-  display.ts          # ID 空间快照和工具反馈
-  projection.ts       # 对齐、折叠、标记、提醒重放与可见正文
-  pruning.ts          # 仅裁剪投影副本
-  session.ts          # 会话缓存、可见性、提醒与提交
-  pressure.ts         # 压力决策与水位
-  prompts.ts          # 系统提示段与各提醒文本
-  strip.ts            # 剔除回显的 @mN@ 标记与提醒标签
-  recall-enricher.ts  # session_search 的 tool_result 增强
-scripts/size.mjs      # 统计 src 下全部文件的物理行数
-scripts/differential.mjs  # 对照基准工作树检查行为
+  index.ts            # 扩展入口：钩子 + compress 工具 + /dcp 命令
+  kernel.ts           # build/core.cjs 的薄 ABI 适配层
+  history.ts          # 分支恢复、区间、别名、工具配对与 Checkpoint 导入
+  compression.ts      # 范围授权、内联引用展开与块提交
+  ranges.ts           # 安全前缀统计、ID 空间快照与合法预设
+  projection.ts       # 对齐、折叠、被动裁剪、标记注入与提醒重放
+  session.ts          # 分支缓存、压力水位、提醒投递与提交协调
+  config.ts           # 配置合并、校验、静态模型角色与提示词模板
+  inline.ts           # CommonMark 内联解析、作用域核对与正则 Worker
+  regex-worker.mjs    # 隔离执行正则匹配的 Worker 线程
+  messages.ts         # 标准消息操作、token 估算与回显剥离
+  protocol.ts         # 持久化 v1 TypeBox 结构与跨扩展协议
+  browser.ts          # 只读 /dcp 交互浏览器
+  recall-enricher.ts  # session_search 的 tool_result 增强与溢出管理
+scripts/
+  link.mjs            # 将 Dafny JS 产物封装为确定性 LF 归一化的 build/core.cjs
+  host.mjs            # Pi 1.7 真实扩展加载器冒烟测试
+  size.mjs            # 物理行数分布统计
 test/
-  behavior.test.ts               # 范围、投影、提醒与召回的行为对照
-  tokens.test.ts                 # token 估算与展示
-  browser.test.ts                # 只读浏览与导航
-  inline.test.ts                 # Markdown、作用域、正则匹配
-  c4-nudges.test.ts              # 提醒持久化与重放
-  tree-store.test.ts             # 别名分配、分支重建
-  validator-and-id-space.test.ts # 校验与预设生成
-  projector.test.ts              # 折叠、纯函数性、三条裁剪规则
-  nudges-and-config.test.ts      # 上限解析、锚定、配置合并
-  strip.test.ts                  # 回显剥离、幂等、误伤检查
-  recall-enricher.test.ts        # 祖先链、去重、溢出、清理
-  interop.test.ts                # pi-dcp 单独运行 + 跨扩展全流程
+  refinement.test.ts        # 以显式叶集合为 oracle 的有限模型精化检查
+  contracts.test.ts         # 端到端黑盒产品契约测试
+  browser.test.ts           # 只读 /dcp 浏览与导航
+  inline.test.ts            # Markdown 解析、作用域与正则 Worker 边界
+  c4-nudges.test.ts         # 提醒持久化、重放与投递边界
+  tokens.test.ts            # token 估算与展示
+  tree-store.test.ts        # 别名分配、分支重建与稀疏记录
+  projector.test.ts         # 折叠、纯函数性与三条裁剪规则
+  policy.test.ts            # 策略解析与角色优先级
+  nudges-and-config.test.ts # 上限解析、步进门控、配置合并与信任门控
+  strip.test.ts             # 回显剥离、幂等性与误伤检查
+  recall-enricher.test.ts   # 祖先链、去重、溢出与清理
+  interop.test.ts           # pi-dcp 单独运行 + 跨扩展全流程
 ```
 
 跨扩展集成测试仅在存在同级 `pi-session-search` 检出时运行（`../pi-session-search`，
 或设置 `PI_SESSION_SEARCH_PATH`），否则自动跳过，保证本仓库可独立克隆。
 
-宿主提供的包（`@earendil-works/pi-coding-agent`、`@earendil-works/pi-agent-core`、`typebox`）
-声明在 `peerDependencies`（Pi 运行时注入），同时列进 `devDependencies` 以便本地针对真实 API 做类型检查。
+宿主提供的包（`@earendil-works/pi-coding-agent`、`@earendil-works/pi-agent-core`、
+`@earendil-works/pi-tui`、`typebox`）声明在 `peerDependencies`（Pi 运行时注入），同时列进
+`devDependencies` 以便本地针对真实 API 做类型检查与宿主冒烟。
 
 ## 更新日志
 
-见 [CHANGELOG.md](./CHANGELOG.md)。注意 1.1.0 移除了导出的
-`CONTEXT_LIMIT_NUDGE` / `TURN_NUDGE` / `ITERATION_NUDGE` 常量，改用 `formatPressureNudge()`。
+见 [CHANGELOG.md](./CHANGELOG.md)。2.0.0 引入 Dafny 形式化验证内核（100% 兼容原有 v1 会话持久化格式），
+并将包根导出收窄为默认 `piDcpExtension`。
 
 ## 已知限制
 
