@@ -2,32 +2,25 @@ import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { assistantMsg, msg, textOf, toolResultMsg, userMsg } from "./helpers.ts";
-import { DEFAULT_PI_DCP_CONFIG } from "../src/config.ts";
+import { DEFAULT_PI_DCP_CONFIG, type PiDcpConfig, resolvePolicy } from "../src/config.ts";
 import {
-  computeIdSpaceMetrics,
   formatCompactTimeline,
   formatCompressErrorResponse,
   generateValidPresets,
   renderIdSpaceSnapshot,
-} from "../src/id-space.ts";
-import {
-  advanceWatermark,
-  evaluateContextPressure,
-  IDLE_WATERMARK,
-  resolveContextLimits,
-} from "../src/nudges.ts";
-import { projectContextMessages } from "../src/projector.ts";
+} from "../src/display.ts";
+import { advanceWatermark, IDLE_WATERMARK } from "../src/pressure.ts";
+import { projectContextMessages, evaluateContextPressure } from "./context.ts";
 import { enrichSessionSearchResult } from "../src/recall-enricher.ts";
-import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
+import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import {
   DCP_CUSTOM_TYPE,
   DCP_USER_ORIGIN_CUSTOM_TYPE,
   type DcpChildRef,
-  type DcpRuntimeState,
   type IncomingSessionSearchDetails,
-  type PiDcpConfig,
-} from "../src/types.ts";
-import { normalizeAlias, validateCompressRange } from "../src/validator.ts";
+} from "../src/protocol.ts";
+import { normalizeAlias, ranges, type ValidationResult } from "../src/ranges.ts";
+import type { DcpRuntimeState } from "../src/history.ts";
 
 /**
  * Frozen external behavior for the dedup/refactor pass.
@@ -122,7 +115,7 @@ function stateOf(entries: SessionEntry[]): DcpRuntimeState {
 }
 
 /** Collapses one validation result into a stable, comparable code. */
-function verdictOf(result: ReturnType<typeof validateCompressRange>): string {
+function verdictOf(result: ValidationResult): string {
   if (result.ok) return "ok";
   const [first = ""] = result.errors;
   if (first.startsWith("Reversed range")) return "reversed";
@@ -139,14 +132,12 @@ function verdictOf(result: ReturnType<typeof validateCompressRange>): string {
 function verdictGrid(state: DcpRuntimeState): string[] {
   const aliases = state.orderedMessages.map((node) => node.alias);
   return aliases.map((startAlias) =>
-    aliases
-      .map((endAlias) => verdictOf(validateCompressRange(state, startAlias, endAlias)))
-      .join(" "),
+    aliases.map((endAlias) => verdictOf(ranges(state).select(startAlias, endAlias))).join(" "),
   );
 }
 
 function outcome(state: DcpRuntimeState, startId: string, endId: string) {
-  const result = validateCompressRange(state, startId, endId);
+  const result = ranges(state).select(startId, endId);
   return result.ok ? { ok: true } : { ok: false, errors: result.errors };
 }
 
@@ -321,7 +312,7 @@ describe("behavior: range validation rules", () => {
 
     expect(outcome(state, "m1", "m2").ok).toBe(false);
 
-    const closed = validateCompressRange(state, "m1", "m2", { autoCloseToolPairs: true });
+    const closed = ranges(state).select("m1", "m2", true);
     expect(closed.ok).toBe(true);
     if (!closed.ok) return;
     expect(closed.endAlias).toBe("m4");
@@ -330,7 +321,7 @@ describe("behavior: range validation rules", () => {
       actualEndAlias: "m4",
       includedAliases: ["m3", "m4"],
     });
-    expect(closed.coveredEntryIds).toEqual(["e1", "e2", "e3", "e4"]);
+    expect(closed.span).toEqual({ start: 0, end: 4 });
   });
 });
 
@@ -362,7 +353,7 @@ describe("behavior: id space", () => {
 
   it("measures only the safe prefix and counts block summaries at 4 chars per token", () => {
     const state = idSpaceState();
-    const { blockSharePercent, ...counts } = computeIdSpaceMetrics(state);
+    const { blockSharePercent, ...counts } = ranges(state).volumes.metrics;
 
     // b1 = 21 + 36 + 64 chars, b2 = 15 + 29 + 64 chars -> 229 chars -> 58 tokens.
     // Active m5 (24 chars) + m6 (21 chars) = 45 chars -> 12 tokens.
@@ -383,7 +374,7 @@ describe("behavior: id space", () => {
   });
 
   it("renders one deterministic snapshot with the merge candidate and the safe tail", () => {
-    expect(renderIdSpaceSnapshot(idSpaceState())).toBe(
+    expect(renderIdSpaceSnapshot(ranges(idSpaceState()))).toBe(
       [
         "--- Valid ID Space (SSOT) ---",
         "Timeline: [b1] -> [b2] -> [m5..m6]",
@@ -402,11 +393,13 @@ describe("behavior: id space", () => {
   it("offers only presets that re-validate, block merge first when blocks dominate", () => {
     const state = idSpaceState();
 
-    for (const preset of generateValidPresets(state)) {
-      expect(validateCompressRange(state, preset.startId, preset.endId).ok).toBe(true);
+    for (const preset of generateValidPresets(ranges(state))) {
+      expect(ranges(state).select(preset.startId, preset.endId).ok).toBe(true);
     }
 
-    const retryLines = formatCompressErrorResponse(state, ['startId "m9" is not on this branch'])
+    const retryLines = formatCompressErrorResponse(ranges(state), [
+      'startId "m9" is not on this branch',
+    ])
       .split("\n")
       .filter((line) => line.startsWith("[DCP Error]") || line.includes("startId="));
     expect(retryLines).toEqual([
@@ -430,9 +423,9 @@ describe("behavior: shared timeline", () => {
       }),
     ]);
     expect(projectContextMessages(messages, state, DEFAULT_PI_DCP_CONFIG)).toEqual(messages);
-    expect(validateCompressRange(state, "b1", "m2").ok).toBe(false);
-    expect(generateValidPresets(state)).toEqual([]);
-    expect(computeIdSpaceMetrics(state).compressibleActiveCount).toBe(0);
+    expect(ranges(state).select("b1", "m2").ok).toBe(false);
+    expect(generateValidPresets(ranges(state))).toEqual([]);
+    expect(ranges(state).volumes.metrics.compressibleActiveCount).toBe(0);
   });
 
   it("closes over all results of a call and counts a repeated child only once", () => {
@@ -448,11 +441,11 @@ describe("behavior: shared timeline", () => {
         children: messageRefs("e1", "e1"),
       }),
     ]);
-    expect(validateCompressRange(state, "b1", "m3").ok).toBe(false);
-    expect(validateCompressRange(state, "b1", "m2", { autoCloseToolPairs: true })).toMatchObject({
+    expect(ranges(state).select("b1", "m3").ok).toBe(false);
+    expect(ranges(state).select("b1", "m2", true)).toMatchObject({
       ok: true,
       endAlias: "m4",
-      coveredEntryIds: ["e1", "e2", "e3", "e4"],
+      span: { start: 0, end: 4 },
       autoExpandedEnd: { includedAliases: ["m3", "m4"] },
     });
   });
@@ -462,7 +455,7 @@ describe("behavior: projection", () => {
   it("folds blocks, merges them with the following user turn, and tags only active messages", () => {
     const messages = [
       userMsg("Plan the refactor"),
-      assistantMsg("Reading src/projector.ts"),
+      assistantMsg("Reading src/projection.ts"),
       userMsg("Continue"),
       assistantMsg("Fold complete"),
     ];
@@ -518,7 +511,7 @@ describe("behavior: projection", () => {
 
     // The injected user turn is projected like any active message; it only stops counting
     // as a human turn for pressure, pruning and the snapshot's user list.
-    const snapshot = renderIdSpaceSnapshot(stateOf(entries));
+    const snapshot = renderIdSpaceSnapshot(ranges(stateOf(entries)));
     expect(snapshot).toContain("User messages: m1");
     expect(snapshot).not.toContain("User messages: m1\n- User messages: m3");
   });
@@ -535,7 +528,9 @@ describe("behavior: context pressure", () => {
 
   it("resolves the tighter of absolute and percentage thresholds", () => {
     const window = { tokens: 0, contextWindow: 128_000, percent: null };
-    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, window)).toEqual({
+    expect(
+      resolvePolicy(DEFAULT_PI_DCP_CONFIG, undefined, window.contextWindow).pressure,
+    ).toMatchObject({
       min: 64_000,
       max: 102_400,
     });

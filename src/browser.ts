@@ -13,9 +13,17 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
-import { renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./id-space.ts";
-import { buildBlockPlaceholderText } from "./projector.ts";
-import type { DcpRuntimeState, HydratedDcpBlock } from "./types.ts";
+import { ranges } from "./ranges.ts";
+import { renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./display.ts";
+import { buildBlockPlaceholderText } from "./projection.ts";
+import type { DcpRuntimeState, HydratedDcpBlock } from "./history.ts";
+
+type KeyMatcher = (id: Parameters<typeof matchesKey>[1]) => boolean;
+
+/** Key tests bound to one input chunk, shared by every pane that moves. */
+function keyMatcher(data: string): KeyMatcher {
+  return (id) => matchesKey(data, id);
+}
 
 export interface BrowserTopic {
   alias: string;
@@ -43,7 +51,7 @@ export function buildBrowserSnapshot(
     status: topicStatus(block),
     markdown: buildBlockPlaceholderText(block),
   }));
-  return { idSpace: renderIdSpaceSnapshot(state, options), topics, enabled };
+  return { idSpace: renderIdSpaceSnapshot(ranges(state), options), topics, enabled };
 }
 
 /** A block is active while it owns a timeline slot; otherwise its parent explains the folding. */
@@ -151,7 +159,7 @@ export class DcpBrowser implements Component {
   }
 
   handleInput(data: string): void {
-    const key = (id: Parameters<typeof matchesKey>[1]) => matchesKey(data, id);
+    const key = keyMatcher(data);
     if (key(Key.escape)) {
       if (this.detail) {
         this.detail = false;
@@ -180,7 +188,7 @@ export class DcpBrowser implements Component {
   }
 
   /** Moves the pane that currently has focus; false when the key moves no viewport. */
-  private scrollBy(key: (id: Parameters<typeof matchesKey>[1]) => boolean): boolean {
+  private scrollBy(key: KeyMatcher): boolean {
     const pane = this.panes[this.detail ? "detail" : this.focus];
     const page = Math.max(1, pane.rows - 1);
     let delta = 0;
@@ -228,8 +236,9 @@ export class DcpBrowser implements Component {
         : this.renderIndex(innerWidth, innerHeight, style);
 
     // Always leave room for the footer in small viewports; never overrun the TUI width.
-    const body = lines.slice(0, Math.max(0, innerHeight - 1));
-    while (body.length < innerHeight - 1) body.push("");
+    const bodyRows = Math.max(0, innerHeight - 1);
+    const body = lines.slice(0, bodyRows);
+    while (body.length < bodyRows) body.push("");
     body.push(style.dim(this.detail ? DETAIL_FOOTER : INDEX_FOOTER));
     const fit = (line: string) => {
       const text = truncateToWidth(line, innerWidth, "");

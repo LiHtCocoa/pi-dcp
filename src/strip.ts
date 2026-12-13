@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { MessageContentBlock } from "./types.ts";
+import type { MessageContentBlock } from "./messages.ts";
 
 /**
  * Echo patterns, applied in exactly this order: removing a tag can join the text around it into a

@@ -1,24 +1,17 @@
 import * as crypto from "node:crypto";
-import { Type } from "typebox";
-import { formatCompressErrorResponse, formatCompressSuccessResponse } from "./id-space.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type, type Static } from "typebox";
+import { formatCompressErrorResponse, formatCompressSuccessResponse } from "./display.ts";
 import type { InlineToken } from "./inline-parser.ts";
 import type { InlineDiagnostic } from "./inline.ts";
 import { stripAssistantMessageEcho } from "./strip.ts";
 import { estimateTokensFromChars } from "./tokens.ts";
-import {
-  DCP_SCHEMA_VERSION,
-  type DcpBlockRecord,
-  type DcpChildRef,
-  type DcpRuntimeState,
-  type VisibleContextBlock,
-  type TimelineSlot,
-  type PiDcpConfig,
-} from "./types.ts";
-import {
-  findActiveTurnStartSlotIdx,
-  validateCompressRange,
-  type ValidationSuccess,
-} from "./validator.ts";
+import { DCP_SCHEMA_VERSION, type DcpBlockRecord, type DcpChildRef } from "./protocol.ts";
+import type { TimelineSlot } from "./history.ts";
+import type { VisibleContextBlock } from "./projection.ts";
+import type { PressurePolicy } from "./config.ts";
+import type { DcpSession } from "./session.ts";
+import { ranges, type RangeView, type Selection } from "./ranges.ts";
 
 export const CompressParams = Type.Object({
   startId: Type.String({
@@ -49,7 +42,7 @@ export const CompressParams = Type.Object({
 });
 
 type SlotIdentity = { alias: string } & (
-  | { kind: "message"; entryId: string }
+  | { kind: "message"; entryId: string; editId?: string }
   | { kind: "block"; blockId: string }
 );
 function slotId(slot: SlotIdentity) {
@@ -65,6 +58,7 @@ export function buildInlineScope(
   if (!blocks) return scope;
   for (const slot of slots) {
     const visible = blocks.get(slot.alias);
+    if (slot.kind === "message" && visible?.editId !== slot.editId) continue;
     if (visible?.kind === slot.kind && visible.id === slotId(slot)) {
       scope.set(slot.alias, visible.text);
       if (visible.proseText !== undefined) {
@@ -75,10 +69,16 @@ export function buildInlineScope(
   return scope;
 }
 
-export function sameRange(a: readonly TimelineSlot[], b: readonly TimelineSlot[]) {
+function sameRange(a: readonly TimelineSlot[], b: readonly TimelineSlot[]) {
   return (
     a.length === b.length &&
-    a.every((slot, i) => slot.kind === b[i].kind && slotId(slot) === slotId(b[i]))
+    a.every((slot, i) => {
+      const next = b[i];
+      if (slot.kind === "block") return next.kind === "block" && slot.blockId === next.blockId;
+      return (
+        next.kind === "message" && slot.entryId === next.entryId && slot.editId === next.editId
+      );
+    })
   );
 }
 
@@ -95,7 +95,7 @@ function precedingText(slot: TimelineSlot | undefined, toolCallId: string) {
   if (prev?.type === "text" && prev.text.trim()) return prev.text;
 }
 
-export function failure(text: string, errors?: string[]) {
+function failure(text: string, errors?: string[]) {
   return {
     content: [{ type: "text" as const, text }],
     details: { ok: false, ...(errors ? { errors } : {}) },
@@ -103,40 +103,14 @@ export function failure(text: string, errors?: string[]) {
   };
 }
 
-type Limits = PiDcpConfig["contextLimits"];
-export function selectRange(
-  state: DcpRuntimeState,
-  toolCallId: string,
-  startId: string,
-  endId: string,
-  limits: Limits,
-) {
-  const activeTurnStartSlotIdx = findActiveTurnStartSlotIdx(state, toolCallId);
-  const options = { currentToolCallId: toolCallId, activeTurnStartSlotIdx };
-  const result = validateCompressRange(state, startId, endId, {
-    ...options,
-    autoCloseToolPairs: true,
-  });
-  if (!result.ok) {
-    const text = formatCompressErrorResponse(
-      state,
-      result.errors,
-      { ...options, ...limits },
-      result.alignedSuggestion,
-    );
-    return { error: failure(text, result.errors) };
-  }
-  return { range: result, active: state.timelineSlots[activeTurnStartSlotIdx] };
-}
-
-export interface Summary {
+interface Summary {
   text: string;
   diagnostics: InlineDiagnostic[];
   visibleChars?: number;
 }
 
 /** Parse before trimming: indented code and source whitespace are significant. */
-export async function resolveSummary(
+async function resolveSummary(
   markdown: string,
   scope: ReadonlyMap<string, string> | undefined,
   active: TimelineSlot | undefined,
@@ -185,8 +159,8 @@ export async function resolveSummary(
   }
 }
 
-export function createRecord(
-  range: ValidationSuccess,
+function createRecord(
+  range: Selection,
   title: string,
   summary: string,
   priority = 3,
@@ -203,40 +177,29 @@ export function createRecord(
     priority: Math.min(5, Math.max(1, Math.round(priority))),
     depth: Math.max(0, range.maxChildDepth + 1),
     children,
-    coveredMessageCount: range.coveredEntryIds.length,
+    coveredMessageCount: range.span.end - range.span.start,
     estimatedSavedChars: Math.max(0, range.estimatedOriginalChars - title.length - summary.length),
     createdAt: Date.now(),
   };
 }
 
-export function success(
-  nextState: DcpRuntimeState,
+function success(
+  view: RangeView,
   record: DcpBlockRecord,
-  validation: ValidationSuccess,
-  toolCallId: string,
-  idSpaceOptions: Limits,
+  validation: Selection,
+  idSpaceOptions: PressurePolicy,
   { diagnostics: inlineDiagnostics, visibleChars }: Summary,
 ) {
   const marginalSavedChars =
     visibleChars === undefined
       ? undefined
       : visibleChars - record.title.length - record.summary.length;
-  const hydrated = nextState.blocksById.get(record.blockId);
-  const nextActiveTurnStartSlotIdx = findActiveTurnStartSlotIdx(nextState, toolCallId);
-
+  const hydrated = view.state.blocksById.get(record.blockId);
   const successText = hydrated
-    ? formatCompressSuccessResponse(
-        nextState,
-        hydrated,
-        validation.startAlias,
-        validation.endAlias,
-        {
-          currentToolCallId: toolCallId,
-          activeTurnStartSlotIdx: nextActiveTurnStartSlotIdx,
-          ...idSpaceOptions,
-          autoExpandedEnd: validation.autoExpandedEnd,
-        },
-      )
+    ? formatCompressSuccessResponse(view, hydrated, validation.startAlias, validation.endAlias, {
+        ...idSpaceOptions,
+        autoExpandedEnd: validation.autoExpandedEnd,
+      })
     : `[DCP] Compressed (${validation.startAlias}..${validation.endAlias}) -> ${record.blockId}.`;
 
   const notes = inlineDiagnostics
@@ -263,4 +226,72 @@ export function success(
       ...(marginalSavedChars === undefined ? {} : { marginalSavedChars }),
     },
   };
+}
+
+/** Literal summaries reach append synchronously. Only inline evaluation opens a race. */
+export async function compress(
+  session: DcpSession,
+  ctx: ExtensionContext,
+  toolCallId: string,
+  params: Static<typeof CompressParams>,
+  signal?: AbortSignal,
+) {
+  const { sessionManager } = ctx;
+  const policy = session.policy(ctx);
+  function select() {
+    const view = ranges(session.history(ctx), toolCallId);
+    const result = view.select(params.startId, params.endId, true);
+    if (!result.ok) {
+      const text = formatCompressErrorResponse(
+        view,
+        result.errors,
+        policy.pressure,
+        result.alignedSuggestion,
+      );
+      return { error: failure(text, result.errors) };
+    }
+    return { range: result, active: view.slots[view.limit] };
+  }
+  const initial = select();
+  if (initial.error) return initial.error;
+  let range = initial.range;
+  let summary: Summary = { text: params.summary.trim(), diagnostics: [] };
+
+  const inline = policy.inline && policy.enabled;
+  // Keep literal summaries synchronous. Even when disabled we must reject active self embeds.
+  if (params.summary.includes("![[") && (inline || params.summary.includes("self"))) {
+    const sessionId = sessionManager.getSessionId();
+    const epoch = session.epoch;
+    const scope = inline ? buildInlineScope(session.readable(ctx), range.slots) : undefined;
+    const result = await resolveSummary(params.summary, scope, initial.active, toolCallId, signal);
+
+    // One revalidation barrier after imports and worker waits; no await before append.
+    if (epoch !== session.epoch || sessionId !== sessionManager.getSessionId()) {
+      return failure("[DCP] Session or branch changed during compression; no block was written.");
+    }
+    if (typeof result === "string") return failure(result);
+    const current = select();
+    if (current.error) return current.error;
+    if (!sameRange(range.slots, current.range.slots)) {
+      return failure("[DCP] Compression range changed during evaluation; no block was written.");
+    }
+    summary = result;
+    if (scope && range.slots.every((slot) => scope.has(slot.alias))) {
+      summary.visibleChars = range.slots.reduce(
+        (sum, slot) => sum + scope.get(slot.alias)!.length,
+        0,
+      );
+    }
+    range = current.range;
+  }
+
+  const record = createRecord(
+    range,
+    params.title.trim().slice(0, 80),
+    summary.text,
+    params.priority,
+  );
+
+  const next = session.commit(ctx, record);
+  return success(ranges(next, toolCallId), record, range, policy.pressure, summary);
 }

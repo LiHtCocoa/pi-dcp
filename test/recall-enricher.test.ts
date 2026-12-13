@@ -4,13 +4,13 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { toolResultMsg, userMsg } from "./helpers.ts";
-import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
+import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import { cleanupExpiredRecallFiles, enrichSessionSearchResult } from "../src/recall-enricher.ts";
 import {
   DCP_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
   type IncomingSessionSearchDetails,
-} from "../src/types.ts";
+} from "../src/protocol.ts";
 
 const createdTempDirs: string[] = [];
 

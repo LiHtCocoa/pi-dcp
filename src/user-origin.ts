@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DCP_USER_ORIGIN_CUSTOM_TYPE, type DcpUserOriginRecord } from "./types.ts";
+import { DCP_USER_ORIGIN_CUSTOM_TYPE, type DcpUserOriginRecord } from "./protocol.ts";
 
 function userText(content: unknown): string {
   if (typeof content === "string") return content;

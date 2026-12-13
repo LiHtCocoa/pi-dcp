@@ -10,32 +10,29 @@ import {
   DEFAULT_PI_DCP_CONFIG,
   isDcpEnabledForModel,
   loadPiDcpConfigWithWarnings,
-  resolveModelPolicy,
+  resolvePolicy,
+  type PiDcpConfig,
+  resolveContextTokenLimit,
 } from "../src/config.ts";
 import piDcpExtension from "../src/index.ts";
+import { advanceWatermark, IDLE_WATERMARK, syncWatermark } from "../src/pressure.ts";
 import {
-  advanceWatermark,
+  planContextProjection,
+  projectContextMessages,
   evaluateContextPressure,
-  evaluateNudgePressure,
-  IDLE_WATERMARK,
-  resolveContextLimits,
-  resolveContextTokenLimit,
-  syncWatermark,
-} from "../src/nudges.ts";
-import { planContextProjection, projectContextMessages } from "../src/projector.ts";
+} from "./context.ts";
 import {
   DCP_INLINE_REFERENCE_PROMPT,
   DCP_SYSTEM_PROMPT,
   DEFAULT_PRESSURE_PROMPTS,
   formatPressureNudge,
 } from "../src/prompts.ts";
-import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
+import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import {
   DCP_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
   DCP_USER_ORIGIN_CUSTOM_TYPE,
-  type PiDcpConfig,
-} from "../src/types.ts";
+} from "../src/protocol.ts";
 
 function makeBlockEntry(
   id: string,
@@ -89,11 +86,23 @@ describe("contextLimits resolution & config trust/warnings", () => {
     };
 
     const usage = { tokens: 110_000, contextWindow: 200_000, percent: 55 };
-    expect(resolveContextLimits(limits, usage, "openai/gpt-5")).toEqual({
+    expect(
+      resolvePolicy(
+        { ...DEFAULT_PI_DCP_CONFIG, contextLimits: limits },
+        "openai/gpt-5",
+        usage.contextWindow,
+      ).pressure,
+    ).toMatchObject({
       min: 100_000,
       max: 160_000,
     });
-    expect(resolveContextLimits(limits, usage, "anthropic/claude-opus")).toEqual({
+    expect(
+      resolvePolicy(
+        { ...DEFAULT_PI_DCP_CONFIG, contextLimits: limits },
+        "anthropic/claude-opus",
+        usage.contextWindow,
+      ).pressure,
+    ).toMatchObject({
       min: 100_000,
       max: 120_000,
     });
@@ -191,15 +200,13 @@ describe("contextLimits resolution & config trust/warnings", () => {
       expect(
         isDcpEnabledForModel(
           { enabled: true, disabledModels: ["openai/gpt-4o-mini"] },
-          "openai",
-          "gpt-4o-mini",
+          "openai/gpt-4o-mini",
         ),
       ).toBe(false);
       expect(
         isDcpEnabledForModel(
           { enabled: true, disabledModels: ["openai/gpt-4o-mini"] },
-          "anthropic",
-          "claude-sonnet",
+          "anthropic/claude-sonnet",
         ),
       ).toBe(true);
     } finally {
@@ -413,20 +420,26 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
 describe("pressure thresholds: min/max resolution, step-based triggers, net-yield gate", () => {
   it("takes the tighter of global absolute limit and percentage (no more percent shadowing)", () => {
     const usage128k = { tokens: 70_000, contextWindow: 128_000, percent: 54.7 };
-    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage128k)).toEqual({
+    expect(
+      resolvePolicy(DEFAULT_PI_DCP_CONFIG, undefined, usage128k.contextWindow).pressure,
+    ).toMatchObject({
       min: 64_000,
       max: 102_400,
     });
 
     const usage1m = { tokens: 70_000, contextWindow: 1_000_000, percent: 7 };
-    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage1m)).toEqual({
+    expect(
+      resolvePolicy(DEFAULT_PI_DCP_CONFIG, undefined, usage1m.contextWindow).pressure,
+    ).toMatchObject({
       min: 100_000,
       max: 200_000,
     });
 
     // Sub-128k windows now reach both thresholds instead of being capped by the absolute default
     const usage32k = { tokens: 20_000, contextWindow: 32_000, percent: 62.5 };
-    expect(resolveContextLimits(DEFAULT_PI_DCP_CONFIG.contextLimits, usage32k)).toEqual({
+    expect(
+      resolvePolicy(DEFAULT_PI_DCP_CONFIG, undefined, usage32k.contextWindow).pressure,
+    ).toMatchObject({
       min: 16_000,
       max: 25_600,
     });
@@ -437,7 +450,11 @@ describe("pressure thresholds: min/max resolution, step-based triggers, net-yiel
       modelMinLimits: { "anthropic/claude-opus": 120_000 },
       modelMaxLimits: { "anthropic/claude-opus": 121_000 },
     };
-    const overridden = resolveContextLimits(limits, usage128k, "anthropic/claude-opus");
+    const overridden = resolvePolicy(
+      { ...DEFAULT_PI_DCP_CONFIG, contextLimits: limits },
+      "anthropic/claude-opus",
+      usage128k.contextWindow,
+    ).pressure;
     expect(overridden.max).toBe(121_000);
     // Monotonicity guard keeps min strictly below max
     expect(overridden.min!).toBeLessThan(overridden.max!);
@@ -834,17 +851,18 @@ describe("static model role policies", () => {
         projectConfigPath,
       });
       expect(warnings.filter((w) => w.includes("invalid or empty regex"))).toHaveLength(2);
-      const action = (key: string) => resolveModelPolicy(config, key).prompts.pressure.softAction;
+      const action = (key: string) => resolvePolicy(config, key).prompts.pressure.softAction;
       expect(action("a/special-astra")).toBe("other");
       expect(action("a/new-astra")).toBe("first");
       expect(action("a/new")).toBe("other");
-      expect(resolveModelPolicy(config, "b/new")).toBe(config);
+      // Unmapped models keep the global pressure texts.
+      expect(action("b/new")).toBe(DEFAULT_PRESSURE_PROMPTS.softAction);
       fs.writeFileSync(
         projectConfigPath,
         JSON.stringify({ modelRoles: { "regex:-astra$": null } }),
       );
       const project = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
-      expect(resolveModelPolicy(project.config, "a/new-astra").prompts.pressure.softAction).toBe(
+      expect(resolvePolicy(project.config, "a/new-astra").prompts.pressure.softAction).toBe(
         "other",
       );
     } finally {
@@ -852,7 +870,7 @@ describe("static model role policies", () => {
     }
   });
 
-  it("resolves complete policies only for explicitly mapped provider/model keys", () => {
+  it("scopes role policies to explicitly mapped provider/model keys", () => {
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
       modelRoles: { "a/model": "worker", "b/model": "worker", "a/unknown": "missing" },
@@ -868,22 +886,34 @@ describe("static model role policies", () => {
       },
     };
     const usage = { tokens: 100_000, contextWindow: 200_000, percent: 50 };
-    const worker = resolveModelPolicy(config, "a/model");
-    expect(resolveContextLimits(worker.contextLimits, usage, "a/model")).toEqual({
-      min: 60_000,
-      max: 140_000,
-    });
+    const window = usage.contextWindow;
+    const worker = resolvePolicy(config, "a/model", window);
+    expect(worker.pressure).toMatchObject({ min: 60_000, max: 140_000 });
     expect(worker.prompts.pressure).toEqual({
       ...DEFAULT_PRESSURE_PROMPTS,
       softAction: "worker soft",
     });
-    expect(resolveModelPolicy(config, "b/model").prompts.pressure).toEqual(worker.prompts.pressure);
-    expect(resolveModelPolicy(config, "c/model")).toBe(config);
-    expect(resolveModelPolicy(config, "a/unknown")).toBe(config);
-    expect(resolveModelPolicy(config)).toBe(config);
-    expect(resolveContextLimits(config.contextLimits, usage, "a/other").min).toBe(80_000);
+    expect(worker.enabled).toBe(config.enabled);
+    expect(worker.inline).toBe(config.inlineReferences.enabled);
+    expect(worker.pruning).toEqual(config.passivePruning);
+    expect(worker.recall).toEqual(config.recall);
+    expect(resolvePolicy(config, "b/model", window).prompts.pressure).toEqual(
+      worker.prompts.pressure,
+    );
+
+    // Unmapped models, missing roles and prototype-looking keys keep the base policy.
+    const base = resolvePolicy(config, undefined, window);
+    expect(base.pressure).toMatchObject({ min: 100_000, max: 160_000 });
+    expect(base.prompts.pressure).toEqual(DEFAULT_PRESSURE_PROMPTS);
+    expect(resolvePolicy(config, "c/model", window)).toEqual(base);
+    expect(resolvePolicy(config, "a/unknown", window)).toEqual(base);
+    expect(resolvePolicy(config, "constructor", window)).toEqual(base);
+
+    // Explicit per-model limits still apply when no role overrides them.
+    expect(resolvePolicy(config, "a/other", window).pressure.min).toBe(80_000);
+    expect(config.contextLimits.modelMinLimits["a/other"]).toBe(80_000);
+    // Resolving a role must not mutate the shared per-model tables.
     expect(config.contextLimits.modelMinLimits["a/model"]).toBe(90_000);
-    expect(resolveModelPolicy(config, "constructor")).toBe(config);
   });
 
   it("merges global and trusted project policies without introducing a default role", () => {
@@ -920,22 +950,24 @@ describe("static model role policies", () => {
       const loaded = loadPiDcpConfigWithWarnings({ globalConfigPath, projectConfigPath });
       expect(loaded.warnings).toHaveLength(1);
       expect(loaded.warnings[0]).toContain("c/model");
-      const policy = resolveModelPolicy(loaded.config, "a/model");
-      expect(policy.contextLimits.modelMinLimits["a/model"]).toBe(60_000);
-      expect(policy.contextLimits.modelMaxLimits["a/model"]).toBe(150_000);
+      const window = 200_000;
+      const policy = resolvePolicy(loaded.config, "a/model", window);
+      expect(policy.pressure).toMatchObject({ min: 60_000, max: 150_000 });
       expect(policy.prompts.pressure).toEqual({
         ...DEFAULT_PRESSURE_PROMPTS,
         softAction: "project role soft",
         iterationAction: "global iteration",
       });
-      expect(resolveModelPolicy(loaded.config, "b/model")).toBe(loaded.config);
-      expect(resolveModelPolicy(loaded.config, "unmapped/model")).toBe(loaded.config);
+      const base = resolvePolicy(loaded.config, undefined, window);
+      // The project's null mapping removes the global role for b/model.
+      expect(resolvePolicy(loaded.config, "b/model", window)).toEqual(base);
+      expect(resolvePolicy(loaded.config, "unmapped/model", window)).toEqual(base);
       const untrusted = loadPiDcpConfigWithWarnings({
         globalConfigPath,
         projectConfigPath,
         projectTrusted: false,
       });
-      expect(resolveModelPolicy(untrusted.config, "b/model").prompts.pressure.softAction).toBe(
+      expect(resolvePolicy(untrusted.config, "b/model", window).prompts.pressure.softAction).toBe(
         "global role soft",
       );
     } finally {
@@ -980,19 +1012,19 @@ describe("static model role policies", () => {
         projectConfigPath,
       });
       expect(warnings).toEqual([]);
-      const worker = resolveModelPolicy(config, "a/model").contextLimits;
+      const worker = resolvePolicy(config, "a/model").pressure;
       expect(worker).toMatchObject({
         enabled: true,
         nudgeForce: "strong",
         iterationNudgeThreshold: 3,
       });
-      const quiet = resolveModelPolicy(config, "b/model").contextLimits;
+      const quiet = resolvePolicy(config, "b/model").pressure;
       expect(quiet).toMatchObject({
         enabled: false,
         nudgeForce: "soft",
         iterationNudgeThreshold: 12,
       });
-      expect(resolveModelPolicy(config, "unmapped/model").contextLimits).toMatchObject({
+      expect(resolvePolicy(config, "unmapped/model").pressure).toMatchObject({
         enabled: true,
         nudgeForce: "soft",
         iterationNudgeThreshold: 12,
@@ -1047,12 +1079,14 @@ describe("static model role policies", () => {
       expect(warnings[0]).toContain('roles["reviewer"].contextLimits.minContextLimit');
       expect(warnings[1]).toContain('roles["worker"].contextLimits.minContextLimit');
       expect(warnings[2]).toContain('roles["worker"].contextLimits.maxContextLimit');
-      const worker = resolveModelPolicy(config, "a/model").contextLimits;
-      expect(worker.modelMinLimits["a/model"]).toBe(60_000);
-      expect(worker.modelMaxLimits["a/model"]).toBe("70%");
-      const reviewer = resolveModelPolicy(config, "b/model").contextLimits;
-      expect(reviewer.minContextLimit).toBe(DEFAULT_PI_DCP_CONFIG.contextLimits.minContextLimit);
-      expect(reviewer.modelMinLimits["b/model"]).toBeUndefined();
+      const window = 1_000_000;
+      const worker = resolvePolicy(config, "a/model", window).pressure;
+      expect(worker.min).toBe(60_000);
+      expect(worker.max).toBe(700_000);
+      // The invalid reviewer min falls back to the global threshold, not a role override.
+      const reviewer = resolvePolicy(config, "b/model", window).pressure;
+      expect(reviewer.min).toBe(DEFAULT_PI_DCP_CONFIG.contextLimits.minContextLimit);
+      expect(reviewer.min).toBe(100_000);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -1217,12 +1251,12 @@ describe("inlineReferences config", () => {
       );
       const loaded = loadPiDcpConfigWithWarnings(opts);
       expect(loaded.config.contextLimits.blockMergeDominancePercent).toBe(65);
-      expect(
-        resolveModelPolicy(loaded.config, "acme/heavy").contextLimits.blockMergeDominancePercent,
-      ).toBe(35);
-      expect(
-        resolveModelPolicy(loaded.config, "acme/other").contextLimits.blockMergeDominancePercent,
-      ).toBe(65);
+      expect(resolvePolicy(loaded.config, "acme/heavy").pressure.blockMergeDominancePercent).toBe(
+        35,
+      );
+      expect(resolvePolicy(loaded.config, "acme/other").pressure.blockMergeDominancePercent).toBe(
+        65,
+      );
 
       // Invalid out-of-range values fall back to global/default
       fs.writeFileSync(
@@ -1262,25 +1296,15 @@ describe("inlineReferences config", () => {
       makeMsgEntry("e5", assistantMsg("step 3")),
     ];
     const state = buildRuntimeStateFromBranch(entries, "e5");
-    const evalRes = evaluateNudgePressure(state, DEFAULT_PI_DCP_CONFIG, IDLE_WATERMARK, {
-      tokens: 50_000,
-      contextWindow: 200_000,
-      percent: 25,
-    });
     // All 3 assistant steps count since e1 (e4 is extension-injected, not human)
-    expect(evalRes.assistantSteps).toBe(3);
+    expect(state.assistantSteps).toBe(3);
 
     // Without the extension marker, e4 resets assistantSteps to 1
     const plainState = buildRuntimeStateFromBranch(
       entries.filter((e) => e.id !== "uo1"),
       "e5",
     );
-    const plainEval = evaluateNudgePressure(plainState, DEFAULT_PI_DCP_CONFIG, IDLE_WATERMARK, {
-      tokens: 50_000,
-      contextWindow: 200_000,
-      percent: 25,
-    });
-    expect(plainEval.assistantSteps).toBe(1);
+    expect(plainState.assistantSteps).toBe(1);
   });
 });
 

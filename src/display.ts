@@ -1,13 +1,6 @@
-import type { DcpRuntimeState, HydratedDcpBlock, TimelineSlot } from "./types.ts";
+import type { HydratedDcpBlock, TimelineSlot } from "./history.ts";
+import { span, sumChars, type RangeView, type AutoExpandedEndInfo } from "./ranges.ts";
 import { estimateTokensFromChars, formatTokenCount } from "./tokens.ts";
-import { getTopLevelBlocks } from "./tree-store.ts";
-import {
-  findActiveTurnStartSlotIdx,
-  lastClosedEnd,
-  validateCompressRange,
-  type AutoExpandedEndInfo,
-  type ValidationOptions,
-} from "./validator.ts";
 
 export interface CompressPreset {
   label: string;
@@ -16,7 +9,7 @@ export interface CompressPreset {
   detail: string;
 }
 
-export interface IdSpaceRenderOptions extends ValidationOptions {
+export interface IdSpaceRenderOptions {
   /** Whether to include detailed block priority in top-level block list (true on success, compact on error) */
   includePriority?: boolean;
   /**
@@ -35,87 +28,14 @@ export interface IdSpaceRenderOptions extends ValidationOptions {
   autoExpandedEnd?: AutoExpandedEndInfo;
 }
 
-/** Lightweight, token-free sizing of the current ID space. */
-export interface IdSpaceMetrics {
-  topBlockCount: number;
-  safeTopBlockCount: number;
-  safeTopBlockChars: number;
-  safeTopBlockTokens: number;
-  /** Percentage (0-100) of safe compressible tokens occupied by top-level blocks. */
-  blockSharePercent: number;
-  activeMessageCount: number;
-  activeTotalChars: number;
-  activeEstimatedTokens: number;
-  compressibleActiveCount: number;
-  compressibleActiveChars: number;
-  compressibleActiveTokens: number;
-}
-
-export interface ActiveRange {
+interface ActiveRange {
   startAlias: string;
   endAlias: string;
-  count: number;
   totalChars: number;
-}
-
-export function shouldRecommendBlockMerge(
-  metrics: Pick<IdSpaceMetrics, "safeTopBlockCount" | "blockSharePercent">,
-  blockMergeDominancePercent = 50,
-): boolean {
-  return metrics.safeTopBlockCount >= 2 && metrics.blockSharePercent >= blockMergeDominancePercent;
-}
-
-function sumChars(slots: TimelineSlot[]) {
-  return slots.reduce((sum, slot) => sum + slot.textLength, 0);
 }
 
 function tokenLabel(chars: number) {
   return formatTokenCount(estimateTokensFromChars(chars));
-}
-
-function span(first: string, last: string) {
-  return first === last ? first : `${first}..${last}`;
-}
-
-function safePrefix(state: DcpRuntimeState, options: ValidationOptions) {
-  if (!state.contiguous) return [];
-  const limit =
-    options.activeTurnStartSlotIdx ?? findActiveTurnStartSlotIdx(state, options.currentToolCallId);
-  return state.timelineSlots.slice(0, limit);
-}
-
-/** Pressure only needs volumes. Do not validate candidates or rescan message bodies here. */
-export function computeIdSpaceMetrics(
-  state: DcpRuntimeState,
-  options: ValidationOptions = {},
-): IdSpaceMetrics {
-  return measure(state, options).metrics;
-}
-
-function measure(state: DcpRuntimeState, options: ValidationOptions) {
-  const safe = safePrefix(state, options);
-  const active = state.timelineSlots.filter((slot) => slot.kind === "message");
-  const activeTotalChars = sumChars(active);
-  const blocks = safe.filter((slot) => slot.kind === "block");
-  const safeTopBlockChars = sumChars(blocks);
-  const compressibleActiveChars = sumChars(safe) - safeTopBlockChars;
-  const safeTopBlockTokens = estimateTokensFromChars(safeTopBlockChars);
-  const compressibleActiveTokens = estimateTokensFromChars(compressibleActiveChars);
-  const total = safeTopBlockTokens + compressibleActiveTokens;
-  const metrics: IdSpaceMetrics = {
-    topBlockCount: state.timelineSlots.length - active.length,
-    safeTopBlockCount: blocks.length,
-    safeTopBlockChars,
-    safeTopBlockTokens,
-    blockSharePercent: total ? (safeTopBlockTokens / total) * 100 : 0,
-    activeMessageCount: active.length,
-    activeTotalChars,
-    activeEstimatedTokens: estimateTokensFromChars(activeTotalChars),
-    compressibleActiveCount: safe.length - blocks.length,
-    compressibleActiveChars,
-    compressibleActiveTokens,
-  };
-  return { safe, active, blocks, metrics };
 }
 
 /** Timeline and per-run volumes must agree about where each active run ends. */
@@ -130,11 +50,10 @@ function describeTimeline(slots: TimelineSlot[]) {
       continue;
     }
     if (!run) {
-      run = { startAlias: slot.alias, endAlias: slot.alias, count: 0, totalChars: 0 };
+      run = { startAlias: slot.alias, endAlias: slot.alias, totalChars: 0 };
       runs.push(run);
       segments.push(run);
     }
-    run.count++;
     run.endAlias = slot.alias;
     run.totalChars += slot.textLength;
   }
@@ -149,62 +68,7 @@ export function formatCompactTimeline(slots: TimelineSlot[]) {
   return describeTimeline(slots).timeline;
 }
 
-function candidate(slots: TimelineSlot[]) {
-  if (!slots.length) return;
-  const startId = slots[0].alias;
-  const endId = slots.at(-1)!.alias;
-  const tokens = estimateTokensFromChars(sumChars(slots));
-  return {
-    slots,
-    startId,
-    endId,
-    tokens,
-    label: span(startId, endId),
-    volume: formatTokenCount(tokens),
-  };
-}
-
-function analyze(state: DcpRuntimeState, options: IdSpaceRenderOptions) {
-  const { safe, active, blocks, metrics } = measure(state, options);
-  const dominates = shouldRecommendBlockMerge(metrics, options.blockMergeDominancePercent);
-  const users = active.filter((node) => node.human);
-  // Display all human turns, but base candidates only on the safe prefix.
-  const latest = users.filter((node) => node.slotIndex < safe.length).at(-1);
-  const before = latest?.slotIndex ?? 0;
-
-  function closedPrefix(limit: number, includeBlocks = false) {
-    let start = 0;
-    if (!includeBlocks) {
-      const lastBlock = blocks.filter((block) => block.slotIndex < limit).at(-1);
-      if (lastBlock) start = lastBlock.slotIndex + 1;
-    }
-    if (start >= limit) return;
-    const end = lastClosedEnd(state, start, limit);
-    return candidate(safe.slice(start, end + 1));
-  }
-
-  function exact(startId: string, endId: string) {
-    const result = validateCompressRange(state, startId, endId, {
-      activeTurnStartSlotIdx: safe.length,
-    });
-    if (result.ok) return candidate(result.slots);
-  }
-  const merge = dominates ? exact(blocks[0].alias, blocks.at(-1)!.alias) : undefined;
-  return {
-    metrics,
-    blocks,
-    dominates,
-    users,
-    latest,
-    merge,
-    exact,
-    activeBefore: closedPrefix(before),
-    fullBefore: dominates ? closedPrefix(before, true) : undefined,
-    tail: closedPrefix(safe.length),
-  };
-}
-
-type Analysis = ReturnType<typeof analyze>;
+type Analysis = ReturnType<RangeView["candidates"]>;
 type Suggestion = { startId: string; endId: string; reason: string };
 
 function presets(view: Analysis, aligned?: Suggestion) {
@@ -235,14 +99,14 @@ function presets(view: Analysis, aligned?: Suggestion) {
     add(
       "Uncompressed before latest user msg",
       activeBefore,
-      `${activeBefore.slots.length} msg(s), ~${activeBefore.volume} tokens${kept}`,
+      `${activeBefore.slots.length} msg(s), ~${formatTokenCount(activeBefore.tokens)} tokens${kept}`,
     );
   }
   if (tail)
     add(
       "Uncompressed up to safe tail",
       tail,
-      `${tail.slots.length} active msg(s), ~${tail.volume} tokens`,
+      `${tail.slots.length} active msg(s), ~${formatTokenCount(tail.tokens)} tokens`,
     );
   if (fullBefore) {
     const merged = fullBefore.slots
@@ -259,11 +123,11 @@ function presets(view: Analysis, aligned?: Suggestion) {
 }
 
 export function generateValidPresets(
-  state: DcpRuntimeState,
+  ranges: RangeView,
   options: IdSpaceRenderOptions = {},
   aligned?: Suggestion,
 ): CompressPreset[] {
-  return presets(analyze(state, options), aligned);
+  return presets(ranges.candidates(options.blockMergeDominancePercent), aligned);
 }
 
 function describeBlocks(blocks: HydratedDcpBlock[], view: Analysis, includePriority = true) {
@@ -276,7 +140,7 @@ function describeBlocks(blocks: HydratedDcpBlock[], view: Analysis, includePrior
     `Top-level blocks (${blocks.length}, ~${tokenLabel(sumChars(blocks))} tokens${share}):`,
   );
   for (const block of blocks) {
-    const priority = !includePriority ? "" : `, p:${block.priority}`;
+    const priority = includePriority ? `, p:${block.priority}` : "";
     lines.push(
       `- ${block.alias} (depth:${block.depth}, ${block.coveredMessageCount} msgs, ~${tokenLabel(block.textLength)} tok${priority}): ${block.title}`,
     );
@@ -290,19 +154,19 @@ function describeBlocks(blocks: HydratedDcpBlock[], view: Analysis, includePrior
   return lines;
 }
 
-function snapshot(state: DcpRuntimeState, options: IdSpaceRenderOptions, view: Analysis) {
+function snapshot(ranges: RangeView, options: IdSpaceRenderOptions, view: Analysis) {
   const { metrics, users, latest, tail } = view;
-  const { timeline, runs } = describeTimeline(state.timelineSlots);
+  const { timeline, runs } = describeTimeline(ranges.slots);
   const lines = [options.heading ?? "--- Valid ID Space (SSOT) ---", `Timeline: ${timeline}`];
-  lines.push(...describeBlocks(getTopLevelBlocks(state), view, options.includePriority));
-  const ranges = runs.map((run) => {
+  lines.push(...describeBlocks(ranges.volumes.summaries, view, options.includePriority));
+  const labels = runs.map((run) => {
     const label = span(run.startAlias, run.endAlias);
     return runs.length === 1 ? label : `${label} (~${tokenLabel(run.totalChars)} tok)`;
   });
   const total = `${metrics.activeMessageCount} msgs, ~${formatTokenCount(metrics.activeEstimatedTokens)} tokens`;
   lines.push(
-    ranges.length
-      ? `Active uncompressed ranges: ${ranges.join(", ")} (${total})`
+    labels.length
+      ? `Active uncompressed ranges: ${labels.join(", ")} (${total})`
       : "Active uncompressed ranges: (none)",
   );
   if (users.length) {
@@ -320,25 +184,25 @@ function snapshot(state: DcpRuntimeState, options: IdSpaceRenderOptions, view: A
   if (before && latest && before.tokens >= (options.minCompressibleTokens ?? 0)) {
     shown = before.label;
     lines.push(
-      `- Compressible before latest user (${latest.alias}): ${shown} (~${before.volume} tokens)`,
+      `- Compressible before latest user (${latest.alias}): ${shown} (~${formatTokenCount(before.tokens)} tokens)`,
     );
   }
   if (tail && tail.label !== shown)
     lines.push(
-      `- Safe compressible tail: ${tail.label} (~${tail.volume} tokens, closed at ${tail.endId})`,
+      `- Safe compressible tail: ${tail.label} (~${formatTokenCount(tail.tokens)} tokens, closed at ${tail.endId})`,
     );
   return lines.join("\n");
 }
 
 export function renderIdSpaceSnapshot(
-  state: DcpRuntimeState,
+  ranges: RangeView,
   options: IdSpaceRenderOptions = {},
 ): string {
-  return snapshot(state, options, analyze(state, options));
+  return snapshot(ranges, options, ranges.candidates(options.blockMergeDominancePercent));
 }
 
 export function formatCompressSuccessResponse(
-  state: DcpRuntimeState,
+  ranges: RangeView,
   newBlock: Pick<
     HydratedDcpBlock,
     "alias" | "estimatedSavedChars" | "title" | "depth" | "coveredMessageCount"
@@ -361,19 +225,19 @@ export function formatCompressSuccessResponse(
       )}) and keep toolCall/toolResult pairs atomic.`
     : "";
 
-  const ssot = renderIdSpaceSnapshot(state, { ...options, includePriority: true });
+  const ssot = renderIdSpaceSnapshot(ranges, { ...options, includePriority: true });
   return `${header}${autoNote}\n\n${ssot}`;
 }
 
 export function formatCompressErrorResponse(
-  state: DcpRuntimeState,
+  ranges: RangeView,
   errors: string[],
   options: IdSpaceRenderOptions = {},
   alignedSuggestion?: Suggestion,
 ): string {
   const header = `[DCP Error] Invalid range: ${errors.join("; ")}.`;
-  const view = analyze(state, options);
-  const ssot = snapshot(state, { ...options, includePriority: false }, view);
+  const view = ranges.candidates(options.blockMergeDominancePercent);
+  const ssot = snapshot(ranges, { ...options, includePriority: false }, view);
   const choices = presets(view, alignedSuggestion);
 
   if (choices.length === 0) {

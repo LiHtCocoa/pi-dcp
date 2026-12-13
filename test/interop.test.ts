@@ -12,7 +12,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import piDcpExtension from "../src/index.ts";
-import { DCP_USER_ORIGIN_CUSTOM_TYPE, type SessionReader } from "../src/types.ts";
+import { DCP_USER_ORIGIN_CUSTOM_TYPE } from "../src/protocol.ts";
 
 type AnyRecord = Record<string, unknown>;
 
@@ -42,7 +42,7 @@ class MockPiRuntime {
   public contextUsage: { tokens: number; contextWindow: number; percent: number } | undefined;
 
   public readonly api: ExtensionAPI;
-  public readonly sessionManager: SessionReader;
+  public readonly sessionManager: ExtensionContext["sessionManager"];
   public readonly ctx: ExtensionContext;
 
   constructor(private readonly sessionDir: string) {
@@ -66,7 +66,7 @@ class MockPiRuntime {
         return chain.reverse();
       },
       getLeafId: () => this.leafId,
-    } as unknown as SessionReader;
+    } as unknown as ExtensionContext["sessionManager"];
 
     // SAFETY: only the UI surface DCP touches (notify/setStatus) is implemented.
     this.ctx = {
@@ -129,6 +129,17 @@ class MockPiRuntime {
       parentId: this.leafId,
       timestamp: new Date().toISOString(),
       message,
+    } as SessionEntry);
+  }
+
+  async edit(targetId: string) {
+    this.appendRaw({
+      type: "context_edit",
+      id: "edit_" + this.nextId++,
+      parentId: this.leafId,
+      timestamp: new Date().toISOString(),
+      targetId,
+      replacement: { content: "modified" },
     } as SessionEntry);
   }
 
@@ -326,36 +337,44 @@ describe("end-to-end integration: pi-dcp standalone", () => {
 });
 
 describe("inline references: real compress integration", () => {
-  it("does not commit an inline summary after branch navigation during evaluation", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-switch-"));
-    try {
-      fs.mkdirSync(path.join(dir, ".pi"));
-      fs.writeFileSync(
-        path.join(dir, ".pi", "pi-dcp.json"),
-        JSON.stringify({ inlineReferences: { enabled: true } }),
-      );
-      const runtime = new MockPiRuntime(dir);
-      piDcpExtension(runtime.api);
-      await runtime.emitSessionStart();
-      const fork = runtime.appendMessage({ role: "user", content: "original", timestamp: 1 });
-      await runtime.runContextHook();
-      const result = await runtime.callTool(
-        "compress",
-        { startId: "m1", endId: "m1", title: "stale", summary: "![[m1]]" },
-        "stale-call",
-        { duringExecution: () => runtime.navigateTree(fork.id) },
-      );
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain("Session or branch changed");
-      expect(
-        runtime.sessionManager
-          .getEntries()
-          .some((entry) => entry.type === "custom" && entry.customType === "pi-dcp:block"),
-      ).toBe(false);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  it.each(["navigation", "replacement"])(
+    "rejects stale inline summaries on %s during evaluation",
+    async (change) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-switch-"));
+      try {
+        fs.mkdirSync(path.join(dir, ".pi"));
+        fs.writeFileSync(
+          path.join(dir, ".pi", "pi-dcp.json"),
+          JSON.stringify({ inlineReferences: { enabled: true } }),
+        );
+        const runtime = new MockPiRuntime(dir);
+        piDcpExtension(runtime.api);
+        await runtime.emitSessionStart();
+        const fork = runtime.appendMessage({ role: "user", content: "original", timestamp: 1 });
+        await runtime.runContextHook();
+        const result = await runtime.callTool(
+          "compress",
+          { startId: "m1", endId: "m1", title: "stale", summary: "![[m1]]" },
+          "stale-call",
+          {
+            duringExecution: () =>
+              change === "navigation" ? runtime.navigateTree(fork.id) : runtime.edit(fork.id),
+          },
+        );
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain(
+          change === "navigation" ? "Session or branch changed" : "Compression range changed",
+        );
+        expect(
+          runtime.sessionManager
+            .getEntries()
+            .some((entry) => entry.type === "custom" && entry.customType === "pi-dcp:block"),
+        ).toBe(false);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("persists materialized Markdown once, scopes it to the visible range, and keeps failures non-fatal", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dcp-inline-"));

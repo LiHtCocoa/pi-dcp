@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { buildBrowserSnapshot, DcpBrowser, type BrowserSnapshot } from "../src/browser.ts";
-import { renderIdSpaceSnapshot } from "../src/id-space.ts";
-import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import { buildBlockPlaceholderText } from "../src/projector.ts";
-import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type DcpChildRef } from "../src/types.ts";
+import { ranges } from "../src/ranges.ts";
+import { renderIdSpaceSnapshot } from "../src/display.ts";
+import { buildRuntimeStateFromBranch } from "../src/history.ts";
+import { buildBlockPlaceholderText } from "../src/projection.ts";
+import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type DcpChildRef } from "../src/protocol.ts";
 import { userMsg, assistantMsg } from "./helpers.ts";
 
 function branchFixture() {
@@ -89,7 +90,7 @@ describe("DCP read-only browser", () => {
     const state = buildRuntimeStateFromBranch(entries, "e4");
     const before = JSON.stringify(entries);
     const snapshot = buildBrowserSnapshot(state);
-    expect(snapshot.idSpace).toBe(renderIdSpaceSnapshot(state));
+    expect(snapshot.idSpace).toBe(renderIdSpaceSnapshot(ranges(state)));
     expect(snapshot.topics.map((t) => [t.alias, t.status])).toEqual([
       ["b2", "active"],
       ["b1", "folded → b2"],

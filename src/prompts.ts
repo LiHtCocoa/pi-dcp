@@ -1,5 +1,4 @@
 import { formatTokenCount } from "./tokens.ts";
-import type { PressurePromptPolicy } from "./types.ts";
 
 /**
  * System prompt section injected via `before_agent_start` (`event.systemPromptOptions.sections.dcp`).
@@ -42,7 +41,7 @@ export interface PressurePromptContext {
   assistantSteps?: number;
   /** Full snapshot including its heading line, rendered with the advisory heading. */
   idSpaceSnapshot: string;
-  pressure?: PressurePromptPolicy;
+  pressure?: typeof DEFAULT_PRESSURE_PROMPTS;
   /** When true, append a concise just-in-time hint for `![[self]]` in codemode. */
   inlineReferencesEnabled?: boolean;
   /** When false, suppresses the codemode-specific `![[self]]` hint (defaults to true when omitted). */
@@ -54,7 +53,7 @@ const SOFT_ACTION = "Consider folding completed ranges with `compress` using the
 const CEILING_ACTION =
   "Call `compress` to bring context back under budget before starting new work (finish an in-progress atomic step first if needed).";
 
-export const DEFAULT_PRESSURE_PROMPTS: PressurePromptPolicy = {
+export const DEFAULT_PRESSURE_PROMPTS = {
   softAction: SOFT_ACTION,
   iterationAction: SOFT_ACTION,
   ceilingAction: CEILING_ACTION,

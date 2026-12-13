@@ -2,16 +2,20 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ancestors } from "./tree-store.ts";
 import {
-  isSessionSearchDetails,
-  type StandardAgentMessage,
+  ancestors,
+  messagesOf,
+  type BranchMessageNode,
   type DcpRuntimeState,
   type HydratedDcpBlock,
+} from "./history.ts";
+import type { StandardAgentMessage } from "./messages.ts";
+import type { PiDcpConfig } from "./config.ts";
+import {
+  isSessionSearchDetails,
   type IncomingSearchHitMeta,
   type IncomingSessionSearchDetails,
-  type PiDcpConfig,
-} from "./types.ts";
+} from "./protocol.ts";
 
 export interface RecallEnrichOptions {
   /** Override temporary directory for unit tests (defaults to path.join(os.tmpdir(), "pi-dcp")) */
@@ -131,12 +135,18 @@ function renderAncestorPath(leaf: HydratedDcpBlock): string {
   return lines.join("\n");
 }
 
-function renderLeafBlockTranscript(leafBlock: HydratedDcpBlock, hitEntryIds: Set<string>): string {
+/** Sole access to a block's raw messages; the final range model uses messagesOf(history, block). */
+
+function renderLeafBlockTranscript(
+  leafBlock: HydratedDcpBlock,
+  messages: readonly BranchMessageNode[],
+  hitEntryIds: Set<string>,
+): string {
   const lines = [
-    `=== Leaf Block #${leafBlock.alias} (${leafBlock.title}) — ${leafBlock.leaves.length} raw message(s) ===`,
+    `=== Leaf Block #${leafBlock.alias} (${leafBlock.title}) — ${messages.length} raw message(s) ===`,
   ];
 
-  for (const node of leafBlock.leaves) {
+  for (const node of messages) {
     const hitBadge = hitEntryIds.has(node.entryId) ? " <<< HIT >>>" : "";
     const role = node.message.role;
     const label = role === "toolResult" ? roleLabel(role, node.message.toolName) : role;
@@ -303,26 +313,27 @@ export function enrichSessionSearchResult(
       expandedBlockIds.push(leafBlock.blockId);
 
       const hitEntryIds = new Set(item.hits.map((current) => current.entryId));
+      const messages = messagesOf(state, leafBlock);
       const head = `[folded-block recall | leaf block #${leafBlock.alias} | hit entry: ${[...hitEntryIds].join(", ")}]`;
       const ancestorPath = renderAncestorPath(leafBlock);
-      const transcript = renderLeafBlockTranscript(leafBlock, hitEntryIds);
+      const transcript = renderLeafBlockTranscript(leafBlock, messages, hitEntryIds);
 
-      let body = [ancestorPath, "", transcript];
-      text = numberedItem(index + 1, head, body);
-      if (usedChars + text.length > maxInlineChars) {
+      const fullText = numberedItem(index + 1, head, [ancestorPath, "", transcript]);
+      if (usedChars + fullText.length <= maxInlineChars) {
+        text = fullText;
+      } else {
         // Overflow: spill the full transcript and keep only local windows around each hit.
         const overflowPath = spillLeafBlockToDisk(leafBlock, ancestorPath, transcript, tempDir);
         overflowFiles.push(overflowPath);
-        body = [
+        text = numberedItem(index + 1, head, [
           ancestorPath,
           "",
           ...renderLocalWindows(item, state, details, overflowRadius),
           "",
-          `[DCP Recall Overflow] Full leaf block (#${leafBlock.alias}, ${leafBlock.leaves.length} msgs, ${transcript.length.toLocaleString("en-US")} chars) exceeds inline budget (${maxInlineChars.toLocaleString("en-US")} chars).`,
+          `[DCP Recall Overflow] Full leaf block (#${leafBlock.alias}, ${messages.length} msgs, ${transcript.length.toLocaleString("en-US")} chars) exceeds inline budget (${maxInlineChars.toLocaleString("en-US")} chars).`,
           `Full raw transcript saved to: ${overflowPath}`,
           "Tip: Use the built-in `read` tool with offset/limit to inspect specific sections if needed.",
-        ];
-        text = numberedItem(index + 1, head, body);
+        ]);
       }
     } else {
       text = numberedItem(index + 1, hitHead(item.hit, state), snippetBody(item.hit));

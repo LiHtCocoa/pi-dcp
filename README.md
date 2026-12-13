@@ -85,7 +85,7 @@ Typical flow:
 IDs are validated before the block is written. If only the end cuts a tool batch, `compress`
 automatically extends it through the contiguous matching results in the safe prefix. The tool
 reports the requested and actual ends and the added aliases (`details.autoExpandedEnd`). This
-is a validator option (`autoCloseToolPairs`) enabled by the tool, not a config key. It never
+is built into the tool, not a config key. It never
 moves the start, absorbs unrelated messages or crosses into the executing assistant batch.
 
 For invalid ranges, including splits that cannot be closed safely, the error includes:
@@ -411,18 +411,23 @@ src/
   regex-worker.mjs    # isolate regex evaluation
   user-origin.ts      # track extension-injected user messages
   browser.ts          # read-only /dcp browser
-  types.ts            # block records, runtime state, config shape, message narrowing
-  config.ts           # two-level config loading, merging, validation warnings
-  tree-store.ts       # rebuild the block tree from getBranch(), assign mN/bK aliases
-  validator.ts        # ID normalization and range validation
-  tokens.ts           # chars<->tokens estimate + `X.Xk` formatting (zero-dependency leaf)
-  id-space.ts         # SSOT snapshot + guaranteed-valid retry presets
-  projector.ts        # pure context projection (fold, prune, tag, nudge)
-  nudges.ts           # threshold resolution, pressure evaluation, tail nudge injection
+  protocol.ts         # persisted records and cross-extension contracts
+  config-schema.ts    # user configuration shape
+  config.ts           # configuration loading, validation and effective model policy
+  history.ts          # branch recovery, intervals, aliases and tool exchanges
+  messages.ts         # standard message and content operations
+  ranges.ts           # boundaries, selection, metrics and candidates
+  display.ts          # ID space snapshots and tool responses
+  projection.ts       # alignment, folding, markers, reminder replay and visible text
+  pruning.ts          # passive pruning of projection copies only
+  session.ts          # branch cache, visibility, reminders and commits
+  pressure.ts         # pressure decisions and watermarks
+  tokens.ts           # token estimation and formatting
   prompts.ts          # system prompt section and the pressure nudge formatter
   strip.ts            # remove echoed @mN@ markers and reminder tags
   recall-enricher.ts  # tool_result enrichment for session_search
 scripts/size.mjs      # count physical lines in every file under src
+scripts/differential.mjs  # compare behavior against a baseline checkout
 test/
   behavior.test.ts               # frozen range, projection, pressure and recall behavior
   browser.test.ts                # read-only browsing and navigation

@@ -1,46 +1,84 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
+  computeMessageTextLength,
+  isStandardAgentMessage,
+  toolCalls,
+  type StandardAgentMessage,
+} from "./messages.ts";
+import {
   DCP_CUSTOM_TYPE,
   DCP_NUDGE_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
   DCP_USER_ORIGIN_CUSTOM_TYPE,
-  type BranchMessageNode,
   type DcpBlockRecord,
   type DcpNudgeEventV1,
-  type DcpRuntimeState,
   type DcpUserOriginRecord,
-  type HydratedDcpBlock,
-  type SessionReader,
-  type StandardAgentMessage,
-  type TimelineSlot,
-  type ToolExchange,
-  isStandardAgentMessage,
-} from "./types.ts";
+} from "./protocol.ts";
 
-export function computeMessageTextLength(message: AgentMessage): number {
-  if (!isStandardAgentMessage(message)) return 0;
-  const content = message.content;
-  if (typeof content === "string") return content.length;
-  if (!Array.isArray(content)) return 0;
+/** Half-open positions in retained history, never raw mN numbers. */
+export interface Span {
+  start: number;
+  end: number;
+}
 
-  let total = 0;
-  for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    if (block.type === "text" && typeof block.text === "string") {
-      total += block.text.length;
-    } else if (block.type === "thinking" && typeof block.thinking === "string") {
-      total += block.thinking.length;
-    } else if (block.type === "toolCall") {
-      total += typeof block.name === "string" ? block.name.length : 0;
-      try {
-        total += JSON.stringify(block.arguments ?? {}).length;
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return total;
+interface TimelineNode extends Span {
+  alias: string;
+  entryId: string;
+  parent?: HydratedDcpBlock;
+  /** Visible root position for messages and top-level blocks; -1 for nested or empty blocks. */
+  slotIndex: number;
+  textLength: number;
+}
+
+export interface HydratedDcpBlock extends DcpBlockRecord, TimelineNode {
+  kind: "block";
+  /** If smaller than end - start, this record has holes. */
+  count: number;
+}
+
+export interface BranchMessageNode extends TimelineNode {
+  kind: "message";
+  /** Last retained replacement, distinct from the stable source entry ID. */
+  editId?: string;
+  /** User turns injected by extensions do not count as human input. */
+  human: boolean;
+  /** Number of later human turns on the visible timeline (used by pruning). */
+  laterTurns: number;
+  timestamp: number;
+  message: StandardAgentMessage;
+  /** Parallel calls keep their original order. A result belongs to just one exchange. */
+  exchanges: ToolExchange[];
+}
+
+/** Shared by call ID, even if an imported transcript reuses that ID. */
+export interface ToolExchange {
+  caller?: BranchMessageNode;
+  results: BranchMessageNode[];
+}
+
+export type TimelineSlot = BranchMessageNode | HydratedDcpBlock;
+
+export interface DcpRuntimeState {
+  leafId: string | null;
+  branchEntryCount: number;
+
+  nudgesByAfterEntryId: Map<string, DcpNudgeEventV1[]>;
+  assistantSteps: number;
+  /** A split owner cannot be represented by a single visible interval. */
+  contiguous: boolean;
+  pendingCompress?: BranchMessageNode;
+  /** Latest compression has not yet been reflected in a retained assistant usage sample. */
+  awaitingPostCompressionUsage: boolean;
+  /** Latest raw standard entry was omitted by a context edit (e.g. auto-retry). */
+  hasOmittedTail: boolean;
+
+  orderedMessages: BranchMessageNode[];
+  byEntryId: Map<string, BranchMessageNode>;
+  blocksById: Map<string, HydratedDcpBlock>;
+  byAlias: Map<string, TimelineSlot>;
+  /** Only roots are visible. Covered nodes remain addressable by alias for diagnostics. */
+  timelineSlots: TimelineSlot[];
 }
 
 function parseEntryTimestamp(entry: SessionEntry, message: AgentMessage): number {
@@ -128,11 +166,6 @@ function isValidUserOriginRecord(data: unknown): data is DcpUserOriginRecord {
   );
 }
 
-export function toolCalls(message: StandardAgentMessage) {
-  if (message.role !== "assistant" || !Array.isArray(message.content)) return [];
-  return message.content.filter((part) => part?.type === "toolCall");
-}
-
 // Match Pi 1.7: only the last edit in the retained context wins for each entry.
 function retainedContext(branchEntries: SessionEntry[]) {
   let compactionIdx = branchEntries.length - 1;
@@ -145,10 +178,10 @@ function retainedContext(branchEntries: SessionEntry[]) {
         )
       : 0;
   const visibleStart = firstKeptIdx === -1 ? compactionIdx + 1 : firstKeptIdx;
-  const edits = new Map<string, Extract<SessionEntry, { type: "context_edit" }>["replacement"]>();
+  const edits = new Map<string, Extract<SessionEntry, { type: "context_edit" }>>();
   for (let i = visibleStart; i < branchEntries.length; i++) {
     const entry = branchEntries[i];
-    if (entry?.type === "context_edit") edits.set(entry.targetId, entry.replacement);
+    if (entry?.type === "context_edit") edits.set(entry.targetId, entry);
   }
   return { visibleStart, edits };
 }
@@ -171,7 +204,6 @@ export function buildRuntimeStateFromBranch(
   const byEntryId = new Map<string, BranchMessageNode>();
   const byAlias = new Map<string, TimelineSlot>();
   const blocksById = new Map<string, HydratedDcpBlock>();
-  const nudgeEvents: DcpNudgeEventV1[] = [];
   const nudgesByAfterEntryId = new Map<string, DcpNudgeEventV1[]>();
   const nonHumanUserEntryIds = new Set<string>();
 
@@ -187,7 +219,8 @@ export function buildRuntimeStateFromBranch(
       msgCounter++;
       const alias = `m${msgCounter}`;
       if (branchIdx < visibleStart) continue;
-      const replacement = edits.get(entry.id);
+      const edit = edits.get(entry.id);
+      const replacement = edit?.replacement;
       hasOmittedTail = replacement === null;
       if (hasOmittedTail) continue;
       if (awaitingPostCompressionUsage && hasUsageSample(raw)) awaitingPostCompressionUsage = false;
@@ -203,8 +236,10 @@ export function buildRuntimeStateFromBranch(
       const node: BranchMessageNode = {
         kind: "message",
         entryId: entry.id,
+        editId: edit?.id,
         alias,
-        index,
+        start: index,
+        end: index + 1,
         human: false,
         laterTurns: 0,
         slotIndex: -1,
@@ -223,7 +258,6 @@ export function buildRuntimeStateFromBranch(
       if (atAnchor.some((prior) => prior.requestKey === event.requestKey)) continue;
       atAnchor.push(event);
       nudgesByAfterEntryId.set(event.afterEntryId, atAnchor);
-      nudgeEvents.push(event);
     } else if (
       entry.type === "custom" &&
       entry.customType === DCP_USER_ORIGIN_CUSTOM_TYPE &&
@@ -244,7 +278,9 @@ export function buildRuntimeStateFromBranch(
         parent: undefined,
         slotIndex: -1,
         textLength: record.title.length + record.summary.length + 64,
-        leaves: [],
+        start: Infinity,
+        end: 0,
+        count: 0,
         alias: `b${blocksById.size + 1}`,
         entryId: String(entry.id),
       };
@@ -257,7 +293,6 @@ export function buildRuntimeStateFromBranch(
   return {
     leafId,
     branchEntryCount: branchEntries.length,
-    nudgeEvents,
     nudgesByAfterEntryId,
     ...buildTimeline(orderedMessages, nonHumanUserEntryIds),
     awaitingPostCompressionUsage,
@@ -294,17 +329,37 @@ function linkBlocks(
         if (node && (!node.parent || block.depth < node.parent.depth)) node.parent = block;
       } else if (child?.kind === "block") {
         const nested = blocks.get(child.id);
-        if (nested && nested !== block && !ancestors(block).includes(nested)) nested.parent = block;
+        if (nested && nested !== block && !contains(nested, block)) nested.parent = block;
       }
     }
   }
 }
 
-// Resolve ownership once, in retained branch order. A duplicate child must not leak
-// into a second block's recall or count twice when validating the same range.
+function contains(block: HydratedDcpBlock, node: TimelineSlot) {
+  for (let current = node.parent; current; current = current.parent)
+    if (current === block) return true;
+  return false;
+}
+
+/** Invalid sparse records must never reveal intervening text, even in recall. */
+export function messagesOf(history: DcpRuntimeState, block: HydratedDcpBlock) {
+  const messages = history.orderedMessages.slice(block.start, block.end);
+  return messages.length === block.count
+    ? messages
+    : messages.filter((node) => contains(block, node));
+}
+
+function include(block: HydratedDcpBlock, child: TimelineSlot) {
+  block.start = Math.min(block.start, child.start);
+  block.end = Math.max(block.end, child.end);
+  block.count += child.kind === "message" ? 1 : child.count;
+}
+
+// Discover each owner path once. The reverse order is child-before-parent even for
+// imported forward references. Only roots need to be contiguous to project safely.
 function buildTimeline(messages: BranchMessageNode[], nonHuman: Set<string>) {
   const timelineSlots: TimelineSlot[] = [];
-  let contiguous = true;
+  const owners: HydratedDcpBlock[] = [];
   let assistantSteps = 0;
   for (const node of messages) {
     node.human = node.message.role === "user" && !nonHuman.has(node.entryId);
@@ -312,15 +367,28 @@ function buildTimeline(messages: BranchMessageNode[], nonHuman: Set<string>) {
     if (node.message.role === "assistant") assistantSteps++;
 
     let root: TimelineSlot = node;
-    while (root.parent) {
+    const path: HydratedDcpBlock[] = [];
+    while (root.parent && root.slotIndex < 0) {
       root = root.parent;
-      root.leaves.push(node);
+      if (root.slotIndex < 0) path.push(root);
     }
     if (root.slotIndex < 0) {
       root.slotIndex = timelineSlots.length;
       timelineSlots.push(root);
-    } else if (root !== timelineSlots.at(-1)) contiguous = false;
+    }
     node.slotIndex = root.slotIndex;
+    for (const block of path.reverse()) {
+      block.slotIndex = root.slotIndex;
+      owners.push(block);
+    }
+    if (node.parent) include(node.parent, node);
+  }
+  let contiguous = true;
+  for (const block of owners.reverse()) {
+    if (block.parent) {
+      include(block.parent, block);
+      block.slotIndex = -1;
+    } else if (block.count !== block.end - block.start) contiguous = false;
   }
   // Pressure counts raw assistant steps, but pruning protects only visible human turns.
   let turns = 0;
@@ -360,31 +428,6 @@ function linkTools(messages: BranchMessageNode[]) {
     }
   }
   return pending;
-}
-
-/**
- * Convenience helper with dirty-check cache for Pi lifecycle hooks.
- */
-export class DcpStateCache {
-  private cached: DcpRuntimeState | null = null;
-
-  invalidate(): void {
-    this.cached = null;
-  }
-
-  getOrRebuild(sessionManager: SessionReader): DcpRuntimeState {
-    const leafId = sessionManager.getLeafId();
-    const branch = sessionManager.getBranch();
-    if (
-      this.cached &&
-      this.cached.leafId === leafId &&
-      this.cached.branchEntryCount === branch.length
-    ) {
-      return this.cached;
-    }
-    this.cached = buildRuntimeStateFromBranch(branch, leafId);
-    return this.cached;
-  }
 }
 
 export function getTopLevelBlocks(state: DcpRuntimeState): HydratedDcpBlock[] {

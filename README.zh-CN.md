@@ -377,17 +377,22 @@ src/
   user-origin.ts      # 跟踪扩展注入的用户消息
   browser.ts          # 只读 /dcp 浏览器
   tokens.ts           # token 估算与展示
-  types.ts            # 块记录、运行时状态、配置结构与消息收窄
-  config.ts           # 两级配置加载、合并与校验告警
-  tree-store.ts       # 从 getBranch() 重建块树、分配 mN/bK
-  validator.ts        # ID 归一化与范围校验
-  id-space.ts         # SSOT 快照 + 保证合法的重试预设
-  projector.ts        # 纯函数投影（折叠、裁剪、标记、提醒）
-  nudges.ts           # 上下文上限解析与锚定提醒注入
+  protocol.ts         # 持久化记录与跨扩展协议
+  config-schema.ts    # 用户配置结构
+  config.ts           # 配置合并、校验和生效模型策略
+  history.ts          # 分支恢复、区间、别名与工具配对
+  messages.ts         # 标准消息与内容操作
+  ranges.ts           # 安全边界、选区、统计与候选
+  display.ts          # ID 空间快照和工具反馈
+  projection.ts       # 对齐、折叠、标记、提醒重放与可见正文
+  pruning.ts          # 仅裁剪投影副本
+  session.ts          # 会话缓存、可见性、提醒与提交
+  pressure.ts         # 压力决策与水位
   prompts.ts          # 系统提示段与各提醒文本
   strip.ts            # 剔除回显的 @mN@ 标记与提醒标签
   recall-enricher.ts  # session_search 的 tool_result 增强
 scripts/size.mjs      # 统计 src 下全部文件的物理行数
+scripts/differential.mjs  # 对照基准工作树检查行为
 test/
   behavior.test.ts               # 范围、投影、提醒与召回的行为对照
   tokens.test.ts                 # token 估算与展示

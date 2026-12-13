@@ -2,15 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { assistantMsg, blocksOf, msg, textOf, userMsg } from "./helpers.ts";
-import { DEFAULT_PI_DCP_CONFIG } from "../src/config.ts";
-import { planContextProjection, projectContextMessages } from "../src/projector.ts";
-import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
+import { DEFAULT_PI_DCP_CONFIG, type PiDcpConfig } from "../src/config.ts";
+import { planContextProjection, projectContextMessages } from "./context.ts";
+import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import {
   DCP_CUSTOM_TYPE,
   DCP_SCHEMA_VERSION,
   DCP_USER_ORIGIN_CUSTOM_TYPE,
-  type PiDcpConfig,
-} from "../src/types.ts";
+} from "../src/protocol.ts";
 
 function makeMsgEntry(id: string, message: AgentMessage): SessionEntry {
   return {
@@ -300,6 +299,7 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
       passivePruning: {
+        ...DEFAULT_PI_DCP_CONFIG.passivePruning,
         enabled: true,
         deduplicateTools: true,
         supersedeWrites: true,

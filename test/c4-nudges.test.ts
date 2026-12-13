@@ -13,8 +13,8 @@ import { describe, expect, it } from "vitest";
 import piDcpExtension from "../src/index.ts";
 import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
 import { stripAssistantMessageEcho } from "../src/strip.ts";
-import { buildRuntimeStateFromBranch } from "../src/tree-store.ts";
-import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE, type DcpNudgeEventV1 } from "../src/types.ts";
+import { buildRuntimeStateFromBranch } from "../src/history.ts";
+import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE, type DcpNudgeEventV1 } from "../src/protocol.ts";
 import { assistantMsg, msg, textOf, toolResultMsg, userMsg } from "./helpers.ts";
 
 type Hook = (
@@ -101,7 +101,10 @@ function fixture() {
       session.branch(id);
       hooks.get("session_tree")!({}, ctx());
     },
-    events: () => buildRuntimeStateFromBranch(session.getBranch()).nudgeEvents,
+    events: () =>
+      Array.from(
+        buildRuntimeStateFromBranch(session.getBranch()).nudgesByAfterEntryId.values(),
+      ).flat(),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -648,6 +651,20 @@ describe("context_with_system: durable pressure reminders", () => {
       });
       expect(f.events()).toEqual([event]);
       expect(f.hook()).toEqual(sent);
+    }));
+
+  it("replays distinct reminders at the same anchor in append order", () =>
+    run((f) => {
+      history(f.session);
+      f.hook();
+      const [event] = f.events();
+      const second = {
+        ...event,
+        requestKey: "second",
+        text: marker + "second</dcp-system-reminder>",
+      };
+      f.session.appendCustomEntry(DCP_NUDGE_CUSTOM_TYPE, second);
+      expect(reminders(f.hook()).map(textOf)).toEqual([event.text, second.text]);
     }));
 
   it("persists compatible post-tool tail-append and retains user-reminder anti-echo behavior", () =>
