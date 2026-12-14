@@ -7,8 +7,14 @@ import {
   type PiDcpConfig,
   type Policy,
 } from "./config.ts";
+import {
+  applyEconomicGate,
+  replayCooldownFacts,
+  resolveCooldownStep,
+  type ReminderTimingMode,
+} from "./economics.ts";
 import { buildRuntimeStateFromBranch, type DcpRuntimeState } from "./history.ts";
-import { decide, delivery, due } from "./kernel.ts";
+import { decide, delivery, due, type GateReasonKind } from "./kernel.ts";
 import {
   estimateTokensFromChars,
   formatTokenCount,
@@ -37,6 +43,11 @@ export interface ContextPlan extends Projection {
     gatedByLowYield: boolean;
     watermark: NudgeWatermark;
     deliveryWatermark: NudgeWatermark;
+  };
+  economics?: {
+    mode: ReminderTimingMode;
+    reason: GateReasonKind;
+    gated: boolean;
   };
   pendingNudge?: DcpNudgeEventV1;
   finish?: (written: boolean) => boolean;
@@ -200,10 +211,13 @@ export class DcpSession {
     blocks: ReadonlyMap<string, VisibleContextBlock>;
   };
 
-  constructor(
-    private pi: ExtensionAPI,
-    public config: PiDcpConfig,
-  ) {}
+  private pi: ExtensionAPI;
+  public config: PiDcpConfig;
+
+  constructor(pi: ExtensionAPI, config: PiDcpConfig) {
+    this.pi = pi;
+    this.config = config;
+  }
 
   endTurn = () => {
     this.epoch++;
@@ -278,21 +292,27 @@ export class DcpSession {
     const contextUsage = ctx.getContextUsage?.();
     const state = this.history(ctx);
     const compat = ctx.model?.compat;
-    const plan = planContextProjection(
-      input,
-      state,
-      resolvePolicy(this.config, modelKey, contextUsage?.contextWindow),
-      {
-        contextUsage,
-        watermark: this.watermark,
-        createdAt: typeof this.pi.appendEntry === "function" ? Date.now() : undefined,
-        codemodeActive: this.pi.getActiveTools?.()?.includes("codemode"),
-        requiresAssistantAfterToolResult:
-          !!compat &&
-          "requiresAssistantAfterToolResult" in compat &&
-          compat.requiresAssistantAfterToolResult === true,
-      },
-    );
+    const policy = resolvePolicy(this.config, modelKey, contextUsage?.contextWindow);
+    let plan = planContextProjection(input, state, policy, {
+      contextUsage,
+      watermark: this.watermark,
+      createdAt: typeof this.pi.appendEntry === "function" ? Date.now() : undefined,
+      codemodeActive: this.pi.getActiveTools?.()?.includes("codemode"),
+      requiresAssistantAfterToolResult:
+        !!compat &&
+        "requiresAssistantAfterToolResult" in compat &&
+        compat.requiresAssistantAfterToolResult === true,
+    });
+    if (policy.pressure.reminderTiming !== "legacy") {
+      const replayed = replayCooldownFacts(ctx.sessionManager.getBranch(), state);
+      plan = applyEconomicGate(plan, state, {
+        mode: policy.pressure.reminderTiming,
+        mark: replayed.ok ? replayed.mark : undefined,
+        compatible: replayed.ok,
+        stepTokens: resolveCooldownStep(policy.pressure, contextUsage?.contextWindow),
+        ticks: policy.pressure.iterationNudgeThreshold,
+      }).plan;
+    }
     if (plan.visibleBlocks) {
       this.snapshot = {
         sessionId: ctx.sessionManager.getSessionId(),

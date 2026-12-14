@@ -15,12 +15,12 @@ function tree(dir) {
   );
 }
 const src = tree("src"),
-  kernel = lines("kernel/Core.dfy", "kernel/Kernel.dfy");
+  kernel = lines("kernel/Core.dfy", "kernel/Economics.dfy", "kernel/Kernel.dfy");
 console.table({
   src,
   kernel,
   handwrittenRuntime: src + kernel,
-  proof: lines("kernel/Proofs.dfy"),
+  proof: lines("kernel/Proofs.dfy", "kernel/EconomicsProofs.dfy"),
   demo: lines("kernel/Demo.dfy"),
   tests: tree("test"),
   scripts: tree("scripts"),

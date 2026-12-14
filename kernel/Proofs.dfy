@@ -1,4 +1,4 @@
-include "Kernel.dfy"
+include "EconomicsProofs.dfy"
 
 ghost predicate Owns(s: State, i: nat, x: nat) {
   i < |s.roots| && Cut(s, i) <= x < Cut(s, i + 1)

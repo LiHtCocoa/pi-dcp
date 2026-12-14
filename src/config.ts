@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parseReminderTiming, type ReminderTimingMode } from "./economics.ts";
 import { estimateTokensFromChars, formatTokenCount } from "./messages.ts";
 
 export const BASE_PROTECTED_TOOLS = ["compress"] as const;
@@ -85,6 +86,7 @@ export const DEFAULT_PI_DCP_CONFIG = {
     iterationNudgeThreshold: 12,
     blockMergeDominancePercent: 50,
     summaryBuffer: true,
+    reminderTiming: "legacy" as ReminderTimingMode,
   },
   prompts: { injectSystemPrompt: true, pressure: { ...DEFAULT_PRESSURE_PROMPTS } },
   recall: { maxInlineChars: 20_000, overflowSnippetRadius: 1_500, tempFileRetentionDays: 7 },
@@ -130,6 +132,12 @@ function parseLimit(v: unknown): ContextLimitValue | undefined {
   return m && pct(Number(m[1])) ? s : undefined;
 }
 
+const parseReminderTimingValue = (v: unknown): ReminderTimingMode | undefined => {
+  if (v === undefined) return undefined;
+  const parsed = parseReminderTiming(v);
+  return parsed.warning ? undefined : parsed.mode;
+};
+
 const PARSERS: Record<string, (v: unknown) => unknown> = {
   minContextLimit: parseLimit,
   maxContextLimit: parseLimit,
@@ -145,6 +153,7 @@ const PARSERS: Record<string, (v: unknown) => unknown> = {
   tempFileRetentionDays: int(1),
   maxInlineChars: int(500),
   overflowSnippetRadius: int(100),
+  reminderTiming: parseReminderTimingValue,
 };
 
 function mergeKnown<T extends Obj>(schema: T, raw: unknown, seed: Obj = { ...schema }): T {
@@ -214,6 +223,14 @@ function mergeLayer(base: PiDcpConfig, filePath: string, warnings: string[]): Pi
   }
   const next = mergeKnown(base, raw);
   const rawLim = isObj(raw.contextLimits) ? raw.contextLimits : {};
+  if (
+    Object.hasOwn(rawLim, "reminderTiming") &&
+    parseReminderTimingValue(rawLim.reminderTiming) === undefined
+  ) {
+    warnings.push(
+      `contextLimits.reminderTiming must be "legacy", "shadow", or "economic" (${filePath}); kept "${next.contextLimits.reminderTiming}".`,
+    );
+  }
   const limits = {
     ...next.contextLimits,
     modelMinLimits: mergeTable(base.contextLimits.modelMinLimits, rawLim.modelMinLimits, (_, v) =>

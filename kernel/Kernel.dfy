@@ -1,4 +1,5 @@
 include "Core.dfy"
+include "Economics.dfy"
 
 // A plan is a list of pointers into the immutable aligned request, not a copy of the text.
 datatype Span = Span(lo: nat, hi: nat)
@@ -128,6 +129,45 @@ predicate Offer(seen: bool, safe: bool, trigger: Trigger) { !seen && safe && !tr
 function Finish(seen: bool, safe: bool, trigger: Trigger, written: bool): Delivery {
   var emit := Offer(seen, safe, trigger) && written;
   Delivery(seen || emit, emit)
+}
+
+// Filter-only economic gate composed over the base trigger and delivery functions.
+function Screen(s: Mark, raw: nat, floor: nat, step: nat, ticks: nat,
+                open: bool, critical: bool, worthwhile: bool, p: Trigger): Trigger {
+  if !open || s.Waiting? then Quiet
+  else if critical then Critical
+  else if raw < floor || !Cool(s, raw, step, ticks) || !worthwhile || p.Critical? then Quiet
+  else p
+}
+
+function Assess(m: Mark, compatible: bool, t: Trigger, raw: nat, step: nat, ticks: nat,
+                closed: bool, cert: Cert): GateReason {
+  if t.Quiet? then NoOffer
+  else if !compatible || m.Waiting? then Incompatible
+  else if t.Critical? then CriticalPass
+  else if step == 0 || ticks == 0 then CertUnknown
+  else if !Cool(m, raw, step, ticks) then Cooldown
+  else if !closed then NoClosure
+  else
+    match Compare(cert)
+    case Positive => CertPositive
+    case NonPositive => CertNonPositive
+    case Unknown => CertUnknown
+}
+
+function GateTrigger(t: Trigger, reason: GateReason, economic: bool): Trigger {
+  if !economic then t
+  else if reason.Incompatible? || reason.CriticalPass? || reason.CertPositive? then t
+  else Quiet
+}
+
+predicate GateOffer(seen: bool, safe: bool, t: Trigger, reason: GateReason, economic: bool) {
+  Offer(seen, safe, GateTrigger(t, reason, economic))
+}
+
+function GateFinish(seen: bool, safe: bool, t: Trigger, reason: GateReason, economic: bool,
+                    written: bool): Delivery {
+  Finish(seen, safe, GateTrigger(t, reason, economic), written)
 }
 // Import validates the host checkpoint once; no assumptions about how it was produced.
 predicate Checkpoint(s: State, owners: seq<nat>) {

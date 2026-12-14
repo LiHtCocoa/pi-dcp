@@ -791,7 +791,8 @@ describe.skipIf(!hasSibling)("end-to-end integration: pi-session-search + pi-dcp
       expect(badCall.isError).toBe(true);
       const badText = badCall.content[0].text;
       expect(badText).toContain("--- Valid ID Space (SSOT) ---");
-      expect(badText).toContain("--- Ready-to-Use Valid Presets (pick one to retry) ---");
+      expect(badText).toContain("- Safe tail: m1..m4");
+      expect(badText).toContain("closed at m4");
 
       // Compress #1: m1..m2 -> b1
       const c1 = await runtime.callTool("compress", {

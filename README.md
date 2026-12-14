@@ -331,6 +331,7 @@ the baseline, or usage below the floor resets the watermark.
 | `nudgeFrequency` | `5` | **Deprecated**, ignored. Kept only so older config files still load. |
 | `nudgeForce` | `"soft"` | Legacy setting; still parsed but does not select delivery strategy. |
 | `summaryBuffer` | `true` | Subtract the estimated size of active summaries from measured usage before the max check, so summaries do not trigger cascading emergency nudges. |
+| `reminderTiming` | `"legacy"` | Optional economic reminder gate mode: `"legacy"` (default, unchanged behavior), `"shadow"` (compute cooldown/gate diagnostics without altering output), or `"economic"` (filter-only gate on non-critical soft/iteration reminders; never manufactures offers or blocks `critical`). See [docs/economics/README.md](./docs/economics/README.md). |
 | `prompts.injectSystemPrompt` | `true` | Inject the DCP system prompt section (only while `compress` is an active tool). It states the anti-echo rule and when compressing is worth it. |
 
 If both `nudgeStepPercent` and `nudgeStepTokens` are disabled, config loading warns and falls back
@@ -394,18 +395,21 @@ current branch. Blocks may nest freely; `depth` is derived, never supplied.
 ## Formally verified kernel
 
 Core state-machine invariants are specified and proved in Dafny 4.11.0 (`kernel/Core.dfy`,
-`kernel/Kernel.dfy`, `kernel/Proofs.dfy`, `kernel/Demo.dfy`) and compiled into the deterministic
-checked-in runtime `build/core.cjs` via `src/kernel.ts`:
+`kernel/Economics.dfy`, `kernel/Kernel.dfy`, `kernel/Proofs.dfy`, `kernel/EconomicsProofs.dfy`,
+`kernel/Demo.dfy`) and compiled into the deterministic checked-in runtime `build/core.cjs` via `src/kernel.ts`:
 
 * Partition ownership & contiguity (`P1`), frame & protected-suffix preservation (`P2`), tool-call/result
   pair atomicity (`P3`), monotonic revision staleness (`P4`), deterministic prefix replay (`P5`),
   strict fold progress (`P6`), and exact authorization equivalence (`P7`).
 * Alignment-checked projection plans, leak-free recall slicing, inline-scope identity resolution,
-  passive pruning eligibility, and at-most-once nudge delivery gating.
+  passive pruning eligibility, at-most-once nudge delivery gating, and filter-only economic cooldown &
+  BigInt interval certificate gating (`E1`–`E4`).
 
-See [docs/SPEC.md](./docs/SPEC.md) for theorem mappings and host assumptions, and
-[docs/CONTRACTS.md](./docs/CONTRACTS.md) for the end-to-end acceptance matrix between the kernel
-and the TypeScript/Pi adapter.
+See [docs/SPEC.md](./docs/SPEC.md) for theorem mappings and host assumptions,
+[docs/CONTRACTS.md](./docs/CONTRACTS.md) for the end-to-end acceptance matrix,
+[docs/economics/README.md](./docs/economics/README.md) & [GLOSSARY.md](./GLOSSARY.md) for the
+economic timing model, and [docs/adr/0001-filter-only-economic-gate.md](./docs/adr/0001-filter-only-economic-gate.md)
+for the filter-only gate decision.
 
 ## Development
 
@@ -419,26 +423,32 @@ npm run format     # Format .dfy (Dafny) and .ts/.mjs (Prettier)
 npm run size       # Physical line counts across src, kernel, proof, tests, generatedRuntime
 ```
 
-When editing `kernel/Core.dfy` or `kernel/Kernel.dfy`, install Dafny 4.11.0, run `npm run build`,
-and commit the updated LF-normalized `build/core.cjs` (verified by `git diff --exit-code build/core.cjs`
-in CI).
+When editing `kernel/Core.dfy`, `kernel/Economics.dfy`, or `kernel/Kernel.dfy`, install Dafny 4.11.0,
+run `npm run build`, and commit the updated LF-normalized `build/core.cjs` (verified by
+`git diff --exit-code build/core.cjs` in CI).
 
 Layout:
 
 ```text
 kernel/
   Core.dfy            # pure fold state machine & partition semantics
+  Economics.dfy       # pure cooldown replay, BigInt certificate comparison & filter gate types
   Kernel.dfy          # executable kernel API compiled to build/core.cjs
-  Proofs.dfy          # Dafny proofs (P1–P7, projection, recall, pruning, delivery)
-  Demo.dfy            # executable counterexample witnesses
+  Proofs.dfy          # Dafny proofs (P1–P7, projection, recall, pruning, delivery; includes EconomicsProofs)
+  EconomicsProofs.dfy # billing decomposition, optimal timing tree, good compression & E1–E4 proofs
+  Demo.dfy            # executable counterexample & economic gate witnesses
 docs/
   SPEC.md             # formal specification & host assumptions
   CONTRACTS.md        # kernel / refinement / host / product contract matrix
+  adr/                # architecture decision records (ADR-0001)
+  economics/          # economic timing model, sequential optimality & validation records
+GLOSSARY.md           # domain vocabulary for folding & reminder economics
 build/
   core.cjs            # pre-built LF-normalized JS kernel (checked in, zero-build install)
 src/
   index.ts            # extension entry: hooks + compress tool + /dcp command
   kernel.ts           # narrow ABI adapter over build/core.cjs
+  economics.ts        # branch cooldown fact replay & filter-only economic gate adapter
   history.ts          # branch recovery, intervals, aliases, tool edges & checkpoint import
   compression.ts      # range authorization, inline materialization & block commits
   ranges.ts           # safe prefix metrics, ID-space snapshots & validated presets
@@ -455,9 +465,11 @@ scripts/
   link.mjs            # wrap Dafny JS output into deterministic LF-normalized build/core.cjs
   host.mjs            # Pi 1.7 real extension loader smoke test
   size.mjs            # physical line count breakdown
+  economics/          # numerical witnesses, timing DP/bridge, paired evidence & adapter checks
 test/
   refinement.test.ts        # finite-model refinement against explicit leaf-set oracle
   contracts.test.ts         # end-to-end black-box product contracts
+  economics.test.ts         # economic kernel ABI, replay invariants & host integration
   browser.test.ts           # read-only /dcp browsing and navigation
   inline.test.ts            # Markdown parsing, scope resolution and regex worker bounds
   c4-nudges.test.ts         # nudge persistence, replay and delivery boundaries

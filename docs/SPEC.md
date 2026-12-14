@@ -81,7 +81,20 @@ RedundantChecks 证明每个内部根均被完整包含；SameDecision 证明通
 - **投影**：TS 按角色、时间和工具 ID 对齐，冲突时比较内容，歧义则不处理。Aligned 要求保留位置在请求内严格递增。ProjectedOwner、ProjectedOrder 证明 Lift 得到不相交区间且各自恰好覆盖对应的保留成员。Kernel.Project 和 Plan 的后置条件证明每个区间首位 Show(根)，其余位置只放行 system，区间外均 Pass。首位由对齐保证不是 system；跨入区间的临时注入普通消息同样折叠。渲染在 TS 中合并相邻摘要、添加标记，不修改输入。
 - **可逆与召回**：UndoProjection 证明对任意前缀按切点从不可变保留序列展开，得到原前缀；不是从摘要推断原文。RecallChild 证明子块相对切片与直接读取相等。NoLeak 和 TooMany 证明对互异且都在区间内的成员，计数等于跨度才可安全地读整段。稀疏记录还要按实际祖先链过滤。Pi 已省略的文本不在该序列里。
 - **剪枝与引用**：Protected 排除受保护工具和最近人类轮次。快照取自剪枝后、附加标记与提醒前的请求副本。Read 的键是选区别名与快照别名的交集，Resolve 要求种类、持久 ID 及消息编辑版本匹配。InlineScope、NonInterference 证明只能返回该快照值，改变不可读值不影响任何键的查询。self 是单独的宿主能力，只允许本次唯一调用紧邻的正文，不回溯其他块。
-- **提醒**：TriggerRules 给出低收益、临界、软阈值、增长和步数的优先级；RepeatPressure 证明相同步数、无增长、正阈值、非临界时不会再次触发。每个当前分支锚点以是否已有持久记录为 seen。Retry、ExactlyOnce 对任意有限尝试证明：首次安全、触发且追加成功才产生一次新投递；失败不耗键。后续上下文从日志重放原文不是新投递。水位计算、阈值取整和宿主 token 报告的准确性在证明之外。
+- **提醒与经济性门控**：TriggerRules 给出低收益、临界、软阈值、增长和步数的优先级；RepeatPressure 证明相同步数、无增长、正阈值、非临界时不会再次触发。每个当前分支锚点以是否已有持久记录为 seen。Retry、ExactlyOnce 对任意有限尝试证明：首次安全、触发且追加成功才产生一次新投递；失败不耗键。后续上下文从日志重放原文不是新投递。水位计算、阈值取整和宿主 token 报告的准确性在证明之外。
+- **冷却锚与只过滤经济门（`kernel/Economics.dfy` + `kernel/Kernel.dfy`）**：在既有提醒计划与持久化之间增加纯函数层：`Mark`/`Fact`/`Advance`/`RunFacts` 追踪折后等待与冷却基线；`Compare(Cert)` 与 `PositiveBundle` 在编译核内以任意精度整数检验上下界与质量门；`Assess`、`GateTrigger`、`GateOffer`、`GateFinish` 仅在显式开启 `economic` 模式时过滤非临界 `Soft`/`Iteration` 提议（`Assess` 假定非 `Quiet` 提议来自前置宿主 `Decide`，由后者保证 `raw >= min`）。宿主层（`src/economics.ts`）须按单分支顺序归一化事实流，遇到 `compaction`、跨模型 `model_change`、断链或 `sent-before-fresh` 时报告不兼容并退回原计划；经济证据的外部采样正确性与价格真实性不在证明内。
+
+### 经济性门控与数学模型证明入口（`kernel/EconomicsProofs.dfy`，由 `kernel/Proofs.dfy` 纳入）
+
+| 性质 | 证明入口 |
+| --- | --- |
+| E1（Legacy 等价） | `GateLegacyEquiv`：`economic == false`（含 `legacy`/`shadow`）时 `GateTrigger`/`GateOffer`/`GateFinish` 与原 `Offer`/`Finish` 恒等 |
+| E2（只过滤与临界透传） | `GateFilterOnly`：门控永不无中生有制造提议、永不改变非静默提议种类、永不拦截 `Critical`、状态不兼容时透传 |
+| E3（端到端投递安全） | `GateDeliverySound`、`PaidDelivery`：`GateFinish` 至多投递一次且只在安全、未见、写成功且通过门控（含可信证书比较 `CompareSound`）时发射 |
+| E4（折后与刚发冷静） | `GateAfterFold`：`Folded` 后等待期与首样本/刚发送（`age == 0`）均阻断非临界软提醒；`ReplayFacts` 证明事实串重放结合律 |
+| 离线经济定理 | `Difference`（账单分解）、`FirstNonLoss`（回本阈值）、`PositiveGain`（加权下界）、`SameMass`/`ExpectedOptimal`/`Improve`（有限可观测树最优时机与策略改进）、`Compose`/`Collision`（良好压缩组合与碰撞下界） |
+
+完整经济模型、时机规格与架构决策见 [docs/economics/README.md](./economics/README.md) 与 [ADR-0001](./adr/0001-filter-only-economic-gate.md)。
 
 ## 证明与测试各自覆盖什么
 

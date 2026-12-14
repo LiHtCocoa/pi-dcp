@@ -303,6 +303,7 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 | `nudgeFrequency` | `5` | **已废弃**，不再生效；仅保留以便旧配置文件继续加载。 |
 | `nudgeForce` | `"soft"` | 历史遗留字段；仍兼容加载，但不再决定投递策略。 |
 | `summaryBuffer` | `true` | 比较上限前先扣除活跃摘要的估算体积，避免摘要本身触发连锁紧急提醒。 |
+| `reminderTiming` | `"legacy"` | 可选经济性提醒门控模式：`"legacy"`（默认，行为完全不变）、`"shadow"`（旁路记录冷却与门控诊断，输出零差异）或 `"economic"`（仅对非临界 soft/iteration 提醒做只过滤门控，永不代发或拦截 `critical`）。见 [docs/economics/README.md](./docs/economics/README.md)。 |
 | `prompts.injectSystemPrompt` | `true` | 注入 DCP 系统提示段（仅当 `compress` 是启用工具时）。内容为防回显约定与何时该压缩的判断标准。 |
 
 若 `nudgeStepPercent` 与 `nudgeStepTokens` 同时被关闭，加载配置时会告警并回退到默认值——否则 soft 档只会触发一次就永远失灵。
@@ -361,14 +362,17 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 ## 形式化验证内核
 
-核心状态机不变量使用 Dafny 4.11.0 规约并证明（`kernel/Core.dfy`、`kernel/Kernel.dfy`、`kernel/Proofs.dfy`、`kernel/Demo.dfy`），
+核心状态机不变量使用 Dafny 4.11.0 规约并证明（`kernel/Core.dfy`、`kernel/Economics.dfy`、`kernel/Kernel.dfy`、`kernel/Proofs.dfy`、`kernel/EconomicsProofs.dfy`、`kernel/Demo.dfy`），
 编译为确定性、LF 归一化的 `build/core.cjs`，经 `src/kernel.ts` 接入运行时：
 
 * 分区唯一归属与连续性（`P1`）、选区外不变与保护后缀隔离（`P2`）、工具调用/结果配对原子性（`P3`）、
   单调版本防过期提交（`P4`）、确定性前缀重放（`P5`）、折叠严格进展（`P6`）以及精确授权等价（`P7`）。
-* 对齐校验投影计划、无泄漏召回切片、内联引用身份核对、被动裁剪资格与至多一次提醒投递门控。
+* 对齐校验投影计划、无泄漏召回切片、内联引用身份核对、被动裁剪资格、至多一次提醒投递门控，
+  以及只过滤经济性冷却与任意精度整数证书门控（`E1`–`E4`）。
 
-定理映射与宿主前提见 [docs/SPEC.md](./docs/SPEC.md)，内核与 TS/Pi 适配层的端到端验收矩阵见 [docs/CONTRACTS.md](./docs/CONTRACTS.md)。
+定理映射与宿主前提见 [docs/SPEC.md](./docs/SPEC.md)，内核与 TS/Pi 适配层的端到端验收矩阵见 [docs/CONTRACTS.md](./docs/CONTRACTS.md)，
+经济性时机模型与术语见 [docs/economics/README.md](./docs/economics/README.md) 与 [GLOSSARY.md](./GLOSSARY.md)，
+架构决策见 [docs/adr/0001-filter-only-economic-gate.md](./docs/adr/0001-filter-only-economic-gate.md)。
 
 ## 开发
 
@@ -382,7 +386,7 @@ npm run format     # 格式化 .dfy（Dafny）与 .ts/.mjs（Prettier）
 npm run size       # 统计 src、kernel、proof、tests、generatedRuntime 物理行数
 ```
 
-修改 `kernel/Core.dfy` 或 `kernel/Kernel.dfy` 时，请安装 Dafny 4.11.0、运行 `npm run build` 并一并提交更新后的
+修改 `kernel/Core.dfy`、`kernel/Economics.dfy` 或 `kernel/Kernel.dfy` 时，请安装 Dafny 4.11.0、运行 `npm run build` 并一并提交更新后的
 `build/core.cjs`（CI 会执行 `git diff --exit-code build/core.cjs` 校验一致性）。
 
 目录结构：
@@ -390,17 +394,23 @@ npm run size       # 统计 src、kernel、proof、tests、generatedRuntime 物�
 ```text
 kernel/
   Core.dfy            # 纯折叠状态机与分区语义
+  Economics.dfy       # 纯冷却重放、BigInt 证书校验与只过滤门控类型
   Kernel.dfy          # 编译到 build/core.cjs 的可执行核接口
-  Proofs.dfy          # Dafny 证明（P1–P7、投影、召回、裁剪、投递）
-  Demo.dfy            # 可执行反例见证
+  Proofs.dfy          # Dafny 证明（P1–P7、投影、召回、裁剪、投递；含 EconomicsProofs）
+  EconomicsProofs.dfy # 账单分解、最优时机树、良好压缩与 E1–E4 证明
+  Demo.dfy            # 可执行反例与经济性门控见证
 docs/
   SPEC.md             # 形式化规约与宿主假设
   CONTRACTS.md        # 内核 / 精化 / 宿主 / 产品契约矩阵
+  adr/                # 架构决策记录（ADR-0001）
+  economics/          # 经济性时机模型、序列最优性与验证记录
+GLOSSARY.md           # 折叠与提醒经济性领域词表
 build/
   core.cjs            # 预编译的 LF 归一化 JS 内核（随仓库提交，用户零构建安装）
 src/
   index.ts            # 扩展入口：钩子 + compress 工具 + /dcp 命令
   kernel.ts           # build/core.cjs 的薄 ABI 适配层
+  economics.ts        # 分支冷却事实重放与只过滤经济门控适配
   history.ts          # 分支恢复、区间、别名、工具配对与 Checkpoint 导入
   compression.ts      # 范围授权、内联引用展开与块提交
   ranges.ts           # 安全前缀统计、ID 空间快照与合法预设
@@ -417,9 +427,11 @@ scripts/
   link.mjs            # 将 Dafny JS 产物封装为确定性 LF 归一化的 build/core.cjs
   host.mjs            # Pi 1.7 真实扩展加载器冒烟测试
   size.mjs            # 物理行数分布统计
+  economics/          # 数值见证、时机逆推/桥接、配对证据与适配对拍脚本
 test/
   refinement.test.ts        # 以显式叶集合为 oracle 的有限模型精化检查
   contracts.test.ts         # 端到端黑盒产品契约测试
+  economics.test.ts         # 经济核 ABI、重放不变量与宿主集成测试
   browser.test.ts           # 只读 /dcp 浏览与导航
   inline.test.ts            # Markdown 解析、作用域与正则 Worker 边界
   c4-nudges.test.ts         # 提醒持久化、重放与投递边界
