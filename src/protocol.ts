@@ -57,6 +57,7 @@ export const Block = Type.Object({
   coveredMessageCount: count,
   estimatedSavedChars: nonneg,
   createdAt: nonneg,
+  obligations: Type.Optional(Type.Record(Type.String(), Type.String())),
 });
 export type DcpBlockRecord = Static<typeof Block>;
 export type DcpChildRef = DcpBlockRecord["children"][number];

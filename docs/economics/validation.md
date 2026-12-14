@@ -21,7 +21,7 @@ node scripts/economics/trace.mjs /path/to/session.jsonl
 
 ## 1. 证明与现行基线
 
-统一证明入口 [`kernel/Proofs.dfy`](../../kernel/Proofs.dfy)（包含 [`kernel/EconomicsProofs.dfy`](../../kernel/EconomicsProofs.dfy) 与 [`kernel/Kernel.dfy`](../../kernel/Kernel.dfy)）：验证器 **145 verified, 0 errors**；五个核与证明文件 `dafny audit` 均 **0 findings**；`kernel/Demo.dfy` 可执行反例见证 **28 verified, 0 errors**；`npm run build` 编译生成 `build/core.cjs`（**27 verified, 0 errors**）。计数含自动生成的验证义务，并非独立业务定理数。
+统一证明入口 [`kernel/Proofs.dfy`](../../kernel/Proofs.dfy)（包含 [`kernel/EconomicsProofs.dfy`](../../kernel/EconomicsProofs.dfy) 与 [`kernel/Kernel.dfy`](../../kernel/Kernel.dfy)）：验证器 **160 verified, 0 errors**；五个核与证明文件 `dafny audit` 均 **0 findings**；`kernel/Demo.dfy` 可执行反例见证 **38 verified, 0 errors**；`npm run build` 编译生成 `build/core.cjs`（**37 verified, 0 errors**）。计数含自动生成的验证义务，并非独立业务定理数。
 
 | 符号                                       | 证明内容与限制                                                                                                                      |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -31,9 +31,11 @@ node scripts/economics/trace.mjs /path/to/session.jsonl
 | ReplayFacts                                | 归一化事实串的连接律。既不把原始文件当事实串，也不把历史恢复等同于对未来请求的预测。                                                |
 | CompareSound / GateLegacyEquiv (`E1`)      | `Compare(Cert)` 验证证书有效性、质量与整数区间排序；非 `economic` 模式下门控与原 `Offer`/`Finish` 恒等。                            |
 | GateFilterOnly (`E2`) / GateDeliverySound (`E3`) / GateAfterFold (`E4`) | 门控只过滤非临界软提醒、不制造提议、不兼容时透传；端到端保持至多一次投递；折后等待及年龄零禁止软提醒。不证明价格真实性或外部响应率。 |
+| BillCertRejectsNonPositive (`E5`) / UpliftCertRejectsNonPositive (`E6`) | 账单净收益非正（末读亏本、等待更省）、低响应提升不抵提醒费或质量门失败时，证书必不放行且经济门拦截非临界提醒。                      |
+| ValidateCompressionSound (`G1`) / Compose (`G2`) / Collision (`G3`) | 编译核内良好压缩校验保证非空标题/摘要、硬义务保留与正文原样保留、嵌套折叠传递性及冲突历史不可能同时通过。                           |
 | SameMass / ExpectedOptimal / Improve / Compose / Collision | 有限可观测树上 `BestRule` 达到最小期望成本、策略改进单调性、良好压缩在相同硬义务下可组合及碰撞下界。                              |
 
-全量回归：Vitest **14 个测试文件、140/140 通过**（含 `test/economics.test.ts` 与修复后的 `test/interop.test.ts`；无同级 `pi-session-search` 时跳过 1 条跨扩展用例为 139/139）；Pi 1.7 宿主冒烟通过；`timing.mjs --bridge` 经编译后的 `EconomicsProofs.dfy` 核对 **2,044** 个实例（41 verified, 0 errors）。
+全量回归：Vitest **15 个测试文件、147/147 通过**（含 `test/economics.test.ts`、`test/counterexamples.test.ts` 与 `test/interop.test.ts`；无同级 `pi-session-search` 时跳过 1 条跨扩展用例为 146/146）；Pi 1.7 宿主冒烟通过；`timing.mjs --bridge` 经编译后的 `EconomicsProofs.dfy` 核对 **2,044** 个实例（46 verified, 0 errors）。
 
 ## 2. 合成对拍与反例
 

@@ -71,6 +71,8 @@ Pair it with [pi-session-search](https://github.com/LiHtCocoa/pi-session-search)
 | `title` | string, required | — | Short semantic title for the folded sub-task (truncated to 80 chars) |
 | `summary` | string, required | — | Self-contained summary: decisions, exact paths, symbol names, verified facts, open constraints |
 | `priority` | number, 1–5 | `3` | 1 = critical architectural decision, 5 = exploratory chatter |
+| `obligations` | record<string, string>, optional | — | Hard key/value facts or constraints carried forward by this block and verified against `summary` |
+| `resolvedObligations` | string[], optional | — | Keys of previously carried obligations explicitly discharged when re-folding child blocks |
 
 Typical flow:
 
@@ -84,7 +86,11 @@ Typical flow:
 
 ### When a call is invalid
 
-IDs are validated before the block is written. If only the end cuts a tool batch, `compress`
+IDs and good-compression invariants are validated by the verified kernel before the block is
+written. Calls with empty/whitespace titles or materialized summaries, invalid obligation keys or
+values, dropped/mutated required obligations (including obligations inherited from folded child
+blocks unless listed in `resolvedObligations`), or summaries that omit required obligation facts
+are rejected (`isError: true`) without mutating session history. If only the end cuts a tool batch, `compress`
 automatically extends it through the contiguous matching results in the safe prefix. The tool
 reports the requested and actual ends and the added aliases (`details.autoExpandedEnd`). This
 is built into the tool, not a config key. It never

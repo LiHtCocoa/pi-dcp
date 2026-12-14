@@ -9,8 +9,11 @@ import {
 } from "./config.ts";
 import {
   applyEconomicGate,
+  findClosedCandidateSpan,
   replayCooldownFacts,
   resolveCooldownStep,
+  type EconomicEvidence,
+  type EconomicEvidenceProvider,
   type ReminderTimingMode,
 } from "./economics.ts";
 import { buildRuntimeStateFromBranch, type DcpRuntimeState } from "./history.ts";
@@ -198,12 +201,20 @@ export function planContextProjection(
 const modelKeyOf = (ctx: ExtensionContext) =>
   ctx.model?.provider && ctx.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 
+export interface DcpSessionOptions {
+  readonly evidenceProvider?: EconomicEvidenceProvider;
+  readonly requiredObligations?: (
+    ctx: ExtensionContext,
+  ) => Readonly<Record<string, string>> | undefined;
+}
+
 export class DcpSession {
   private cached?: DcpRuntimeState;
   private epoch = 0;
   private revision = 0;
   private watermark = IDLE_WATERMARK;
   private lastModelKey?: string;
+  private lastEconomics?: ContextPlan["economics"];
   private snapshot?: {
     sessionId: string;
     leafId: string | null;
@@ -213,10 +224,12 @@ export class DcpSession {
 
   private pi: ExtensionAPI;
   public config: PiDcpConfig;
+  private options?: DcpSessionOptions;
 
-  constructor(pi: ExtensionAPI, config: PiDcpConfig) {
+  constructor(pi: ExtensionAPI, config: PiDcpConfig, options?: DcpSessionOptions) {
     this.pi = pi;
     this.config = config;
+    this.options = options;
   }
 
   endTurn = () => {
@@ -227,12 +240,15 @@ export class DcpSession {
     this.endTurn();
     this.watermark = IDLE_WATERMARK;
     this.cached = undefined;
+    this.lastEconomics = undefined;
   };
   invalidate = () => {
     this.cached = undefined;
   };
   enabled = (ctx: ExtensionContext) => isDcpEnabledForModel(this.config, modelKeyOf(ctx));
   policy = (ctx: ExtensionContext) => resolvePolicy(this.config, modelKeyOf(ctx));
+  requiredObligations = (ctx: ExtensionContext) => this.options?.requiredObligations?.(ctx);
+  economicsDiagnostic = () => this.lastEconomics;
 
   history({ sessionManager }: ExtensionContext) {
     const [leafId, branch] = [sessionManager.getLeafId(), sessionManager.getBranch()];
@@ -305,14 +321,37 @@ export class DcpSession {
     });
     if (policy.pressure.reminderTiming !== "legacy") {
       const replayed = replayCooldownFacts(ctx.sessionManager.getBranch(), state);
+      const stepTokens = resolveCooldownStep(policy.pressure, contextUsage?.contextWindow);
+      const ticks = policy.pressure.iterationNudgeThreshold;
+      const candidateSpan = findClosedCandidateSpan(state);
+      const provided = this.options?.evidenceProvider?.({
+        state,
+        plan,
+        mark: replayed.ok ? replayed.mark : undefined,
+        compatible: replayed.ok,
+        candidateSpan,
+        stepTokens,
+        ticks,
+      });
+      const evidence: EconomicEvidence | undefined = provided
+        ? {
+            ...provided,
+            closed: provided.closed ?? candidateSpan !== undefined,
+            span: provided.span ?? candidateSpan,
+          }
+        : candidateSpan
+          ? { closed: true, span: candidateSpan }
+          : undefined;
       plan = applyEconomicGate(plan, state, {
         mode: policy.pressure.reminderTiming,
         mark: replayed.ok ? replayed.mark : undefined,
         compatible: replayed.ok,
-        stepTokens: resolveCooldownStep(policy.pressure, contextUsage?.contextWindow),
-        ticks: policy.pressure.iterationNudgeThreshold,
+        stepTokens,
+        ticks,
+        evidence,
       }).plan;
     }
+    this.lastEconomics = plan.economics;
     if (plan.visibleBlocks) {
       this.snapshot = {
         sessionId: ctx.sessionManager.getSessionId(),

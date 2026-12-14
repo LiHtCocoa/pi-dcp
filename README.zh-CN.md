@@ -68,6 +68,8 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 | `title` | string，必填 | — | 该子任务的简短语义标题（超过 80 字符截断） |
 | `summary` | string，必填 | — | 自包含摘要：关键决策、精确路径、符号名、已验证事实、未决约束 |
 | `priority` | number，1–5 | `3` | 1 = 关键架构决策，5 = 低价值探索 |
+| `obligations` | record<string, string>，可选 | — | 本块需保留的硬性键值约束/事实；写入前由形式化验证内核校验其与 `summary` 一致 |
+| `resolvedObligations` | string[]，可选 | — | 重折子块时明确已解除的既有 obligation 键列表 |
 
 典型流程：
 
@@ -81,7 +83,7 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 ### 调用非法时
 
-写入之前会先校验 ID。范围非法、ID 指向被撕开的 tool call / tool result 配对、或范围会吞掉当前轮次时，
+写入之前会由形式化验证内核同时校验 ID 范围与良好压缩不变量。空白 `title`、空白或内联展开后坍缩为空的 `summary`、非法 obligation 键值、遗漏或篡改必需 obligation（含被重折子块携带且未列入 `resolvedObligations` 的条目）、或 `summary` 未提及必需 obligation 事实的调用，均直接拒绝（`isError: true`）且不修改会话历史。范围非法、ID 指向被撕开的 tool call / tool result 配对、或范围会吞掉当前轮次时，
 工具返回的错误里包含：
 
 * **Valid ID Space (SSOT)** —— 当前分支上真实存在的内容快照；

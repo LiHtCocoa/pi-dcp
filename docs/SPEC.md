@@ -92,6 +92,8 @@ RedundantChecks 证明每个内部根均被完整包含；SameDecision 证明通
 | E2（只过滤与临界透传） | `GateFilterOnly`：门控永不无中生有制造提议、永不改变非静默提议种类、永不拦截 `Critical`、状态不兼容时透传 |
 | E3（端到端投递安全） | `GateDeliverySound`、`PaidDelivery`：`GateFinish` 至多投递一次且只在安全、未见、写成功且通过门控（含可信证书比较 `CompareSound`）时发射 |
 | E4（折后与刚发冷静） | `GateAfterFold`：`Folded` 后等待期与首样本/刚发送（`age == 0`）均阻断非临界软提醒；`ReplayFacts` 证明事实串重放结合律 |
+| E5–E6（账单与提升证书拒绝） | `BillCertRejectsNonPositive`、`UpliftCertRejectsNonPositive`：单机会账单净收益非正（末读回本不足、等待期权价值更高）、期望提升不足以覆盖提醒费或质量门失败时，`Compare != Positive` 且经济门必拦截非临界提醒 |
+| G1–G3（可执行良好压缩校验） | `ValidateCompressionSound`、`ValidateCompressionCompose`、`ValidateCompressionCollision`：生产 `compress` 调用在编译核内校验非空标题/摘要、义务键值合法唯一、必需与子块结转硬义务完整保留且原文出现在摘要中；多层嵌套满足传递性，且冲突历史不存在可同时接受的碰撞摘要 |
 | 离线经济定理 | `Difference`（账单分解）、`FirstNonLoss`（回本阈值）、`PositiveGain`（加权下界）、`SameMass`/`ExpectedOptimal`/`Improve`（有限可观测树最优时机与策略改进）、`Compose`/`Collision`（良好压缩组合与碰撞下界） |
 
 完整经济模型、时机规格与架构决策见 [docs/economics/README.md](./economics/README.md) 与 [ADR-0001](./adr/0001-filter-only-economic-gate.md)。

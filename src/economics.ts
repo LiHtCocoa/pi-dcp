@@ -5,7 +5,11 @@ import { buildRuntimeStateFromBranch, type DcpRuntimeState } from "./history.ts"
 import {
   advanceMark,
   assessGate,
+  billCert,
+  compareCert,
   gateTrigger,
+  positiveBundle,
+  upliftCert,
   type CooldownFact,
   type CooldownMark,
   type EvidenceCert,
@@ -14,6 +18,8 @@ import {
 import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE } from "./protocol.ts";
 import { ranges } from "./ranges.ts";
 import type { ContextPlan } from "./session.ts";
+
+export { billCert, compareCert, positiveBundle, upliftCert };
 
 export type ReminderTimingMode = "legacy" | "shadow" | "economic";
 
@@ -25,6 +31,36 @@ export interface EconomicEvidence {
   readonly closed?: boolean;
   readonly span?: readonly [string, string];
   readonly cert?: EvidenceCert | null;
+}
+
+export interface EconomicEvidenceInput {
+  readonly state: DcpRuntimeState;
+  readonly plan: ContextPlan;
+  readonly mark?: CooldownMark;
+  readonly compatible: boolean;
+  readonly candidateSpan?: readonly [string, string];
+  readonly stepTokens: number;
+  readonly ticks: number;
+}
+
+export type EconomicEvidenceProvider = (
+  input: EconomicEvidenceInput,
+) => EconomicEvidence | undefined;
+
+export function findClosedCandidateSpan(
+  state: DcpRuntimeState,
+): readonly [string, string] | undefined {
+  if (!state.kernel) return undefined;
+  const view = ranges(state);
+  const { slots, limit } = view;
+  for (let i = 0; i < limit; i++) {
+    for (let j = limit - 1; j >= i; j--) {
+      const start = slots[i].alias;
+      const end = slots[j].alias;
+      if (view.select(start, end).ok) return [start, end];
+    }
+  }
+  return undefined;
 }
 
 export type ReplayCooldownResult =

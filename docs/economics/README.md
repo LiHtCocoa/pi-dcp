@@ -9,10 +9,10 @@
 
 | 层级 | 文件 | 职责 |
 | --- | --- | --- |
-| 验证可执行核 | [`kernel/Economics.dfy`](../../kernel/Economics.dfy)、[`kernel/Kernel.dfy`](../../kernel/Kernel.dfy) | 纯状态机 `Mark`/`Fact`/`Advance`/`RunFacts`、整数区间证书 `Cert`/`Compare`、多场景下界 `PositiveBundle`、冷却谓词 `Cool`、只过滤门控 `Screen`/`Assess`/`GateTrigger`/`GateOffer`/`GateFinish`，随 `build/core.cjs` 预编译分发 |
-| 形式化证明 | [`kernel/EconomicsProofs.dfy`](../../kernel/EconomicsProofs.dfy)（经 [`kernel/Proofs.dfy`](../../kernel/Proofs.dfy) 纳入 `npm run verify`） | 账单分解 `Difference`、回本边界 `FirstNonLoss`、加权收益 `PositiveGain`、重放结合律 `ReplayFacts`、受限树最优时机 `ExpectedOptimal`/`Improve`、良好压缩 `Compose`/`Collision` 及运行时门控端到端定理 `E1`–`E4` |
-| TS 适配与接入 | [`src/kernel.ts`](../../src/kernel.ts)、[`src/economics.ts`](../../src/economics.ts)、[`src/config.ts`](../../src/config.ts)、[`src/session.ts`](../../src/session.ts) | 窄 ABI 绑定、分支事实重放与归一化（含 `compaction`/`model-switch`/`sent-before-fresh` 拒绝）、只读/只过滤接入 `contextLimits.reminderTiming: "legacy" | "shadow" | "economic"`（默认 `"legacy"`） |
-| 对拍与桥接脚本 | [`scripts/economics/`](../../scripts/economics/) | 账单与 DP 见证（`check.mjs`）、逆推 vs 穷举与 Dafny JS 桥接（`timing.mjs`/`bridge.mjs`）、配对实验证据（`evidence.mjs`）、质量探针（`quality.mjs`）、生产适配对拍（`shadow.mjs`/`integration.mjs`）、本地单分支观测（`trace.mjs`） |
+| 验证可执行核 | [`kernel/Economics.dfy`](../../kernel/Economics.dfy)、[`kernel/Kernel.dfy`](../../kernel/Kernel.dfy) | 纯状态机 `Mark`/`Fact`/`Advance`/`RunFacts`、整数区间证书 `Cert`/`Compare`/`BillCert`/`UpliftCert`、多场景下界 `PositiveBundle`、冷却谓词 `Cool`、只过滤门控 `Screen`/`Assess`/`GateTrigger`/`GateOffer`/`GateFinish` 及良好压缩校验 `ValidateCompression`，随 `build/core.cjs` 预编译分发 |
+| 形式化证明 | [`kernel/EconomicsProofs.dfy`](../../kernel/EconomicsProofs.dfy)（经 [`kernel/Proofs.dfy`](../../kernel/Proofs.dfy) 纳入 `npm run verify`） | 账单分解 `Difference`、回本边界 `FirstNonLoss`、加权收益 `PositiveGain`、重放结合律 `ReplayFacts`、受限树最优时机 `ExpectedOptimal`/`Improve`、良好压缩 `Compose`/`Collision` 及运行时定理 `E1`–`E6`、`G1`–`G3` |
+| TS 适配与接入 | [`src/kernel.ts`](../../src/kernel.ts)、[`src/economics.ts`](../../src/economics.ts)、[`src/compression.ts`](../../src/compression.ts)、[`src/config.ts`](../../src/config.ts)、[`src/session.ts`](../../src/session.ts) | 窄 ABI 绑定、分支事实重放与结构闭环检测（`findClosedCandidateSpan`）、只读/只过滤接入 `contextLimits.reminderTiming` 与 `DcpSessionOptions`、生产 `compress` 工具良好压缩硬义务校验 |
+| 反例测试与对拍脚本 | [`test/counterexamples.test.ts`](../../test/counterexamples.test.ts)、[`scripts/economics/`](../../scripts/economics/) | 生产反例套件（良好压缩拒绝 + 经济门控拦截）、账单与 DP 见证（`check.mjs`）、逆推 vs 穷举与 Dafny JS 桥接（`timing.mjs`/`bridge.mjs`）、配对实验证据（`evidence.mjs`）、质量探针（`quality.mjs`）、生产适配对拍（`shadow.mjs`/`integration.mjs`）、本地单分支观测（`trace.mjs`） |
 
 ## 阅读导航
 

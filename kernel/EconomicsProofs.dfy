@@ -388,3 +388,107 @@ lemma Collision(need: set<int>, a: map<int, int>, b: map<int, int>, same: map<in
   requires k in need && k in a && k in b && a[k] != b[k]
   ensures !Preserves(need, a, same) || !Preserves(need, b, same)
 {}
+
+// --- 6. Executable certificate constructors and good-compression runtime guarantees ---
+
+// E5: Single-opportunity bill comparison rejects non-positive net gain or failed quality.
+lemma BillCertRejectsNonPositive(
+  m: Mark, t: Trigger, raw: nat, step: nat, ticks: nat, closed: bool,
+  waitCost: int, nowCost: int, margin: nat, quality: bool
+)
+  requires !m.Waiting? && !t.Critical?
+  requires !quality || waitCost <= nowCost + margin
+  ensures Compare(BillCert(waitCost, nowCost, margin, quality)) != Positive
+  ensures GateTrigger(
+            t,
+            Assess(m, true, t, raw, step, ticks, closed, BillCert(waitCost, nowCost, margin, quality)),
+            true
+          ) == Quiet
+{}
+
+// E6: Uplift-vs-nudge-cost certificate rejects insufficient expected uplift or failed quality.
+lemma UpliftCertRejectsNonPositive(
+  m: Mark, t: Trigger, raw: nat, step: nat, ticks: nat, closed: bool,
+  deltaPNum: int, foldValue: int, den: nat, nudgeCost: int, margin: nat, quality: bool
+)
+  requires !m.Waiting? && !t.Critical?
+  requires den == 0 || !quality || deltaPNum * foldValue <= (den as int) * (nudgeCost + margin)
+  ensures Compare(UpliftCert(deltaPNum, foldValue, den, nudgeCost, margin, quality)) != Positive
+  ensures GateTrigger(
+            t,
+            Assess(
+              m, true, t, raw, step, ticks, closed,
+              UpliftCert(deltaPNum, foldValue, den, nudgeCost, margin, quality)
+            ),
+            true
+          ) == Quiet
+{}
+
+// G1: Executable good-compression soundness.
+lemma ValidateCompressionSound(
+  title: string,
+  summary: string,
+  req: seq<Obligation>,
+  decl: seq<Obligation>
+)
+  requires ValidateCompression(title, summary, req, decl) == CompressionAccepted
+  ensures HasNonSpace(title) && HasNonSpace(summary)
+  ensures ValidObligationList(req) && ValidObligationList(decl)
+  ensures UniqueObligationKeys(req) && UniqueObligationKeys(decl)
+  ensures PreservesObligations(req, decl)
+  ensures SummaryMentionsAll(summary, decl)
+{}
+
+// G2: Transitive preservation of obligations across nested accepted folds.
+lemma ValidateCompressionCompose(
+  t1: string, s1: string, t2: string, s2: string,
+  req: seq<Obligation>, mid: seq<Obligation>, final: seq<Obligation>
+)
+  requires ValidateCompression(t1, s1, req, mid) == CompressionAccepted
+  requires ValidateCompression(t2, s2, mid, final) == CompressionAccepted
+  ensures PreservesObligations(req, final)
+  ensures SummaryMentionsAll(s2, req)
+{
+  forall i: nat | i < |req|
+    ensures HasEntry(final, req[i].key, req[i].value)
+    ensures ContainsSubstr(s2, req[i].value)
+  {
+    assert HasEntry(mid, req[i].key, req[i].value);
+    var j: nat :| j < |mid| && mid[j].key == req[i].key && mid[j].value == req[i].value;
+    assert HasEntry(final, mid[j].key, mid[j].value);
+    var k: nat :| k < |final| && final[k].key == req[i].key && final[k].value == req[i].value;
+    assert ContainsSubstr(s2, final[k].value);
+  }
+}
+
+// G3: Anti-collision on the executable compression checker.
+lemma ValidateCompressionCollision(
+  title: string,
+  summary: string,
+  reqA: seq<Obligation>,
+  reqB: seq<Obligation>,
+  decl: seq<Obligation>,
+  k: string,
+  vA: string,
+  vB: string
+)
+  requires HasEntry(reqA, k, vA) && HasEntry(reqB, k, vB) && vA != vB
+  ensures ValidateCompression(title, summary, reqA, decl) != CompressionAccepted ||
+          ValidateCompression(title, summary, reqB, decl) != CompressionAccepted
+{
+  if ValidateCompression(title, summary, reqA, decl) == CompressionAccepted &&
+     ValidateCompression(title, summary, reqB, decl) == CompressionAccepted {
+    var iA: nat :| iA < |reqA| && reqA[iA].key == k && reqA[iA].value == vA;
+    var iB: nat :| iB < |reqB| && reqB[iB].key == k && reqB[iB].value == vB;
+    assert HasEntry(decl, k, vA);
+    assert HasEntry(decl, k, vB);
+    var dA: nat :| dA < |decl| && decl[dA].key == k && decl[dA].value == vA;
+    var dB: nat :| dB < |decl| && decl[dB].key == k && decl[dB].value == vB;
+    assert dA != dB;
+    if dA < dB {
+      assert decl[dA].key != decl[dB].key;
+    } else {
+      assert decl[dB].key != decl[dA].key;
+    }
+  }
+}

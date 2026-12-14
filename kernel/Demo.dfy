@@ -41,5 +41,32 @@ method Main() {
   var cooled := Advance(afterFold, Sample(145000));
   var rPass := Assess(cooled, true, Soft, 145000, 25000, 12, true, good);
   expect rPass == CertPositive && GateTrigger(Soft, rPass, true) == Soft;
-  print "Verified economic gate witnesses.\n";
+
+  // Economic counterexample witnesses: last-read loss, option value of waiting, low uplift.
+  var lastReadLoss := BillCert(0, 1, 0, true);
+  var rLastRead := Assess(cooled, true, Soft, 145000, 25000, 12, true, lastReadLoss);
+  expect rLastRead == CertNonPositive && GateTrigger(Soft, rLastRead, true) == Quiet;
+
+  var waitBetter := BillCert(-18, -2, 0, true);
+  var rWait := Assess(cooled, true, Soft, 145000, 25000, 12, true, waitBetter);
+  expect rWait == CertNonPositive && GateTrigger(Soft, rWait, true) == Quiet;
+
+  var lowUplift := UpliftCert(5, 24000, 100, 1500, 0, true);
+  var rUplift := Assess(cooled, true, Soft, 145000, 25000, 12, true, lowUplift);
+  expect rUplift == CertNonPositive && GateTrigger(Soft, rUplift, true) == Quiet;
+
+  // Good-compression counterexample witnesses: empty, dropped, mutated, omitted, collision.
+  var req := [Obligation("release", "forbid"), Obligation("pending", "checksum")];
+  var goodDecl := req;
+  var goodSum := "tools/pack.ts dry-run 18/18; release forbid; pending checksum";
+  expect ValidateCompression("Pack", goodSum, req, goodDecl) == CompressionAccepted;
+  expect ValidateCompression("   ", goodSum, req, goodDecl) == EmptyTitle;
+  expect ValidateCompression("Pack", " \n\t ", req, goodDecl) == EmptySummary;
+  expect ValidateCompression("Pack", "approved A-17", req, []) == MissingObligation;
+  var mutated := [Obligation("release", "allow"), Obligation("pending", "checksum")];
+  expect ValidateCompression("Pack", "allow checksum", req, mutated) == MutatedObligation;
+  expect ValidateCompression("Pack", "approved A-17", req, goodDecl) == SummaryOmitsObligation;
+  var altReq := [Obligation("release", "allow"), Obligation("pending", "checksum")];
+  expect ValidateCompression("Pack", goodSum, altReq, goodDecl) == MutatedObligation;
+  print "Verified economic gate & good-compression witnesses.\n";
 }

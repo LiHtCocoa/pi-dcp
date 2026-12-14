@@ -3,10 +3,24 @@ import type { PressureTriggerKind } from "./config.ts";
 import type { BranchMessageNode, Span, TimelineSlot } from "./history.ts";
 
 // Only this adapter knows the compiler ABI. Positions are array indices, never aliases.
-const { BigNumber, D, Root, State, Event, Tuple, Seq, Trigger, Mark, Fact, Cert, GateReason } =
-  createRequire(import.meta.url)("../build/core.cjs");
+const {
+  BigNumber,
+  D,
+  Root,
+  State,
+  Event,
+  Tuple,
+  Seq,
+  Trigger,
+  Mark,
+  Fact,
+  Cert,
+  GateReason,
+  Obligation,
+} = createRequire(import.meta.url)("../build/core.cjs");
 const nat = (x: number) => new BigNumber(x);
 const big = (x: bigint) => new BigNumber(x.toString());
+const dafnyStr = (s: string) => Seq.UnicodeFromString(s);
 const triggers = {
   none: Trigger.create_Quiet(),
   soft: Trigger.create_Soft(),
@@ -350,4 +364,117 @@ export function gateDelivery(
     return (written: boolean): boolean =>
       D.GateFinish(seen, safe, trigger, kernelReason, economic, written).dtor_emit;
   }
+}
+
+function fromKernelCert(c: {
+  dtor_valid: boolean;
+  dtor_quality: boolean;
+  dtor_waitLo: { toFixed(): string };
+  dtor_waitHi: { toFixed(): string };
+  dtor_nowLo: { toFixed(): string };
+  dtor_nowHi: { toFixed(): string };
+  dtor_margin: { toFixed(): string };
+}): EvidenceCert {
+  return {
+    valid: c.dtor_valid,
+    quality: c.dtor_quality,
+    waitLo: BigInt(c.dtor_waitLo.toFixed()),
+    waitHi: BigInt(c.dtor_waitHi.toFixed()),
+    nowLo: BigInt(c.dtor_nowLo.toFixed()),
+    nowHi: BigInt(c.dtor_nowHi.toFixed()),
+    margin: BigInt(c.dtor_margin.toFixed()),
+  };
+}
+
+export function billCert(
+  waitCost: bigint,
+  nowCost: bigint,
+  margin: bigint = 0n,
+  quality: boolean = true,
+): EvidenceCert {
+  if (margin < 0n) {
+    return {
+      valid: false,
+      quality: false,
+      waitLo: 0n,
+      waitHi: 0n,
+      nowLo: 0n,
+      nowHi: 0n,
+      margin: 0n,
+    };
+  }
+  return fromKernelCert(D.BillCert(big(waitCost), big(nowCost), big(margin), quality));
+}
+
+export function upliftCert(input: {
+  deltaPNum: bigint;
+  foldValue: bigint;
+  den: bigint;
+  nudgeCost: bigint;
+  margin?: bigint;
+  quality?: boolean;
+}): EvidenceCert {
+  const margin = input.margin ?? 0n;
+  if (input.den < 0n || margin < 0n) {
+    return {
+      valid: false,
+      quality: false,
+      waitLo: 0n,
+      waitHi: 0n,
+      nowLo: 0n,
+      nowHi: 0n,
+      margin: 0n,
+    };
+  }
+  return fromKernelCert(
+    D.UpliftCert(
+      big(input.deltaPNum),
+      big(input.foldValue),
+      big(input.den),
+      big(input.nudgeCost),
+      big(margin),
+      input.quality ?? true,
+    ),
+  );
+}
+
+export interface ObligationEntry {
+  readonly key: string;
+  readonly value: string;
+}
+
+export type CompressionVerdictKind =
+  | "accepted"
+  | "empty-title"
+  | "empty-summary"
+  | "invalid-obligation"
+  | "duplicate-obligation"
+  | "missing-obligation"
+  | "mutated-obligation"
+  | "summary-omits-obligation";
+
+function toKernelObligation(entry: ObligationEntry) {
+  return Obligation.create_Obligation(dafnyStr(entry.key), dafnyStr(entry.value));
+}
+
+export function validateCompression(input: {
+  title: string;
+  summary: string;
+  required?: readonly ObligationEntry[];
+  declared?: readonly ObligationEntry[];
+}): CompressionVerdictKind {
+  const v = D.ValidateCompression(
+    dafnyStr(input.title),
+    dafnyStr(input.summary),
+    Seq.from(input.required ?? [], toKernelObligation),
+    Seq.from(input.declared ?? [], toKernelObligation),
+  );
+  if (v.is_CompressionAccepted) return "accepted";
+  if (v.is_EmptyTitle) return "empty-title";
+  if (v.is_EmptySummary) return "empty-summary";
+  if (v.is_InvalidObligation) return "invalid-obligation";
+  if (v.is_DuplicateObligation) return "duplicate-obligation";
+  if (v.is_MissingObligation) return "missing-obligation";
+  if (v.is_MutatedObligation) return "mutated-obligation";
+  return "summary-omits-obligation";
 }
