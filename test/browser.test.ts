@@ -65,18 +65,20 @@ function view(snapshot: BrowserSnapshot, rows = 28) {
   const markdown = vi.fn((text: string, _width: number) => text.split("\n"));
   const close = vi.fn();
   const refresh = vi.fn();
+  const fg = vi.fn((_color: string, text: string) => text);
   const browser = new DcpBrowser(snapshot, {
     rows: () => height,
     close,
     refresh,
     markdown,
-    theme: { fg: (_color, text) => text, bold: (text) => text },
+    theme: { fg, bold: (text) => text },
   });
   return {
     browser,
     markdown,
     close,
     refresh,
+    fg,
     resize: (n: number) => {
       height = n;
     },
@@ -140,6 +142,95 @@ describe("DCP read-only browser", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("frames both views and shrinks to their content while keeping the footer visible", () => {
+    const snapshot: BrowserSnapshot = {
+      idSpace: "Timeline: 中文",
+      topics: [{ alias: "b1", title: "中文 topic", status: "active", markdown: "short summary" }],
+      enabled: true,
+    };
+    const { browser, markdown } = view(snapshot);
+    const assertFrame = (lines: string[]) => {
+      expect(lines[0]).toBe("┌" + "─".repeat(78) + "┐");
+      expect(lines.at(-1)).toBe("└" + "─".repeat(78) + "┘");
+      expect(lines.every((line) => visibleWidth(line) === 80)).toBe(true);
+      for (const line of lines.slice(1, -1)) {
+        expect(line.startsWith("│") && line.endsWith("│")).toBe(true);
+      }
+      expect(lines.at(-2)).toContain("Esc");
+    };
+
+    const index = browser.render(80);
+    assertFrame(index);
+    expect(index).toHaveLength(8);
+    expect(index.at(-2)).toContain("Tab focus");
+    browser.handleInput("i");
+    const collapsed = browser.render(80);
+    assertFrame(collapsed);
+    expect(collapsed).toHaveLength(index.length - 1);
+
+    browser.handleInput("\r");
+    const detail = browser.render(80);
+    assertFrame(detail);
+    expect(detail).toHaveLength(6);
+    expect(detail.join("\n")).toContain("short summary");
+    expect(markdown).toHaveBeenCalledWith("short summary", 78);
+  });
+
+  it("highlights the focused pane, reports ID Space position and lets Enter fold it", () => {
+    const { browser, fg } = view({
+      idSpace: Array.from({ length: 40 }, (_, i) => "id line " + i).join("\n"),
+      topics: [{ alias: "b1", title: "topic", status: "active", markdown: "summary" }],
+      enabled: true,
+    });
+    const index = browser.render(80);
+    expect(index).toHaveLength(Math.floor(28 * 0.85));
+    expect(index.join("\n")).toContain("1–16/40");
+    expect(fg).toHaveBeenCalledWith("accent", expect.stringContaining("› #b1"));
+
+    browser.handleInput("\t");
+    fg.mockClear();
+    browser.render(80);
+    expect(fg).toHaveBeenCalledWith("accent", expect.stringContaining("ID Space"));
+    expect(fg).not.toHaveBeenCalledWith("accent", expect.stringContaining("› #b1"));
+    browser.handleInput("\x1b[F");
+    expect(browser.render(80).join("\n")).toContain("25–40/40");
+
+    browser.handleInput("\r");
+    const folded = browser.render(80).join("\n");
+    expect(folded).toContain("▸ ID Space");
+    expect(folded).not.toContain("id line");
+    browser.handleInput("\r");
+    expect(browser.render(80).join("\n")).toContain("summary");
+    browser.handleInput("\x1b");
+    expect(browser.render(80).join("\n")).toContain("▸ ID Space");
+  });
+
+  it("keeps the detail viewport bounded and scrolls long Markdown to the end", () => {
+    const { browser, resize } = view({
+      idSpace: "Timeline: b1",
+      topics: [
+        {
+          alias: "b1",
+          title: "topic",
+          status: "active",
+          markdown: Array.from({ length: 40 }, (_, i) => "body line " + i).join("\n"),
+        },
+      ],
+      enabled: true,
+    });
+    browser.render(80);
+    browser.handleInput("\r");
+    expect(browser.render(80)).toHaveLength(23);
+    browser.handleInput("\x1b[F");
+    expect(browser.render(80).join("\n")).toContain("body line 39");
+    resize(12);
+    const smaller = browser.render(80);
+    expect(smaller).toHaveLength(10);
+    expect(smaller.at(-2)).toContain("Esc back");
+    browser.handleInput("\x1b[F");
+    expect(browser.render(80).join("\n")).toContain("body line 39");
+  });
+
   it("bounds both dimensions on resize and handles empty sessions", () => {
     const { browser, resize } = view({
       idSpace: "--- Valid ID Space (SSOT) ---\nTimeline: (empty)",
@@ -158,6 +249,8 @@ describe("DCP read-only browser", () => {
       const lines = browser.render(width);
       expect(lines.length).toBeLessThanOrEqual(Math.max(1, Math.floor(rows * 0.85)));
       expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+      if (rows === 5) expect(lines.at(-1)).toContain("↑↓");
+      if (rows === 2) expect(lines).toHaveLength(1);
     }
   });
 });
