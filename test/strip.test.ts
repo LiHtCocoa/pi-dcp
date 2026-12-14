@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { assistantMsg, blocksOf, msg, textOf, toolResultMsg, userMsg } from "./helpers.ts";
-import { stripAssistantMessageEcho, stripDcpEchoFromString } from "../src/strip.ts";
+import { stripAssistantMessageEcho, stripDcpEchoFromString } from "../src/messages.ts";
 
 describe("strip: closed-loop assistant echo ID & reminder filtering", () => {
   it("strips standalone compact marker lines while preserving line boundaries", () => {

@@ -1,144 +1,137 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Policy } from "./config.ts";
-import { type DcpRuntimeState, type HydratedDcpBlock, type BranchMessageNode } from "./history.ts";
+import { BASE_PROTECTED_TOOLS, type Policy } from "./config.ts";
+import type { BranchMessageNode, DcpRuntimeState, HydratedDcpBlock } from "./history.ts";
+import { prunable } from "./kernel.ts";
 import {
   canonicalJson,
   isStandardAgentMessage,
+  messageText,
+  stripAssistantMessageEcho,
   toolCalls,
   withAppendedText,
+  withContent,
   withPrependedText,
   type StandardAgentMessage,
 } from "./messages.ts";
 import type { DcpNudgeEventV1 } from "./protocol.ts";
-import { prune, type ActiveMessage } from "./pruning.ts";
-import { stripAssistantMessageEcho } from "./strip.ts";
 
+export interface ActiveMessage {
+  node: BranchMessageNode;
+  message: StandardAgentMessage;
+}
 export interface VisibleContextBlock {
-  /** Branch-local alias is the map key; this immutable identity guards alias reuse. */
   kind: "message" | "block";
   id: string;
   editId?: string;
   text: string;
-  /** Visible `text` content blocks only (excludes `[toolCall:...]` JSON). */
   proseText?: string;
 }
-
 export interface Projection {
   messages: AgentMessage[];
   visibleBlocks?: ReadonlyMap<string, VisibleContextBlock>;
   anchor?: BranchMessageNode;
 }
 
-/**
- * A textual view of the same content the request carries, not a read of the raw log.
- * `proseText` excludes structured tool calls; thinking and images are never copied.
- */
-function captureVisibleMessage(
-  visible: Map<string, VisibleContextBlock> | undefined,
-  node: BranchMessageNode,
-  message: StandardAgentMessage,
-) {
-  if (!visible) return;
-  const parts: string[] = [];
-  const prose: string[] = [];
-  const content =
-    typeof message.content === "string"
-      ? [{ type: "text" as const, text: message.content }]
-      : message.content;
-  for (const block of content) {
-    if (block.type === "text") {
-      parts.push(block.text);
-      prose.push(block.text);
-    } else if (block.type === "toolCall") {
-      try {
-        parts.push(`[toolCall:${block.name}] ${JSON.stringify(block.arguments ?? {})}`);
-      } catch {
-        // An unrenderable content block is not a textual reference target.
+export const buildBlockPlaceholderText = (b: HydratedDcpBlock): string =>
+  `[DCP Block #${b.alias} | depth:${b.depth} | priority:${b.priority} | covers ${b.coveredMessageCount} msgs | ${b.title}]\n${b.summary}`;
+
+export function prune(items: ActiveMessage[], config: Policy["pruning"]): void {
+  if (!config.enabled) return;
+  const prot = new Set<string>([...BASE_PROTECTED_TOOLS, ...(config.protectedTools ?? [])]);
+  const ok = (item: ActiveMessage, name: string) =>
+    prunable(item.node.laterTurns, config.protectedRecentTurns, prot.has(name));
+
+  const calls = new Map<
+    string,
+    { item: ActiveMessage; name: string; args: Record<string, unknown> }
+  >();
+  for (const item of items) {
+    for (const c of toolCalls(item.message)) {
+      if (typeof c.id === "string") {
+        calls.set(c.id, {
+          item,
+          name: typeof c.name === "string" ? c.name : "",
+          args: c.arguments && typeof c.arguments === "object" ? c.arguments : {},
+        });
       }
     }
   }
-  if (parts.length)
-    visible.set(node.alias, {
-      kind: "message",
-      id: node.entryId,
-      editId: node.editId,
-      text: parts.join("\n"),
-      ...(prose.length ? { proseText: prose.join("\n") } : {}),
-    });
-}
 
-export function buildBlockPlaceholderText(block: HydratedDcpBlock): string {
-  return `[DCP Block #${block.alias} | depth:${block.depth} | priority:${block.priority} | covers ${block.coveredMessageCount} msgs | ${block.title}]\n${block.summary}`;
-}
-
-/** Identity fields preserved by content-only transforms (e.g. pi-lens edits). */
-function messageIdentity(message: StandardAgentMessage): string {
-  const toolIds =
-    message.role === "toolResult"
-      ? [message.toolCallId]
-      : toolCalls(message).map((call) => call.id);
-  return JSON.stringify([message.role, message.timestamp, toolIds]);
-}
-
-function groupBy<T>(items: Iterable<T>, key: (item: T) => string): Map<string, T[]> {
-  const groups = new Map<string, T[]>();
-  for (const item of items) {
-    const k = key(item);
-    const group = groups.get(k);
-    if (group) group.push(item);
-    else groups.set(k, [item]);
+  const [seenSigs, seenWrites] = [new Set<string>(), new Set<string>()];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.message.role === "toolResult") {
+      if (!config.deduplicateTools) continue;
+      const call = calls.get(item.message.toolCallId);
+      if (!call) continue;
+      const sig = `${call.name}::${canonicalJson(call.args)}`;
+      if (seenSigs.has(sig) && ok(item, call.name)) {
+        item.message = withContent(item.message, [
+          { type: "text", text: "[DCP deduped: identical call superseded by later output]" },
+        ]);
+      }
+      seenSigs.add(sig);
+    } else if (config.supersedeWrites) {
+      for (const c of toolCalls(item.message).reverse()) {
+        if (c.name !== "write" || !c.arguments) continue;
+        const raw = c.arguments.path ?? c.arguments.file_path ?? c.arguments.filePath;
+        const p = typeof raw === "string" ? raw.trim().replace(/^@/, "") : "";
+        if (!p) continue;
+        if (seenWrites.has(p) && ok(item, "write") && "content" in c.arguments) {
+          c.arguments.content = "[DCP superseded: file later overwritten]";
+        }
+        seenWrites.add(p);
+      }
+    }
   }
-  return groups;
+
+  if (!config.purgeErrors) return;
+  const turns = Math.max(1, config.purgeErrorAfterTurns);
+  for (const item of items) {
+    if (item.message.role !== "toolResult" || !item.message.isError || item.node.laterTurns < turns)
+      continue;
+    const call = calls.get(item.message.toolCallId);
+    if (!call || !ok(item, call.name) || !ok(call.item, call.name)) continue;
+    for (const [k, v] of Object.entries(call.args)) {
+      if (typeof v === "string" && v.length > 500) {
+        call.args[k] = `[DCP purged: input of failed call older than ${turns} turns]`;
+      }
+    }
+  }
 }
 
-/**
- * Align the persisted standard messages as an ordered subsequence of the request.
- * Other extensions may inject or convert messages (e.g. pi-bump's invisible Continue).
- * Such messages have no DCP entry ID: they can be covered by a block's interval,
- * but never independently tagged or used as durable nudge anchors.
- * Missing, reordered or ambiguous persisted identities still fail closed.
- */
-function alignBranchMessages(
-  inputMessages: AgentMessage[],
-  nodes: BranchMessageNode[],
-): number[] | undefined {
-  const candidates = inputMessages.flatMap((message, index) =>
-    isStandardAgentMessage(message) ? [{ message, index }] : [],
-  );
-  const byIdentity = groupBy(candidates, ({ message }) => messageIdentity(message));
-  const expected = groupBy(nodes, ({ message }) => messageIdentity(message));
-  const positions = new Array<number>(nodes.length);
+const msgKey = (m: StandardAgentMessage) =>
+  JSON.stringify([
+    m.role,
+    m.timestamp,
+    m.role === "toolResult" ? [m.toolCallId] : toolCalls(m).map((c) => c.id),
+  ]);
 
-  for (const [identity, originals] of expected) {
-    const matches = byIdentity.get(identity);
-    if (!matches || matches.length < originals.length) return undefined;
-    if (originals.length === 1 && matches.length === 1) {
-      positions[originals[0].start] = matches[0].index;
+function alignBranchMessages(input: AgentMessage[], nodes: BranchMessageNode[]) {
+  const byId = Map.groupBy(
+    input.flatMap((message, index) =>
+      isStandardAgentMessage(message) ? [{ message, index }] : [],
+    ),
+    ({ message }) => msgKey(message),
+  );
+  const pos = new Array<number>(nodes.length);
+  for (const [id, orig] of Map.groupBy(nodes, ({ message }) => msgKey(message))) {
+    const hits = byId.get(id);
+    if (!hits || hits.length < orig.length) return;
+    if (orig.length === 1 && hits.length === 1) {
+      pos[orig[0].start] = hits[0].index;
       continue;
     }
-
-    // Timestamp collisions are possible, especially with parallel tool results or
-    // injected user messages. Use exact content only to disambiguate collisions;
-    // the normal unique-identity path still permits content-only transforms.
-    const byContent = groupBy(matches, ({ message }) => canonicalJson(message.content));
-    const expectedContent = groupBy(originals, ({ message }) => canonicalJson(message.content));
-    for (const [content, group] of expectedContent) {
-      const matching = byContent.get(content);
-      // Extra identical candidates are indistinguishable from the durable message.
-      if (!matching || matching.length !== group.length) return undefined;
-      for (let i = 0; i < group.length; i++) {
-        positions[group[i].start] = matching[i].index;
-      }
+    const byContent = Map.groupBy(hits, ({ message }) => canonicalJson(message.content));
+    for (const [c, group] of Map.groupBy(orig, ({ message }) => canonicalJson(message.content))) {
+      const m = byContent.get(c);
+      if (!m || m.length !== group.length) return;
+      for (let i = 0; i < group.length; i++) pos[group[i].start] = m[i].index;
     }
   }
-
-  for (let i = 1; i < positions.length; i++) {
-    if (positions[i] <= positions[i - 1]) return undefined;
-  }
-  return positions;
+  return pos;
 }
 
-/** Replay and live delivery both operate only on the private output list. */
 export function deliver(
   messages: AgentMessage[],
   event: DcpNudgeEventV1,
@@ -146,39 +139,42 @@ export function deliver(
 ) {
   const anchor = messages[index];
   if (!isStandardAgentMessage(anchor)) return;
-  if (event.deliveryStrategy === "tail-append")
+  if (event.deliveryStrategy === "tail-append") {
     messages[index] = withAppendedText(anchor, `\n\n${event.text}`);
-  else
+  } else {
     messages.push({
       role: "user",
       content: [{ type: "text", text: event.text }],
       timestamp: event.createdAt,
     });
+  }
 }
 
 type Item = ActiveMessage | { message: AgentMessage } | { block: HydratedDcpBlock };
 
-// Slot endpoints belong to the retained branch. Conversation injected between
-// those endpoints folds too, but system updates must pass through in order.
-function fold(input: AgentMessage[], history: DcpRuntimeState, positions: number[]) {
+export function project(
+  input: AgentMessage[],
+  history: DcpRuntimeState,
+  policy: Policy,
+): Projection {
+  const pos = history.kernel && alignBranchMessages(input, history.orderedMessages);
+  const plan =
+    pos &&
+    history.kernel?.project(
+      pos,
+      input.map((m) => m.role === "system"),
+    );
+  if (!plan) return { messages: input };
+
   const items: Item[] = [];
   const active: ActiveMessage[] = [];
-  let next = 0;
-  let through = -1;
-  for (const [index, raw] of input.entries()) {
-    if (index <= through && raw.role !== "system") continue;
-    const node = history.timelineSlots[next];
-    if (!node || positions[node.start] !== index || !isStandardAgentMessage(raw)) {
-      items.push({ message: structuredClone(raw) });
-      continue;
-    }
-    next++;
-    if (node.kind === "block") {
-      items.push({ block: node });
-      through = positions[node.end - 1];
-    } else {
-      const copy = structuredClone(raw);
-      const item = {
+  for (const [i, node] of plan.entries()) {
+    if (node === "hide") continue;
+    if (node === "pass") items.push({ message: structuredClone(input[i]) });
+    else if (node.kind === "block") items.push({ block: node });
+    else {
+      const copy = structuredClone(input[i]) as StandardAgentMessage;
+      const item: ActiveMessage = {
         node,
         message: copy.role === "assistant" ? stripAssistantMessageEcho(copy) : copy,
       };
@@ -186,39 +182,29 @@ function fold(input: AgentMessage[], history: DcpRuntimeState, positions: number
       active.push(item);
     }
   }
-  return { items, active };
-}
-
-/** Only persisted active messages may receive a marker or anchor a reminder. */
-export function project(
-  input: AgentMessage[],
-  history: DcpRuntimeState,
-  policy: Policy,
-): Projection {
-  const positions = history.contiguous && alignBranchMessages(input, history.orderedMessages);
-  if (!positions) return { messages: input };
-  const { items, active } = fold(input, history, positions);
   prune(active, policy.pruning);
+
   const visibleBlocks = policy.inline ? new Map<string, VisibleContextBlock>() : undefined;
   const messages: AgentMessage[] = [];
   let headers: string[] = [];
-  let timestamp = 0;
-  function flush() {
+  let headerTs = 0;
+  const flush = () => {
     if (headers.length)
-      messages.push({ role: "user", content: headers.join("\n\n---\n\n"), timestamp });
+      messages.push({ role: "user", content: headers.join("\n\n---\n\n"), timestamp: headerTs });
     headers = [];
-  }
+  };
+
   for (const item of items) {
     if ("block" in item) {
-      const { block } = item;
-      visibleBlocks?.set(block.alias, {
+      const b = item.block;
+      visibleBlocks?.set(b.alias, {
         kind: "block",
-        id: block.blockId,
-        text: block.summary,
-        proseText: block.summary,
+        id: b.blockId,
+        text: b.summary,
+        proseText: b.summary,
       });
-      if (!headers.length) timestamp = block.createdAt;
-      headers.push(buildBlockPlaceholderText(block));
+      if (!headers.length) headerTs = b.createdAt;
+      headers.push(buildBlockPlaceholderText(b));
       continue;
     }
     if (!("node" in item)) {
@@ -228,16 +214,22 @@ export function project(
     }
     const { node } = item;
     let { message } = item;
-    // Read the pruned body before combining user headers, markers or replayed reminders.
-    captureVisibleMessage(visibleBlocks, node, message);
+    const body = visibleBlocks ? messageText(message) : undefined;
+    if (body)
+      visibleBlocks!.set(node.alias, {
+        kind: "message",
+        id: node.entryId,
+        editId: node.editId,
+        ...body,
+      });
     if (headers.length && message.role === "user") {
       message = withPrependedText(message, headers.join("\n\n---\n\n"));
       headers = [];
     } else flush();
     const index = messages.length;
     messages.push(withAppendedText(message, `\n@${node.alias}@`));
-    for (const event of history.nudgesByAfterEntryId.get(node.entryId) ?? [])
-      deliver(messages, event, index);
+    for (const ev of history.nudgesByAfterEntryId.get(node.entryId) ?? [])
+      deliver(messages, ev, index);
   }
   flush();
   const tail = items.at(-1);

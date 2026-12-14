@@ -1,5 +1,54 @@
 # Changelog
 
+## 2.0.0
+
+### Added
+
+- **Dafny-verified fold kernel** (`kernel/Core.dfy`, `kernel/Kernel.dfy`, `kernel/Proofs.dfy`,
+  `kernel/Demo.dfy`, `docs/SPEC.md`, `docs/CONTRACTS.md`). Core invariants for range authorization,
+  tool-pair atomicity, monotonic
+  revisions, contiguous partition ownership, projection alignment, recall slicing, inline-scope
+  identity checks, passive pruning eligibility, and at-most-once nudge delivery are formally
+  verified with Dafny 4.11.0 (`dafny audit` 0 findings, 99 verified proof obligations).
+- **Pre-built deterministic kernel artifact (`build/core.cjs`)** committed to the repository and
+  included in the published npm package with normalized LF line endings, so end users install
+  `pi-dcp` with zero build step and without installing Dafny. CI enforces
+  `git diff --exit-code build/core.cjs` against `.dfy` sources.
+- **Refinement, black-box contract, and Pi host smoke suites**:
+  - `test/refinement.test.ts`: finite-model refinement over legal compression sequences,
+    `context_edit` omissions, and interleaved tool exchanges against an explicit leaf-set oracle.
+  - `test/contracts.test.ts`: black-box product contracts for durable fold/reload, stale-version
+    rejection, branch switching & compaction, inline reference failure/timeout/abort isolation,
+    nudge delivery/retry, config trust gating, passive pruning, recall overflow, and `/dcp`.
+  - `scripts/host.mjs` (`npm run host`): real Pi 1.7 extension loader smoke test.
+- `npm run check:js` for TypeScript-only iteration without Dafny, alongside full `npm run check`
+  (Dafny format/audit/verify/demo/build + Prettier + TypeScript + Vitest + host smoke + size).
+
+### Changed
+
+- **Architectural consolidation around the verified kernel.** Reduced the TypeScript adapter from
+  22 modules to 14 flat modules (2,791 physical lines in `src/` plus 227 lines of Dafny kernel =
+  3,018 handwritten runtime lines), keeping Pi hook wiring and I/O at the boundary while delegating
+  all stateful partition, projection, and delivery decisions to `src/kernel.ts` / `build/core.cjs`.
+- Updated TypeScript library target to `ES2024` (`target: ESNext`, requires Node 22+, matching CI).
+
+### Breaking
+
+- **Minimal package root export.** `src/index.ts` now exports only the default `piDcpExtension`
+  instead of re-exporting internal submodules. Consumers importing internal helpers should treat
+  them as private implementation details.
+- **Legacy `contextLimits.nudgeForce` dropped from resolved policy.** Existing `pi-dcp.json` files
+  containing `nudgeForce` continue to load without error, as the field was already a no-op.
+- **Runtime dependency added:** `bignumber.js` (`9.3.1`) is now a direct dependency required by
+  Dafny's compiled JavaScript kernel (`build/core.cjs`).
+
+### Unchanged (backwards-compatible)
+
+- All persisted session records (`pi-dcp:block`, `pi-dcp:nudge`, `pi-dcp:user-origin`, schema v1),
+  `pi-dcp.json` user configuration schema, `compress` tool parameters and responses, `/dcp`
+  read-only browser, passive pruning rules, and `session_search` recall enrichment remain fully
+  compatible with existing sessions.
+
 ## 1.1.0
 
 ### Added

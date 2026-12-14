@@ -11,8 +11,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import piDcpExtension from "../src/index.ts";
-import { DCP_SYSTEM_PROMPT } from "../src/prompts.ts";
-import { stripAssistantMessageEcho } from "../src/strip.ts";
+import { DCP_SYSTEM_PROMPT } from "../src/config.ts";
+import { stripAssistantMessageEcho } from "../src/messages.ts";
 import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE, type DcpNudgeEventV1 } from "../src/protocol.ts";
 import { assistantMsg, msg, textOf, toolResultMsg, userMsg } from "./helpers.ts";

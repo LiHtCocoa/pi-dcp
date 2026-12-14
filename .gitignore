@@ -1,6 +1,9 @@
 node_modules/
 coverage/
 .vitest/
+.tools/
+build/core.js
+build/core-js.dtr
 *.log
 *.tsbuildinfo
 .DS_Store

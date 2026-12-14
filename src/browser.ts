@@ -13,8 +13,7 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
-import { ranges } from "./ranges.ts";
-import { renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./display.ts";
+import { ranges, renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./ranges.ts";
 import { buildBlockPlaceholderText } from "./projection.ts";
 import type { DcpRuntimeState, HydratedDcpBlock } from "./history.ts";
 
@@ -235,10 +234,8 @@ export class DcpBrowser implements Component {
         ? this.renderDetail(topic, innerWidth, innerHeight, style)
         : this.renderIndex(innerWidth, innerHeight, style);
 
-    // Always leave room for the footer in small viewports; never overrun the TUI width.
-    const bodyRows = Math.max(0, innerHeight - 1);
-    const body = lines.slice(0, bodyRows);
-    while (body.length < bodyRows) body.push("");
+    // Reserve the footer, but let short content shrink the centered overlay.
+    const body = lines.slice(0, Math.max(0, innerHeight - 1));
     body.push(style.dim(this.detail ? DETAIL_FOOTER : INDEX_FOOTER));
     const fit = (line: string) => {
       const text = truncateToWidth(line, innerWidth, "");
@@ -288,9 +285,14 @@ export class DcpBrowser implements Component {
       .split("\n")
       .flatMap((line) => wrapTextWithAnsi(line, innerWidth));
     const headerPane = this.panes.header;
-    headerPane.rows = this.expanded
-      ? Math.min(idLines.length, Math.max(0, Math.floor((innerHeight - 5) / 2)))
-      : 0;
+    // Share space with the topic list, giving spare rows to ID Space when the list is short.
+    const topicRows = Math.max(1, this.snapshot.topics.length);
+    const headerBudget = Math.max(
+      0,
+      Math.floor((innerHeight - 5) / 2),
+      innerHeight - 4 - topicRows,
+    );
+    headerPane.rows = this.expanded ? Math.min(idLines.length, headerBudget) : 0;
     const headerStyle = this.focus === "header" ? accent : dim;
     const [label, ...visible] = slicePane(headerPane, idLines, (range, scrollable) =>
       headerStyle(header + (scrollable ? range : "")),

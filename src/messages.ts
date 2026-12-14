@@ -1,115 +1,124 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-/**
- * The three message roles DCP understands.
- * Other AgentMessage variants (system, bashExecution, custom) never enter the
- * runtime state, which only tracks standard role messages from the branch.
- */
+
 export type StandardAgentMessage = Extract<
   AgentMessage,
   { role: "user" | "assistant" | "toolResult" }
 >;
-
 export type MessageContentBlock = Exclude<StandardAgentMessage["content"], string>[number];
+
+export const CHARS_PER_TOKEN_ESTIMATE = 4;
+export const estimateTokensFromChars = (chars: number): number =>
+  Number.isFinite(chars) && chars > 0 ? Math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE) : 0;
+
+export const formatTokenCount = (tokens: number): string => {
+  const n = Math.max(0, Math.round(tokens));
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
+};
 
 export function isStandardAgentMessage(
   message: AgentMessage | null | undefined,
 ): message is StandardAgentMessage {
-  if (!message || typeof message !== "object") return false;
-  const role = (message as { role?: unknown }).role;
-  return role === "user" || role === "assistant" || role === "toolResult";
+  const r = (message as { role?: unknown } | null | undefined)?.role;
+  return r === "user" || r === "assistant" || r === "toolResult";
 }
 
 export function computeMessageTextLength(message: AgentMessage): number {
   if (!isStandardAgentMessage(message)) return 0;
-  const content = message.content;
-  if (typeof content === "string") return content.length;
-  if (!Array.isArray(content)) return 0;
-
+  if (typeof message.content === "string") return message.content.length;
+  if (!Array.isArray(message.content)) return 0;
   let total = 0;
-  for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    if (block.type === "text" && typeof block.text === "string") {
-      total += block.text.length;
-    } else if (block.type === "thinking" && typeof block.thinking === "string") {
-      total += block.thinking.length;
-    } else if (block.type === "toolCall") {
-      total += typeof block.name === "string" ? block.name.length : 0;
+  for (const b of message.content) {
+    if (!b || typeof b !== "object") continue;
+    if (b.type === "text" && typeof b.text === "string") total += b.text.length;
+    else if (b.type === "thinking" && typeof b.thinking === "string") total += b.thinking.length;
+    else if (b.type === "toolCall") {
+      total += typeof b.name === "string" ? b.name.length : 0;
       try {
-        total += JSON.stringify(block.arguments ?? {}).length;
-      } catch {
-        // ignore
-      }
+        total += JSON.stringify(b.arguments ?? {}).length;
+      } catch {}
     }
   }
   return total;
 }
 
-export function toolCalls(message: StandardAgentMessage) {
-  if (message.role !== "assistant" || !Array.isArray(message.content)) return [];
-  return message.content.filter((part) => part?.type === "toolCall");
-}
+export const toolCalls = (m: StandardAgentMessage) =>
+  m.role === "assistant" && Array.isArray(m.content)
+    ? m.content.filter((b) => b?.type === "toolCall")
+    : [];
 
-/**
- * Replaces a message's content while preserving every other field.
- * SAFETY: the three standard roles share the `role`/`content`/`timestamp` shape;
- * widening the union to `{...msg, content}` keeps one of them and only swaps content.
- */
-export function withContent(
-  message: StandardAgentMessage,
-  content: string | MessageContentBlock[],
-): StandardAgentMessage {
-  return { ...message, content } as StandardAgentMessage;
-}
-
-/**
- * Recursively canonicalizes JSON values by sorting object keys deterministically.
- */
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`);
-  return `{${entries.join(",")}}`;
-}
-
-/**
- * Appends `suffix` to the trailing text block, adding one when the content has no text.
- * Returns a copy: blocks other than the edited one stay shared with `message`.
- */
-export function withAppendedText(
-  message: StandardAgentMessage,
-  suffix: string,
-): StandardAgentMessage {
-  const content = message.content;
-  if (typeof content === "string") {
-    return withContent(message, `${content}${suffix}`);
-  }
-  const blocks = Array.isArray(content) ? [...content] : [];
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const block = blocks[i];
-    if (block?.type === "text" && typeof block.text === "string") {
-      blocks[i] = { ...block, text: `${block.text}${suffix}` };
-      return withContent(message, blocks);
+export function messageText({ content }: StandardAgentMessage) {
+  if (typeof content === "string") return { text: content, proseText: content };
+  const [parts, prose]: [string[], string[]] = [[], []];
+  for (const b of content) {
+    if (b.type === "text") {
+      parts.push(b.text);
+      prose.push(b.text);
+    } else if (b.type === "toolCall") {
+      try {
+        parts.push(`[toolCall:${b.name}] ${JSON.stringify(b.arguments ?? {})}`);
+      } catch {}
     }
   }
-  blocks.push({ type: "text", text: suffix.trimStart() });
-  return withContent(message, blocks);
+  if (parts.length) {
+    return { text: parts.join("\n"), proseText: prose.length ? prose.join("\n") : undefined };
+  }
 }
 
-/** Prepends `prefix` as its own leading text block, above the message's original content. */
-export function withPrependedText(
+export const withContent = (
   message: StandardAgentMessage,
-  prefix: string,
-): StandardAgentMessage {
-  const content = message.content;
-  if (typeof content === "string") {
-    return withContent(message, `${prefix}\n\n---\n\n${content}`);
+  content: string | MessageContentBlock[],
+): StandardAgentMessage => ({ ...message, content }) as StandardAgentMessage;
+
+export function canonicalJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  const o = v as Record<string, unknown>;
+  return `{${Object.keys(o)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`)
+    .join(",")}}`;
+}
+
+export function withAppendedText(m: StandardAgentMessage, suffix: string): StandardAgentMessage {
+  if (typeof m.content === "string") return withContent(m, m.content + suffix);
+  const blocks = [...m.content];
+  const i = blocks.findLastIndex((b) => b.type === "text");
+  const last = blocks[i];
+  if (last?.type === "text") blocks[i] = { ...last, text: last.text + suffix };
+  else blocks.push({ type: "text", text: suffix.trimStart() });
+  return withContent(m, blocks);
+}
+
+export const withPrependedText = (m: StandardAgentMessage, prefix: string): StandardAgentMessage =>
+  typeof m.content === "string"
+    ? withContent(m, `${prefix}\n\n---\n\n${m.content}`)
+    : Array.isArray(m.content)
+      ? withContent(m, [{ type: "text", text: `${prefix}\n\n---\n\n` }, ...m.content])
+      : withContent(m, prefix);
+
+// Ordered passes: removing a tag can expose a later looser match.
+const ECHO_PATTERNS = [
+  /^[^\S\n\r]*@m\d+(?::\d*)?@?[^\S\n\r]*$/gm,
+  /<dcp-system-reminder(?:\s[^>]*)?>[\s\S]*?<\/dcp-system-reminder>/gi,
+  /<dcp-system-reminder(?:\s[^>]*)?>[\s\S]*?<\/dcp-system-reminder?/gi,
+  /<\/?dcp-system-reminder(?:\s[^>]*)?>/gi,
+  /<\/?dcp-system-reminder(?:[^\S\n][^>\n]*)?$/gim,
+];
+
+export const stripDcpEchoFromString = (text: string): string =>
+  ECHO_PATTERNS.reduce((s, re) => s.replace(re, ""), text);
+
+export function stripAssistantMessageEcho<T extends AgentMessage>(m: T): T {
+  if (!m || typeof m !== "object" || m.role !== "assistant") return m;
+  if (typeof m.content === "string") {
+    const cleaned = stripDcpEchoFromString(m.content);
+    return cleaned === m.content ? m : ({ ...m, content: cleaned } as T);
   }
-  if (!Array.isArray(content)) return withContent(message, prefix);
-  return withContent(message, [{ type: "text", text: `${prefix}\n\n---\n\n` }, ...content]);
+  if (!Array.isArray(m.content)) return m;
+  const next = m.content.map((b) => {
+    if (b?.type !== "text" || typeof b.text !== "string") return b;
+    const cleaned = stripDcpEchoFromString(b.text);
+    return cleaned === b.text ? b : { ...b, text: cleaned };
+  });
+  return next.every((b, i) => b === m.content[i]) ? m : ({ ...m, content: next } as T);
 }
