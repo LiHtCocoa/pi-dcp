@@ -1,7 +1,8 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { BASE_PROTECTED_TOOLS, type Policy } from "./config.ts";
+import { BASE_PROTECTED_TOOLS, type LocatorMode, type Policy } from "./config.ts";
 import type { BranchMessageNode, DcpRuntimeState, HydratedDcpBlock } from "./history.ts";
 import { prunable } from "./kernel.ts";
+import { getStrategy } from "./locators/registry.ts";
 import {
   canonicalJson,
   isStandardAgentMessage,
@@ -32,8 +33,18 @@ export interface Projection {
   anchor?: BranchMessageNode;
 }
 
-export const buildBlockPlaceholderText = (b: HydratedDcpBlock): string =>
-  `[DCP Block #${b.alias} | depth:${b.depth} | priority:${b.priority} | covers ${b.coveredMessageCount} msgs | ${b.title}]\n${b.summary}`;
+export const buildBlockPlaceholderText = (
+  b: HydratedDcpBlock,
+  locatorMode: LocatorMode = "seq",
+): string =>
+  getStrategy(locatorMode).blockPlaceholder({
+    alias: b.alias,
+    depth: b.depth,
+    priority: b.priority,
+    coveredMessageCount: b.coveredMessageCount,
+    title: b.title,
+    summary: b.summary,
+  });
 
 export function prune(items: ActiveMessage[], config: Policy["pruning"]): void {
   if (!config.enabled) return;
@@ -166,6 +177,9 @@ export function project(
     );
   if (!plan) return { messages: input };
 
+  const mode: LocatorMode = policy.locatorMode ?? "seq";
+  const strategy = getStrategy(mode);
+
   const items: Item[] = [];
   const active: ActiveMessage[] = [];
   for (const [i, node] of plan.entries()) {
@@ -176,7 +190,7 @@ export function project(
       const copy = structuredClone(input[i]) as StandardAgentMessage;
       const item: ActiveMessage = {
         node,
-        message: copy.role === "assistant" ? stripAssistantMessageEcho(copy) : copy,
+        message: copy.role === "assistant" ? stripAssistantMessageEcho(copy, mode) : copy,
       };
       items.push(item);
       active.push(item);
@@ -184,7 +198,8 @@ export function project(
   }
   prune(active, policy.pruning);
 
-  const visibleBlocks = policy.inline ? new Map<string, VisibleContextBlock>() : undefined;
+  const visibleBlocks =
+    policy.inline || !strategy.injectsMarkers ? new Map<string, VisibleContextBlock>() : undefined;
   const messages: AgentMessage[] = [];
   let headers: string[] = [];
   let headerTs = 0;
@@ -197,14 +212,15 @@ export function project(
   for (const item of items) {
     if ("block" in item) {
       const b = item.block;
-      visibleBlocks?.set(b.alias, {
+      const vis: VisibleContextBlock = {
         kind: "block",
         id: b.blockId,
         text: b.summary,
         proseText: b.summary,
-      });
+      };
+      visibleBlocks?.set(b.alias, vis);
       if (!headers.length) headerTs = b.createdAt;
-      headers.push(buildBlockPlaceholderText(b));
+      headers.push(buildBlockPlaceholderText(b, mode));
       continue;
     }
     if (!("node" in item)) {
@@ -215,19 +231,37 @@ export function project(
     const { node } = item;
     let { message } = item;
     const body = visibleBlocks ? messageText(message) : undefined;
-    if (body)
-      visibleBlocks!.set(node.alias, {
-        kind: "message",
-        id: node.entryId,
-        editId: node.editId,
-        ...body,
-      });
+    if (body) {
+      if (strategy.usesProseOnly) {
+        if (body.proseText !== undefined) {
+          visibleBlocks!.set(node.alias, {
+            kind: "message",
+            id: node.entryId,
+            editId: node.editId,
+            text: body.proseText,
+            proseText: body.proseText,
+          });
+        }
+      } else {
+        const vis: VisibleContextBlock = {
+          kind: "message",
+          id: node.entryId,
+          editId: node.editId,
+          ...body,
+        };
+        visibleBlocks!.set(node.alias, vis);
+      }
+    }
     if (headers.length && message.role === "user") {
       message = withPrependedText(message, headers.join("\n\n---\n\n"));
       headers = [];
     } else flush();
     const index = messages.length;
-    messages.push(withAppendedText(message, `\n@${node.alias}@`));
+    messages.push(
+      strategy.injectsMarkers
+        ? (strategy.tagMessage(message, node.alias) as StandardAgentMessage)
+        : message,
+    );
     for (const ev of history.nudgesByAfterEntryId.get(node.entryId) ?? [])
       deliver(messages, ev, index);
   }

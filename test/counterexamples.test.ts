@@ -16,6 +16,11 @@ import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE } from "../src/protocol.ts";
 import { DcpSession, type DcpSessionOptions } from "../src/session.ts";
 import { assistantMsg, msg, toolResultMsg, userMsg } from "./helpers.ts";
 
+const SEQ_CONFIG: PiDcpConfig = {
+  ...DEFAULT_PI_DCP_CONFIG,
+  locator: { mode: "seq" },
+};
+
 function makeRuntime(
   opts: {
     config?: PiDcpConfig;
@@ -24,7 +29,7 @@ function makeRuntime(
   } = {},
 ) {
   const sm = SessionManager.inMemory();
-  const cfg: PiDcpConfig = opts.config ?? DEFAULT_PI_DCP_CONFIG;
+  const cfg: PiDcpConfig = opts.config ?? SEQ_CONFIG;
   let usage = opts.usage ?? { tokens: 120_000, contextWindow: 200_000 };
   const pi = {
     appendEntry: (customType: string, data: unknown) => sm.appendCustomEntry(customType, data),
@@ -91,7 +96,7 @@ function expectAccepted(
 describe("good-compression counterexamples: production compress tool must reject", () => {
   it("rejects degenerate empty or whitespace-only title and summary (anti-erasure)", async () => {
     const { sm, session, ctx, blockCount } = makeRuntime({
-      config: { ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true } },
+      config: { ...SEQ_CONFIG, inlineReferences: { enabled: true } },
     });
     sm.appendMessage(userMsg("Task card: edit tools/pack.ts; dry-run only; forbid release.", 1));
     sm.appendMessage(assistantMsg("Ran 18 tests on tools/pack.ts, 18 passed.", 2));
@@ -283,9 +288,9 @@ describe("good-compression counterexamples: production compress tool must reject
 
 describe("economic-reminder counterexamples: production DcpSession must gate", () => {
   const economicConfig: PiDcpConfig = {
-    ...DEFAULT_PI_DCP_CONFIG,
+    ...SEQ_CONFIG,
     contextLimits: {
-      ...DEFAULT_PI_DCP_CONFIG.contextLimits,
+      ...SEQ_CONFIG.contextLimits,
       reminderTiming: "economic",
     },
   };

@@ -26,7 +26,12 @@ import {
 } from "../src/protocol.ts";
 import { msg, textOf, toolResultMsg, userMsg } from "./helpers.ts";
 
-function makeHarness(config: PiDcpConfig = DEFAULT_PI_DCP_CONFIG) {
+const SEQ_CONFIG: PiDcpConfig = {
+  ...DEFAULT_PI_DCP_CONFIG,
+  locator: { mode: "seq" },
+};
+
+function makeHarness(config: PiDcpConfig = SEQ_CONFIG) {
   const sm = SessionManager.inMemory();
   let failNextAppend = false;
   const pi = {
@@ -97,15 +102,11 @@ describe("compression, reload, boundaries, and projection", () => {
     if (!("alias" in res.details)) throw new Error("expected success details");
     expect(res.details.alias).toBe("b1");
 
-    const reloaded = new DcpSession(pi, DEFAULT_PI_DCP_CONFIG);
+    const reloaded = new DcpSession(pi, SEQ_CONFIG);
     const state = reloaded.history(ctx);
     expect(state.timelineSlots.map((s) => s.alias)).toEqual(["b1", "m3", "m4"]);
 
-    const projected = project(
-      sm.buildSessionContext().messages,
-      state,
-      resolvePolicy(DEFAULT_PI_DCP_CONFIG),
-    );
+    const projected = project(sm.buildSessionContext().messages, state, resolvePolicy(SEQ_CONFIG));
     const joined = projected.messages.map(textOf).join("\n");
     expect(joined).toContain("[DCP Block #b1");
     expect(joined).toContain("Summarized alpha and beta cleanly.");
@@ -245,7 +246,7 @@ describe("compression, reload, boundaries, and projection", () => {
 describe("inline references", () => {
   it("expands ![[mN]], ![[mN.text]], ![[match(...)]], ![[self]] and keeps fenced code literal", async () => {
     const cfg: PiDcpConfig = {
-      ...DEFAULT_PI_DCP_CONFIG,
+      ...SEQ_CONFIG,
       inlineReferences: { enabled: true },
     };
     const { sm, session, ctx } = makeHarness(cfg);
@@ -319,7 +320,7 @@ describe("inline references", () => {
     });
     expect(r1.details.ok).toBe(false);
 
-    const enabled = makeHarness({ ...DEFAULT_PI_DCP_CONFIG, inlineReferences: { enabled: true } });
+    const enabled = makeHarness({ ...SEQ_CONFIG, inlineReferences: { enabled: true } });
     enabled.sm.appendMessage(userMsg("hello", 1));
     enabled.sm.appendMessage(
       msg({

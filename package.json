@@ -36,6 +36,7 @@
     "GLOSSARY.md",
     "docs/SPEC.md",
     "docs/CONTRACTS.md",
+    "docs/locator-evaluation.md",
     "docs/adr",
     "docs/economics",
     "README.md",

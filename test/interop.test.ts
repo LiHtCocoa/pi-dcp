@@ -312,7 +312,7 @@ async function loadSessionSearchExtension(): Promise<(pi: ExtensionAPI) => void>
 }
 
 describe("end-to-end integration: pi-dcp standalone", () => {
-  it("registers only `compress` and serves ID markers without any helper extension", async () => {
+  it("registers only `compress` and uses zero-injection line-prefix by default without any helper extension", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-standalone-"));
     try {
       const runtime = new MockPiRuntime(tmpDir);
@@ -329,7 +329,8 @@ describe("end-to-end integration: pi-dcp standalone", () => {
 
       const projected = await runtime.runContextHook();
       expect(projected.length).toBe(1);
-      expect(JSON.stringify(projected[0])).toContain("@m1@");
+      expect(JSON.stringify(projected[0])).not.toContain("@m1@");
+      expect(JSON.stringify(projected[0])).toContain("Investigate TokenRefreshTimeout");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -345,7 +346,7 @@ describe("inline references: real compress integration", () => {
         fs.mkdirSync(path.join(dir, ".pi"));
         fs.writeFileSync(
           path.join(dir, ".pi", "pi-dcp.json"),
-          JSON.stringify({ inlineReferences: { enabled: true } }),
+          JSON.stringify({ locator: { mode: "seq" }, inlineReferences: { enabled: true } }),
         );
         const runtime = new MockPiRuntime(dir);
         piDcpExtension(runtime.api);
@@ -382,7 +383,7 @@ describe("inline references: real compress integration", () => {
       fs.mkdirSync(path.join(dir, ".pi"));
       fs.writeFileSync(
         path.join(dir, ".pi", "pi-dcp.json"),
-        JSON.stringify({ inlineReferences: { enabled: true } }),
+        JSON.stringify({ locator: { mode: "seq" }, inlineReferences: { enabled: true } }),
       );
       const runtime = new MockPiRuntime(dir);
       piDcpExtension(runtime.api);
@@ -453,7 +454,7 @@ describe("inline references: real compress integration", () => {
       await runtime.navigateTree(fork.id);
       fs.writeFileSync(
         path.join(dir, ".pi", "pi-dcp.json"),
-        JSON.stringify({ inlineReferences: { enabled: false } }),
+        JSON.stringify({ locator: { mode: "seq" }, inlineReferences: { enabled: false } }),
       );
       await runtime.emitSessionStart();
       await runtime.runContextHook();
@@ -477,7 +478,7 @@ describe("inline references: real compress integration", () => {
       fs.mkdirSync(path.join(dir, ".pi"));
       fs.writeFileSync(
         path.join(dir, ".pi", "pi-dcp.json"),
-        JSON.stringify({ inlineReferences: { enabled: true } }),
+        JSON.stringify({ locator: { mode: "seq" }, inlineReferences: { enabled: true } }),
       );
       const runtime = new MockPiRuntime(dir);
       piDcpExtension(runtime.api);
@@ -702,7 +703,7 @@ describe("inline references: real compress integration", () => {
       await runtime.navigateTree(checkpoint.id);
       fs.writeFileSync(
         path.join(dir, ".pi", "pi-dcp.json"),
-        JSON.stringify({ inlineReferences: { enabled: false } }),
+        JSON.stringify({ locator: { mode: "seq" }, inlineReferences: { enabled: false } }),
       );
       await runtime.emitSessionStart();
       await runtime.runContextHook();
@@ -745,6 +746,11 @@ describe.skipIf(!hasSibling)("end-to-end integration: pi-session-search + pi-dcp
   it("supports full lifecycle: 2x compress -> recursive merge -> hallucinated ID recovery -> /undo & /tree -> synchronous recall enrichment", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-int-full-"));
     try {
+      fs.mkdirSync(path.join(tmpDir, ".pi"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, ".pi", "pi-dcp.json"),
+        JSON.stringify({ locator: { mode: "seq" } }),
+      );
       const runtime = new MockPiRuntime(tmpDir);
       const piSessionSearchExtension = await loadSessionSearchExtension();
       piSessionSearchExtension(runtime.api);
@@ -890,6 +896,7 @@ describe("standalone: compression UX", () => {
       fs.writeFileSync(
         path.join(tmpDir, ".pi", "pi-dcp.json"),
         JSON.stringify({
+          locator: { mode: "seq" },
           inlineReferences: { enabled: true },
           contextLimits: {
             minContextLimit: 50_000,

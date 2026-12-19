@@ -8,6 +8,8 @@
 
 *[English](README.md) · 中文*
 
+*定位方案与真实 Pi 评测摘要：[docs/locator-evaluation.md](docs/locator-evaluation.md)。*
+
 ## 为什么需要它
 
 Pi 内置的压缩会把会话前缀整体摘要化，这种损失有特定形状：所有细节都变成同等二手的信息，
@@ -29,15 +31,16 @@ m21..m48  ──compress──▶  #b2  "修复与验证"
 | 部件 | 作用 |
 | --- | --- |
 | 形式化验证内核 | Dafny 4.11.0 证明的折叠/投影/投递核心（`kernel/*.dfy`），预编译为随包提交的 `build/core.cjs` |
-| `compress` 工具 | 把一段连续的消息（`@mN@`）和/或顶层块（`#bK`）折叠成一个块 |
-| ID 空间 | `@mN@` 为分支内消息号，`#bK` 为顶层块号，均按分支单调分配 |
+| 统一行为与知识面（`src/surface.ts`） | 将 `(locator.mode, inlineReferences)` 一次编译为穷尽代数类型 `AddressingBehavior × ReferenceBehavior`，原子化派生工具 schema、系统提示、压力提醒、`/dcp` 页首与运行时语义 |
+| `compress` 工具 | 把一段连续的消息和/或顶层块折叠成一个摘要块；默认采用无注入 `line-prefix`（`start`/`end`），并 100% 兼容旧 `seq`（`startId`/`endId`） |
+| 空间拓扑（`src/ranges.ts`） | 定位器无关的 `SpaceTopology`，以 O(blocks+runs) 渲染 `Visible Timeline`（无注入）或 `ID Space`（`seq`）决策快照 |
 | 持久化 | 分支局部 custom entry：`pi-dcp:block`、`pi-dcp:nudge` 与 `pi-dcp:user-origin`（schema v1） |
-| 投影 | `context_with_system`：折叠已覆盖消息、注入块头、给活跃消息打 `@mN@` 并重放锚定提醒 |
+| 投影 | `context_with_system`：折叠已覆盖消息、展示摘要块；无注入模式下活跃消息零标记注入，`seq` 模式下追加 `@mN@`，并重放锚定提醒 |
 | 被动裁剪 | 可选、无状态、偏激进：工具结果去重、写覆盖、旧错误参数清理 |
-| 召回 | `tool_result` 钩子：`session_search` 命中折叠块时展开原文 |
+| 召回 | `tool_result` 钩子：`session_search` 命中折叠块时按当前定位模式展开原文 |
 | 上下文上限 | 可选：用量越过 `minContextLimit` 后锚定注入 `<dcp-system-reminder>` 提醒，达 `maxContextLimit` 升级为紧急提醒 |
-| 系统提示 | `before_agent_start` 在 `compress` 启用时注入 DCP 提示段（防回显约定 + 何时该压缩） |
-| 回显剥离 | `message_end` 剔除 assistant 输出里回显的 `@mN@` 标记行与提醒标签 |
+| 系统提示 | `before_agent_start` 在 `compress` 启用时注入与当前配置严格一致的 DCP 提示段 |
+| 回显剥离 | `message_end` 剔除 assistant 输出里回显的提醒标签（以及注入模式下的 `@mN@` 标记） |
 
 块是分支绑定的 custom entry，所以 `/undo`、`/tree`、fork 天然正确：回退到压缩之前，
 这些块就不在该分支上了。
@@ -61,47 +64,86 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 
 ## `compress` 工具
 
+默认配置（`locator.mode: "line-prefix"`）采用**无注入行前缀定位**：不再往对话消息里注入 `@mN@` 或 `#bK` 标记。模型只需复制起止消息任意可见行的唯一前缀（或已折叠块的标题），可选附带 `user:` / `assistant:` / `tool:` / `block:` 角色前缀消歧（若原文本身以如 `"user: ..."` 开头，角色限定未命中时自动回退到全角色字面匹配）。
+
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `startId` | string，必填 | — | 范围起点：消息标记（`m5`、`@m5@`）或顶层块锚点（`b1`） |
-| `endId` | string，必填 | — | 范围终点（含），语法同上，需在 `startId` 之后 |
+| `start` | string，必填（无注入模式） | — | 起始消息可见行唯一前缀（或块标题）；可选 `user:`/`assistant:`/`tool:`/`block:` 前缀 |
+| `end` | string，必填（无注入模式） | — | 结束消息可见行唯一前缀（或块标题，含该条） |
+| `startOccurrence` / `endOccurrence` | `"earliest"` \| `"latest"` \| number | — | 前缀在多轮重复出现时的可选消歧参数 |
+| `startId` / `endId` | string，必填（兼容 `seq`） | — | 当 `locator.mode` 为 `"seq"` 时的注入 ID 边界（`m5`、`@m5@`、`b1`） |
 | `title` | string，必填 | — | 该子任务的简短语义标题（超过 80 字符截断） |
 | `summary` | string，必填 | — | 自包含摘要：关键决策、精确路径、符号名、已验证事实、未决约束 |
+| `excerpts` | array，可选（`mode: "structured"`） | — | 结构化逐字摘录（`{ ref, lineContains?, pattern?, flags? }`），单条消息/块内作用域正则 |
 | `priority` | number，1–5 | `3` | 1 = 关键架构决策，5 = 低价值探索 |
 | `obligations` | record<string, string>，可选 | — | 本块需保留的硬性键值约束/事实；写入前由形式化验证内核校验其与 `summary` 一致 |
 | `resolvedObligations` | string[]，可选 | — | 重折子块时明确已解除的既有 obligation 键列表 |
 
-典型流程：
+典型流程（默认无注入 `line-prefix`）：
 
 ```text
 1. …… 完成一个自包含的子任务 ……
-2. compress m3 m14 "auth 竞态根因" "<摘要>"
-   → [DCP] Compressed (m3..m14) -> new block #b1 ……
-3. 之后：compress b1 b2 "auth 模块里程碑" "<摘要>"
-   → new block #b3，depth 1
+2. compress start="排查 auth 竞态问题" end="14 个 auth 测试全部通过"
+            title="auth 竞态根因" summary="<摘要>"
+   → [DCP] Compressed range -> new summary block ("auth 竞态根因", depth: 0, ……)
+3. 之后：compress start="auth 竞态根因" end="修复与验证"
+            title="auth 模块里程碑" summary="<摘要>"
+   → new block ("auth 模块里程碑", depth: 1)
 ```
+
+旧方案 `seq`（`"locator": { "mode": "seq" }`）100% 保持兼容原有的 `@mN@` / `#bK` 与 `startId` / `endId` 工作流；项目配置在 `session_start` 覆写 `locator.mode` 或 `inlineReferences` 时会自动重新注册 `compress` 工具 schema。
+
+### 定位模式与统一行为/知识面
+
+工具行为与面向模型的知识声明不再散落各处，而是在 `src/surface.ts` 中由单一穷尽代数类型 `CompressBehavior = AddressingBehavior × ReferenceBehavior` 统一编译，原子化派生：
+
+- `compress` 工具参数 schema、描述与 `promptSnippet`
+- `before_agent_start` 注入的 DCP 系统提示段
+- `<dcp-system-reminder>` 提醒动作文案、`![[self]]` 提示与快照标题
+- `/dcp` 浏览器页首标签（`Visible Timeline` / `ID Space`）与块展示格式
+- 运行时区间校验、静默 toolCall 自动闭合与召回增强格式
+
+| 配置分支 | 寻址族 | 标记注入 | 工具端点参数 |
+| --- | --- | --- | --- |
+| `locator.mode: "line-prefix"` *（默认）* | `zero-injection` | 无（严格 0 标记泄漏） | `start`、`end`（支持可选 `role:` 前缀与字面回退） |
+| `locator.mode: "seq"` *（旧方案兼容）* | `injected-id` | `@mN@` / `#bK` | `startId`、`endId` |
 
 ### 调用非法时
 
-写入之前会由形式化验证内核同时校验 ID 范围与良好压缩不变量。空白 `title`、空白或内联展开后坍缩为空的 `summary`、非法 obligation 键值、遗漏或篡改必需 obligation（含被重折子块携带且未列入 `resolvedObligations` 的条目）、或 `summary` 未提及必需 obligation 事实的调用，均直接拒绝（`isError: true`）且不修改会话历史。范围非法、ID 指向被撕开的 tool call / tool result 配对、或范围会吞掉当前轮次时，
-工具返回的错误里包含：
+写入之前会由形式化验证内核同时校验范围与良好压缩不变量。空白 `title`、空白或展开后坍缩为空的 `summary`、非法 obligation 键值、遗漏或篡改必需 obligation（含被重折子块携带且未列入 `resolvedObligations` 的条目）、或 `summary` 未提及必需 obligation 事实的调用，均直接拒绝（`isError: true`）且不修改会话历史。若仅终点切开了 tool batch，`compress` 会自动向后闭合到匹配的 toolResult（`details.autoExpandedEnd`）；在无注入模式下，若 `start` 落在某个 `toolResult` 上且其前驱 assistant 回合只有静默 `toolCall`/thinking（无可见正文可锚定），`compress` 会自动将起点闭合到该静默 assistant 回合，同时对可见正文拆分或并行工具半批拆分仍严格 fail-closed。
 
-* **Valid ID Space (SSOT)** —— 当前分支上真实存在的内容快照；
-* **开箱可用的合法预设** —— 保证能通过校验的范围，重试只需照抄。
+范围非法或无法安全闭合时，错误返回包含：
 
-容错解析让 `@m0012@`、`#b01`、`m12:3`、` M5 ` 都归一化成同一个 ID。
+* **Visible Timeline**（无注入模式）或 **Valid ID Space (SSOT)**（`seq`）—— 按 O(blocks+runs) 生成的当前分支决策快照（含 `Block merge candidate` 与 `Safe tail`）；
+* **可直接复制重试的合法范围 / 预设**。
 
-### 内联上下文引用（可选）
+旧 `seq` 模式的容错解析仍将 `@m0012@`、`#b01`、`m12:3`、` M5 ` 归一化为规范 ID。
+
+### 上下文原文引用（`inlineReferences`，可选）
+
+默认关闭（`inlineReferences: { enabled: false }`），同时支持无注入与 `seq` 两种定位族：
+
+- **`mode: "structured"`** —— 在 `compress` 上增加可选 `excerpts` 数组，按单条消息/块作用域精确摘录行片段或正则匹配，不引入自定义 Markdown 宏语法。
+- **`mode: "inline"`** —— 兼容原有的 `![[...]]` 内联摘要语法（`seq` 下为 `![[m12]]` / `![[b3]]` / `![[m12.text]]` / `![[match(...)]]`，无注入下为 `![[quote:<prefix>]]` / `![[match(quote:<prefix>, /re/flags)]]`）。`allowSelf` 在关闭或 `structured` 模式下强制为 `false`，在 `inline` 模式下可显式配置（`allowSelf: false | true`）；提示词与提醒中出现 `![[self]]` 严格当且仅当 `inline` 且 `allowSelf: true` 生效。
 
 在全局 `~/.pi/agent/pi-dcp.json` 或可信项目的 `.pi/pi-dcp.json` 中开启：
 
 ```json
 {
-  "inlineReferences": { "enabled": true }
+  "inlineReferences": { "enabled": true, "mode": "structured" }
 }
 ```
 
-仍然只使用原有 `compress` 工具，摘要 Markdown 可以混合自然语言和原文摘录：
+或使用兼容旧 `seq` 的内联引用：
+
+```json
+{
+  "locator": { "mode": "seq" },
+  "inlineReferences": { "enabled": true, "mode": "inline", "allowSelf": true }
+}
+```
+
+在 `mode: "inline"` 下，摘要 Markdown 可以混合自然语言和原文摘录：
 
 ```markdown
 关键实现：
@@ -113,20 +155,20 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 此前的决策见 [[b2]]。
 ```
 
-- `![[mN]]` / `![[bK]]` 仅展开本次压缩区间内、当前 DCP 投影可见的正文。引用已有摘要块时只读取其当前正文，不展开隐藏的子块。工具调用参数以普通文本表示；不复制图片、私有推理及 DCP 控制信息。
+- `![[mN]]` / `![[bK]]`（或无注入下的 `![[quote:<prefix>]]`）仅展开本次压缩区间内、当前 DCP 投影可见的正文。引用已有摘要块时只读取其当前正文，不展开隐藏的子块。工具调用参数以普通文本表示；不复制图片、私有推理及 DCP 控制信息。
 - `![[mN.text]]` 仅展开消息 `mN` 的可见正文文本块，不包含 `[toolCall:...]` JSON（纯工具调用消息会报告 `unresolved`），也可与 `match(...)` 组合使用，如 `![[match(m12.text, /^Error:.*$/gm)]]`。
-- `![[self]]` 展开紧邻本次 `compress`（或外层 `codemode`）调用之前的可见 assistant 文本块，先剥离回显的 DCP 标记，再对其中可能包含的 `![[...]]` 做单次非递归展开。既可单独传 `summary: "![[self]]"`，也可在 `summary` 中与其他文本/标签混用（如 `User: ![[m1]]\n\n![[self]]`）或放进 `match(...)`（如 `![[match(self, /^## Summary[\s\S]*$/m)]]`）。在 `codemode` 中写含反引号/代码块的 Markdown 摘要时可避免 JS 模板字符串转义导致的 `SyntaxError`。活跃的 `![[self]]` 表达式必须启用 `inlineReferences.enabled` 且紧邻调用前存在非空 assistant 文本块，否则显式报错而不会持久化字面量 `"![[self]]"`。
-- `match` 使用原生 JS 正则，默认返回第一个完整匹配，`g` 返回全部匹配并以换行分隔。支持嵌套 `match`。
+- `![[self]]`（仅在 `mode: "inline"` 且 `allowSelf: true` 时启用）展开紧邻本次 `compress`（或外层 `codemode`）调用之前的可见 assistant 文本块，先剥离回显的 DCP 标记，再对其中的 `![[...]]` 做单次非递归展开。若 `allowSelf` 关闭或非 inline 模式，活跃 `![[self]]` 会显式报错而不会持久化字面量 `"![[self]]"`。
+- `match` 使用原生 JS 正则，严格限定在单条目标消息/块内；默认返回第一个完整匹配，`g` 返回全部匹配并以换行分隔，支持嵌套 `match`。
 - 不可见、范围外、非法或超时的表达式原样保留；合法正则无匹配时插入空文本。诊断出现在成功的工具结果中，不因这些情况拒绝压缩。
 - 遵循 CommonMark 的代码跨度、围栏/缩进代码块和反斜杠转义规则。普通 `[[mN]]` 不展开。允许重复引用和任意顺序，只求值新摘要中的表达式，插入的文本不再次解析。
 - 求值结果仍然持久化为 schema v1 普通 Markdown。之后的压缩、分支切换、召回或关闭该功能不会重新解释已保存的摘要；需要历史信息时通过 `session_search` 召回。
 
-默认关闭。正则在有资源上限的独立 Worker 中运行，不执行任意代码。启用时会在 DCP 系统提示中介绍语法（若系统提示未关闭），不增加工具或迁移旧会话。
+正则在有资源上限的独立 Worker 中运行，不执行任意代码。启用时只在 DCP 系统提示中介绍当前模式的语法（若系统提示未关闭），不增加工具或迁移旧会话。
 
 ### 使用 `/dcp` 浏览上下文
 
 在 Pi 交互界面运行 `/dcp`，即可只读浏览当前分支的快照。
-页首复用 `compress` 工具结果的 ID Space 渲染器，按 `i` 展开/收起，按 `Tab` 在展开的页首与 topic 索引之间切换焦点。
+页首自动感知当前定位模式（无注入模式显示 `Visible Timeline`，`seq` 显示 `ID Space`），复用 `compress` 工具的同源快照与块渲染器；按 `i` 展开/收起，按 `Tab` 在展开的页首与 topic 索引之间切换焦点。
 索引按压缩时间（最新优先）排列，区分当前活跃块、已折叠至父块的历史记录，以及因原生压缩等原因不再活跃的记录。
 选中 topic 按 `Enter`，使用 Pi 原生 Markdown 渲染保存的摘要。方向键、Page Up/Down、Home/End 支持导航与滚动，Esc 返回索引或关闭窗口。
 命令不向模型发送消息、不展开隐藏子块，也不修改会话。
@@ -138,9 +180,20 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 1. **折叠** —— 被顶层块覆盖的消息替换成块头 + 摘要，块出现在其覆盖范围的起始位置；
 2. **角色归一** —— 相邻块占位符、以及紧贴活跃用户消息之前的块，会合并以保持角色交替合法；
 3. **被动裁剪**（可选）—— 见下节，只作用于活跃未压缩消息；
-4. **标记注入** —— 剩余活跃消息尾部追加 `\n@mN@`，供下一次 `compress` 引用。
+4. **定位与标记** —— 默认无注入 `line-prefix` 模式下活跃消息保持完全干净（零注入标记）；旧 `seq` 模式下在活跃消息尾部追加稳定标记 `\n@mN@`。
 
-标记注入是稳定的：新增一轮对话不会改写先前消息的标记，未变动的前缀因此保持 prompt cache 命中。
+未变动的前缀保持字节稳定，因此 prompt cache 持续命中。
+
+## 真实 Pi 评测结果摘要
+
+在真实 Pi 环境（`cliproxy/deepseek-flash`、全部 13 个原生工具启用、24 项多波次审计 + 9 题综合推理 + 4 槽逐字保真基准）下完成了 M3B、M3C 与生产打磨回归（`post-polish-v1`，6/6 完整运行、0 删失、独立只读审计 `AUDIT_VERDICT: PASS`），完整数据与审计裁决见 [docs/locator-evaluation.md](docs/locator-evaluation.md)：
+
+| 维度 | 真实 Pi 实测证据（`cliproxy/deepseek-flash`） |
+| --- | --- |
+| 零标记泄漏 | 横跨 M3B/M3C 与 `post-polish-v1`，无注入臂中 `pi-dcp` 自身产出严格 **0** `@mN@`/`#bK`/`@xxxx@` 泄漏且可见文本标记回显为 **0**；对比 `seq` 控制组 pre-strip 回显 **6–30 轮/场**（`post-polish-v1` 为 9–23 轮/场） |
+| 静默 toolCall 边界闭合 | 引入静默起点自动闭合后，`rangeBoundary` 拒绝从 M3B 的 **15/56（26.8%）** 降至 M3C 的 **0/13（0%）** 与 `post-polish-v1` 的 **0/22（0%）**（M3C + `post-polish-v1` 累计 raw 核验 18 次静默起点闭合；`post-polish-v1` 中 4 次 `endpointNotFound` 全部在 1–2 回合内自动恢复） |
+| 统一 `line-prefix` 与任务准确率 | `post-polish-v1` 中全部 4 场 `line-prefix-*` 运行（`off` 与 `structured`）均达成 **24/24（100%）** 审计准确、**9/9（100%）** 综合问答、**4/4（100%）** 逐字保真、**0** 陈旧值错误；裸字面锚点（41/44）与可选 `user:`/`tool:` 前缀（3/44）均准确解析 |
+| `inlineReferences` 默认关闭依据 | 横跨 M3B + M3C + `post-polish-v1` 共 32 场真实运行，`excerpts` 与 `![[...]]` 采用次数均为 **0**，直接写摘要已达成 100% 逐字保真；默认关闭可避免无谓的 prompt/schema token 开销 |
 
 ## 被动裁剪（需显式开启）
 
@@ -174,7 +227,8 @@ pi install git:github.com/LiHtCocoa/pi-dcp
 ```json
 {
   "enabled": true,
-  "inlineReferences": { "enabled": false },
+  "locator": { "mode": "line-prefix" },
+  "inlineReferences": { "enabled": false, "allowSelf": false, "mode": "inline" },
   "disabledModels": [],
   "modelRoles": {},
   "roles": {},
@@ -347,7 +401,7 @@ target`、`<N> assistant turns since the last user message`、`exceeded: … (co
 
 | 钩子 | 用途 |
 | --- | --- |
-| `session_start` | 加载配置、报告校验告警、重建块树、刷新状态栏、清理过期临时文件 |
+| `session_start` | 加载配置、按配置动态同步 `compress` 工具 schema 与行为面、报告校验告警、重建块树、刷新状态栏、清理过期临时文件 |
 | `session_tree` | `/tree` 或 `/undo` 后重建，并丢弃过期的提醒基准线 |
 | `session_shutdown` | 释放缓存、提醒追踪器与状态项 |
 | `before_agent_start` | 添加或移除 DCP 系统提示段（`prompts.injectSystemPrompt`） |
@@ -404,18 +458,22 @@ kernel/
 docs/
   SPEC.md             # 形式化规约与宿主假设
   CONTRACTS.md        # 内核 / 精化 / 宿主 / 产品契约矩阵
+  locator-evaluation.md # 无注入定位方案与真实 Pi 评测精炼报告
   adr/                # 架构决策记录（ADR-0001）
   economics/          # 经济性时机模型、序列最优性与验证记录
 GLOSSARY.md           # 折叠与提醒经济性领域词表
 build/
   core.cjs            # 预编译的 LF 归一化 JS 内核（随仓库提交，用户零构建安装）
 src/
-  index.ts            # 扩展入口：钩子 + compress 工具 + /dcp 命令
+  index.ts            # 扩展入口：钩子 + 动态 compress 工具 + /dcp 命令
+  surface.ts          # 穷尽 AddressingBehavior x ReferenceBehavior -> 工具/提示/提醒/浏览器统一表面
+  locators/           # 定位器策略注册表与生产实现（line-prefix、seq）
+  locator.ts          # 干净槽位正文提取与公共定位工具
   kernel.ts           # build/core.cjs 的薄 ABI 适配层
-  economics.ts        # 分支冷却事实重放与只过滤经济门控适配
+  economics.ts        # 分支冷却事实重放、无注入候选区段可达性与只过滤经济门控适配
   history.ts          # 分支恢复、区间、别名、工具配对与 Checkpoint 导入
-  compression.ts      # 范围授权、内联引用展开与块提交
-  ranges.ts           # 安全前缀统计、ID 空间快照与合法预设
+  compression.ts      # 范围授权、静默 toolCall 自动闭合、摘录/内联展开与块提交
+  ranges.ts           # 定位器无关 SpaceTopology、安全前缀统计、快照与合法预设
   projection.ts       # 对齐、折叠、被动裁剪、标记注入与提醒重放
   session.ts          # 分支缓存、压力水位、提醒投递与提交协调
   config.ts           # 配置合并、校验、静态模型角色与提示词模板

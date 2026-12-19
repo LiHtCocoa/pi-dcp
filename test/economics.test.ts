@@ -16,6 +16,7 @@ import {
 import {
   READY_MARK,
   applyEconomicGate,
+  findClosedCandidateSpan,
   parseReminderTiming,
   replayCooldownFacts,
   resolveCooldownStep,
@@ -553,5 +554,69 @@ describe("economics replay normalization and filter-only gate", () => {
         }
       }
     }
+  });
+
+  it("checks zero-injection span addressability in findClosedCandidateSpan", () => {
+    // Only silent toolCall-only assistant + empty toolResult before an active compress call:
+    // no addressable non-active span in line-prefix, whereas seq can address m1..m2 directly.
+    const silentOnly = makeBranch();
+    silentOnly.push(
+      msgEntry({
+        ...assistantMsg(""),
+        content: [
+          { type: "toolCall", id: "tc_silent_1", name: "read", arguments: { path: "a.ts" } },
+        ],
+      }),
+    );
+    silentOnly.push(
+      msgEntry(toolResultMsg({ toolCallId: "tc_silent_1", toolName: "read", text: "   " })),
+    );
+    silentOnly.push(
+      msgEntry({
+        ...assistantMsg(""),
+        content: [{ type: "toolCall", id: "cmp_active_1", name: "compress", arguments: {} }],
+      }),
+    );
+    const silentReplay = replayCooldownFacts(silentOnly.entries);
+    expect(silentReplay.ok).toBe(true);
+    if (!silentReplay.ok) throw new Error(silentReplay.error);
+    expect(findClosedCandidateSpan(silentReplay.state, { locatorMode: "seq" })).toEqual([
+      "m1",
+      "m2",
+    ]);
+    expect(
+      findClosedCandidateSpan(silentReplay.state, { locatorMode: "line-prefix" }),
+    ).toBeUndefined();
+
+    // Silent toolCall-only assistant paired with a locatable toolResult IS addressable via silent-start auto-closure
+    const autoCloseable = makeBranch();
+    autoCloseable.push(
+      msgEntry({
+        ...assistantMsg(""),
+        content: [{ type: "toolCall", id: "tc_ok_1", name: "read", arguments: { path: "a.ts" } }],
+      }),
+    );
+    autoCloseable.push(
+      msgEntry(
+        toolResultMsg({
+          toolCallId: "tc_ok_1",
+          toolName: "read",
+          text: "Read output: config.json loaded cleanly",
+        }),
+      ),
+    );
+    autoCloseable.push(
+      msgEntry({
+        ...assistantMsg(""),
+        content: [{ type: "toolCall", id: "cmp_active_2", name: "compress", arguments: {} }],
+      }),
+    );
+    const okReplay = replayCooldownFacts(autoCloseable.entries);
+    expect(okReplay.ok).toBe(true);
+    if (!okReplay.ok) throw new Error(okReplay.error);
+    expect(findClosedCandidateSpan(okReplay.state, { locatorMode: "line-prefix" })).toEqual([
+      "m1",
+      "m2",
+    ]);
   });
 });
