@@ -13,9 +13,12 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from "@earendil-works/pi-tui";
-import { ranges, renderIdSpaceSnapshot, type IdSpaceRenderOptions } from "./ranges.ts";
-import { buildBlockPlaceholderText } from "./projection.ts";
+import { ranges, type IdSpaceRenderOptions } from "./ranges.ts";
+import { buildBlockPlaceholderText, type VisibleContextBlock } from "./projection.ts";
 import type { DcpRuntimeState, HydratedDcpBlock } from "./history.ts";
+import { buildCleanSlotBodies } from "./locator.ts";
+import type { LocatorMode } from "./locators/types.ts";
+import { resolveCompressBehavior, resolveCompressSurface } from "./surface.ts";
 
 type KeyMatcher = (id: Parameters<typeof matchesKey>[1]) => boolean;
 
@@ -34,23 +37,50 @@ export interface BrowserTopic {
 
 export interface BrowserSnapshot {
   idSpace: string;
+  headerLabel?: string;
   topics: readonly BrowserTopic[];
   enabled: boolean;
+}
+
+export interface BrowserSnapshotOptions extends IdSpaceRenderOptions {
+  locatorMode?: LocatorMode;
+  visibleBlocks?: ReadonlyMap<string, VisibleContextBlock>;
 }
 
 /** The branch tree is the only source of history; never reconstruct summaries from tool calls. */
 export function buildBrowserSnapshot(
   state: DcpRuntimeState,
   enabled = true,
-  options: IdSpaceRenderOptions = {},
+  options: BrowserSnapshotOptions = {},
 ): BrowserSnapshot {
+  const locatorMode = options.locatorMode ?? "seq";
+  const surface = resolveCompressSurface(
+    resolveCompressBehavior({
+      locator: { mode: locatorMode },
+    }),
+  );
+  const strategy = surface.strategy;
+  const view = ranges(state);
+  const cleanBodies = strategy.injectsMarkers
+    ? []
+    : buildCleanSlotBodies(state, options.visibleBlocks, locatorMode);
+  const idSpace = strategy.renderSpaceSnapshot(view, cleanBodies, {
+    includePriority: options.includePriority,
+    heading: options.heading,
+    blockMergeDominancePercent: options.blockMergeDominancePercent,
+  });
   const topics = [...state.blocksById.values()].reverse().map((block) => ({
     alias: block.alias,
     title: block.title,
     status: topicStatus(block),
-    markdown: buildBlockPlaceholderText(block),
+    markdown: buildBlockPlaceholderText(block, locatorMode),
   }));
-  return { idSpace: renderIdSpaceSnapshot(ranges(state), options), topics, enabled };
+  return {
+    idSpace,
+    headerLabel: surface.browserHeaderLabel,
+    topics,
+    enabled,
+  };
 }
 
 /** A block is active while it owns a timeline slot; otherwise its parent explains the folding. */
@@ -279,7 +309,7 @@ export class DcpBrowser implements Component {
 
     const header =
       (this.expanded ? "▾" : "▸") +
-      " ID Space (i)" +
+      ` ${this.snapshot.headerLabel ?? "ID Space"} (i)` +
       (this.snapshot.enabled ? "" : " · DCP disabled for model");
     const idLines = safeText(this.snapshot.idSpace)
       .split("\n")

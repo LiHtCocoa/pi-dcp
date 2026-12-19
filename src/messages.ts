@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { LocatorMode } from "./config.ts";
 
 export type StandardAgentMessage = Extract<
   AgentMessage,
@@ -97,27 +98,36 @@ export const withPrependedText = (m: StandardAgentMessage, prefix: string): Stan
       : withContent(m, prefix);
 
 // Ordered passes: removing a tag can expose a later looser match.
-const ECHO_PATTERNS = [
-  /^[^\S\n\r]*@m\d+(?::\d*)?@?[^\S\n\r]*$/gm,
+const REMINDER_ECHO_PATTERNS = [
   /<dcp-system-reminder(?:\s[^>]*)?>[\s\S]*?<\/dcp-system-reminder>/gi,
   /<dcp-system-reminder(?:\s[^>]*)?>[\s\S]*?<\/dcp-system-reminder?/gi,
   /<\/?dcp-system-reminder(?:\s[^>]*)?>/gi,
   /<\/?dcp-system-reminder(?:[^\S\n][^>\n]*)?$/gim,
 ];
+const ECHO_PATTERNS = [/^[^\S\n\r]*@m\d+(?::\d*)?@?[^\S\n\r]*$/gm, ...REMINDER_ECHO_PATTERNS];
+const ZERO_INJECTION_ECHO_PATTERNS = [
+  /^[^\S\n\r]*\[DCP Block(?:\s+#[^\s|\]]+)?\s*\|[^\n\r]*\][^\S\n\r]*$/gm,
+  ...REMINDER_ECHO_PATTERNS,
+];
 
-export const stripDcpEchoFromString = (text: string): string =>
-  ECHO_PATTERNS.reduce((s, re) => s.replace(re, ""), text);
+export const stripDcpEchoFromString = (text: string, locatorMode: LocatorMode = "seq"): string => {
+  const patterns = locatorMode === "seq" ? ECHO_PATTERNS : ZERO_INJECTION_ECHO_PATTERNS;
+  return patterns.reduce((s, re) => s.replace(re, ""), text);
+};
 
-export function stripAssistantMessageEcho<T extends AgentMessage>(m: T): T {
+export function stripAssistantMessageEcho<T extends AgentMessage>(
+  m: T,
+  locatorMode: LocatorMode = "seq",
+): T {
   if (!m || typeof m !== "object" || m.role !== "assistant") return m;
   if (typeof m.content === "string") {
-    const cleaned = stripDcpEchoFromString(m.content);
+    const cleaned = stripDcpEchoFromString(m.content, locatorMode);
     return cleaned === m.content ? m : ({ ...m, content: cleaned } as T);
   }
   if (!Array.isArray(m.content)) return m;
   const next = m.content.map((b) => {
     if (b?.type !== "text" || typeof b.text !== "string") return b;
-    const cleaned = stripDcpEchoFromString(b.text);
+    const cleaned = stripDcpEchoFromString(b.text, locatorMode);
     return cleaned === b.text ? b : { ...b, text: cleaned };
   });
   return next.every((b, i) => b === m.content[i]) ? m : ({ ...m, content: next } as T);

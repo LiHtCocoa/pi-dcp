@@ -7,20 +7,56 @@ import { estimateTokensFromChars, formatTokenCount } from "./messages.ts";
 export const BASE_PROTECTED_TOOLS = ["compress"] as const;
 export type ContextLimitValue = number | string;
 export type PressureTriggerKind = "none" | "soft" | "iteration" | "critical";
+export type { LocatorMode, EffectiveInlineMode } from "./locators/types.ts";
+export {
+  DCP_SYSTEM_PROMPT,
+  DCP_INLINE_REFERENCE_PROMPT,
+  DCP_LINE_PREFIX_SYSTEM_PROMPT,
+  LOCATOR_MODES,
+} from "./locators/types.ts";
+import { LOCATOR_MODES, type EffectiveInlineMode, type LocatorMode } from "./locators/types.ts";
+import {
+  allowSelfFromReference,
+  resolveAddressingBehavior,
+  resolveCompressBehavior,
+  resolveCompressSurface,
+  resolveReferenceBehavior,
+  type CompressBehavior,
+  type ReferenceBehavior,
+} from "./surface.ts";
 
-export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working context high-signal and within the configured token budget.
+export const effectiveInlineMode = (ir?: {
+  enabled?: boolean;
+  mode?: EffectiveInlineMode;
+}): EffectiveInlineMode => resolveReferenceBehavior(ir).kind;
 
-- Mechanics: \`compress\` folds a chronological range of messages (\`mN\`) and/or top-level blocks (\`bK\`) into one summary block in active context. Raw history remains lossless in the session log. Ranges cannot overlap the current turn or split a \`toolCall\`/\`toolResult\` pair.
-- Summaries: A summary replaces its range in active context, so keep exact file paths, symbol names, decisions, open constraints, and user intent (quoting short directives verbatim).
-- Markers: \`@mN@\`, \`[DCP Block #bK ...]\`, and \`<dcp-system-reminder>\` are environment-injected metadata—never output, repeat, or invent them.
-- Pressure reminders are snapshots from the time they were sent. Always follow the latest visible ID space and compression results over older reminders.`;
+export const effectiveAllowSelf = (ir?: {
+  enabled?: boolean;
+  mode?: EffectiveInlineMode;
+  allowSelf?: boolean;
+}): boolean =>
+  ir && (ir.enabled !== undefined || ir.mode !== undefined)
+    ? allowSelfFromReference(resolveReferenceBehavior(ir))
+    : ir?.allowSelf === false
+      ? false
+      : true;
 
-export const DCP_INLINE_REFERENCE_PROMPT = [
-  "In `compress.summary`, embed visible text from the selected range with ![[m12]] (message), ![[m12.text]] (prose only, excluding tool calls), or ![[b3]] (block summary).",
-  "When the user’s exact wording matters, prefer User: ![[m12]] over retyping instructions or paraphrasing them across summaries.",
-  "For details that need to stay exact and follow a predictable pattern, use JavaScript RegExp: ![[match(m18, /^FAIL.*$/gm)]] keeps only lines starting with FAIL.",
-  'When calling `compress` from codemode with Markdown or backticks, write the full summary (not just a preamble) as visible assistant text immediately before the call and pass `summary: "![[self]]"`.',
-].join("\n");
+export function formatDcpSystemPrompt(
+  mode: LocatorMode,
+  inlineEnabled: boolean,
+  opts: { allowSelf?: boolean; structured?: boolean; inlineMode?: EffectiveInlineMode } = {},
+): string {
+  const reference: ReferenceBehavior =
+    !inlineEnabled || opts.inlineMode === "off"
+      ? { kind: "off" }
+      : opts.structured || opts.inlineMode === "structured"
+        ? { kind: "structured" }
+        : { kind: "inline", allowSelf: opts.allowSelf === true };
+  return resolveCompressSurface({
+    addressing: resolveAddressingBehavior(mode),
+    reference,
+  }).systemPrompt;
+}
 
 const SOFT_ACTION = "Consider folding completed ranges with `compress` using the IDs below.";
 export const DEFAULT_PRESSURE_PROMPTS = {
@@ -39,27 +75,49 @@ export function formatPressureNudge(ctx: {
   assistantSteps?: number;
   idSpaceSnapshot: string;
   pressure?: PressurePromptPolicy;
+  behavior?: CompressBehavior;
   inlineReferencesEnabled?: boolean;
+  inlineMode?: EffectiveInlineMode;
+  allowSelf?: boolean;
   codemodeActive?: boolean;
+  locatorMode?: LocatorMode;
 }): string {
   const budget = `${formatTokenCount(ctx.rawTokens)} / ${formatTokenCount(ctx.ceiling)} tokens`;
   const p = ctx.pressure ?? DEFAULT_PRESSURE_PROMPTS;
+  const behavior: CompressBehavior =
+    ctx.behavior ??
+    ({
+      addressing: resolveAddressingBehavior(ctx.locatorMode ?? "seq"),
+      reference:
+        ctx.inlineReferencesEnabled !== true
+          ? { kind: "off" }
+          : ctx.inlineMode === "structured"
+            ? { kind: "structured" }
+            : ctx.inlineMode === "off"
+              ? { kind: "off" }
+              : { kind: "inline", allowSelf: ctx.allowSelf !== false },
+    } satisfies CompressBehavior);
+  const surface = resolveCompressSurface(behavior);
+  const adaptAction = (action: string) =>
+    action === SOFT_ACTION ? surface.nudge.defaultAction : action;
   const header =
     ctx.triggerKind === "critical"
       ? `Context budget exceeded: ${budget} (configured ceiling).\n${p.ceilingAction}`
       : ctx.triggerKind === "iteration"
-        ? `Context budget: ${budget} (${Math.max(0, Math.round(ctx.assistantSteps ?? 0))} assistant turns since the last user message).\n${p.iterationAction}`
-        : `Context budget: ${budget} (past ${formatTokenCount(ctx.softTarget)} soft target).\n${p.softAction}`;
-  const tip =
-    ctx.inlineReferencesEnabled && ctx.codemodeActive !== false
-      ? '\nTip: In codemode, write your full summary as visible text right before calling `compress` and pass `summary: "![[self]]"`.'
-      : "";
+        ? `Context budget: ${budget} (${Math.max(0, Math.round(ctx.assistantSteps ?? 0))} assistant turns since the last user message).\n${adaptAction(p.iterationAction)}`
+        : `Context budget: ${budget} (past ${formatTokenCount(ctx.softTarget)} soft target).\n${adaptAction(p.softAction)}`;
+  const tip = surface.nudge.codemodeTip(ctx.codemodeActive);
   return `<dcp-system-reminder>\n${header}${tip}\n\n${ctx.idSpaceSnapshot}\n</dcp-system-reminder>`;
 }
 
 export const DEFAULT_PI_DCP_CONFIG = {
   enabled: true,
-  inlineReferences: { enabled: false },
+  inlineReferences: {
+    enabled: false,
+    allowSelf: false as boolean,
+    mode: "inline" as EffectiveInlineMode,
+  },
+  locator: { mode: "line-prefix" as LocatorMode },
   disabledModels: [] as string[],
   modelRoles: {} as Record<string, string>,
   roles: {} as Record<string, DcpRolePolicy>,
@@ -105,7 +163,14 @@ export interface DcpRolePolicy {
   contextLimits?: Partial<typeof ROLE_LIMITS>;
   prompts?: { pressure?: Partial<PressurePromptPolicy> };
 }
-export type PiDcpConfig = typeof DEFAULT_PI_DCP_CONFIG;
+type DefaultPiDcpConfig = typeof DEFAULT_PI_DCP_CONFIG;
+export type PiDcpConfig = Omit<DefaultPiDcpConfig, "inlineReferences"> & {
+  inlineReferences: {
+    enabled: boolean;
+    allowSelf?: boolean;
+    mode?: EffectiveInlineMode;
+  };
+};
 type Obj = Record<string, unknown>;
 
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -138,6 +203,18 @@ const parseReminderTimingValue = (v: unknown): ReminderTimingMode | undefined =>
   return parsed.warning ? undefined : parsed.mode;
 };
 
+export function parseLocatorMode(v: unknown): LocatorMode | undefined {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim().toLowerCase();
+  return (LOCATOR_MODES as readonly string[]).includes(s) ? (s as LocatorMode) : undefined;
+}
+
+export function parseInlineMode(v: unknown): EffectiveInlineMode | undefined {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim().toLowerCase();
+  return s === "off" || s === "structured" || s === "inline" ? s : undefined;
+}
+
 const PARSERS: Record<string, (v: unknown) => unknown> = {
   minContextLimit: parseLimit,
   maxContextLimit: parseLimit,
@@ -154,16 +231,25 @@ const PARSERS: Record<string, (v: unknown) => unknown> = {
   maxInlineChars: int(500),
   overflowSnippetRadius: int(100),
   reminderTiming: parseReminderTimingValue,
+  "locator.mode": parseLocatorMode,
+  "inlineReferences.mode": parseInlineMode,
 };
 
-function mergeKnown<T extends Obj>(schema: T, raw: unknown, seed: Obj = { ...schema }): T {
+function mergeKnown<T extends Obj>(
+  schema: T,
+  raw: unknown,
+  seed: Obj = { ...schema },
+  prefix = "",
+): T {
   if (!isObj(raw)) return seed as T;
   const out: Obj = { ...seed };
   for (const k of Object.keys(schema)) {
     if (!Object.hasOwn(raw, k)) continue;
     const [v, b] = [raw[k], schema[k]];
-    if (PARSERS[k]) {
-      const p = PARSERS[k](v);
+    const pathKey = prefix ? `${prefix}.${k}` : k;
+    const parser = PARSERS[pathKey] ?? PARSERS[k];
+    if (parser) {
+      const p = parser(v);
       if (p !== undefined) out[k] = p;
     } else if (typeof b === "boolean") {
       if (typeof v === "boolean") out[k] = v;
@@ -173,7 +259,7 @@ function mergeKnown<T extends Obj>(schema: T, raw: unknown, seed: Obj = { ...sch
       if (Array.isArray(v))
         out[k] = v.filter((x): x is string => typeof x === "string" && !!x.trim());
     } else if (isObj(b) && Object.keys(b).length) {
-      out[k] = mergeKnown(b, v, isObj(out[k]) ? out[k] : { ...b });
+      out[k] = mergeKnown(b, v, isObj(out[k]) ? out[k] : { ...b }, pathKey);
     }
   }
   return out as T;
@@ -186,7 +272,9 @@ function compileRegex(key: string): RegExp | null {
     if (key.length > 6) {
       try {
         re = new RegExp(key.slice(6));
-      } catch {}
+      } catch {
+        re = null;
+      }
     }
     regexCache.set(key, re);
   }
@@ -222,6 +310,33 @@ function mergeLayer(base: PiDcpConfig, filePath: string, warnings: string[]): Pi
     return base;
   }
   const next = mergeKnown(base, raw);
+  const rawInline = isObj(raw.inlineReferences) ? raw.inlineReferences : {};
+  const resolvedInlineMode = effectiveInlineMode(next.inlineReferences);
+  if (
+    rawInline.enabled === true &&
+    !Object.hasOwn(rawInline, "allowSelf") &&
+    resolvedInlineMode === "inline" &&
+    Object.hasOwn(next, "inlineReferences")
+  ) {
+    next.inlineReferences.allowSelf = true;
+  } else if (
+    resolvedInlineMode !== "inline" &&
+    !Object.hasOwn(rawInline, "allowSelf") &&
+    Object.hasOwn(next, "inlineReferences")
+  ) {
+    next.inlineReferences.allowSelf = false;
+  }
+  if (Object.hasOwn(rawInline, "mode") && parseInlineMode(rawInline.mode) === undefined) {
+    warnings.push(
+      `inlineReferences.mode must be "off", "structured", or "inline" (${filePath}); kept "${next.inlineReferences.mode}".`,
+    );
+  }
+  const rawLoc = isObj(raw.locator) ? raw.locator : {};
+  if (Object.hasOwn(rawLoc, "mode") && parseLocatorMode(rawLoc.mode) === undefined) {
+    warnings.push(
+      `locator.mode must be one of ${LOCATOR_MODES.join(", ")} (${filePath}); kept "${next.locator.mode}".`,
+    );
+  }
   const rawLim = isObj(raw.contextLimits) ? raw.contextLimits : {};
   if (
     Object.hasOwn(rawLim, "reminderTiming") &&
@@ -330,9 +445,16 @@ export function resolvePolicy(config: PiDcpConfig, modelKey?: string, window?: n
         : 0.5;
     min = Math.max(1, Math.min(Math.round(max * ratio), max - 1));
   }
+  const behavior = resolveCompressBehavior(config, DEFAULT_PI_DCP_CONFIG.locator.mode);
+  const allowSelf = allowSelfFromReference(behavior.reference);
   return {
     enabled: isDcpEnabledForModel(config, modelKey),
-    inline: config.inlineReferences.enabled,
+    behavior,
+    inline: behavior.reference.kind !== "off",
+    inlineMode: behavior.reference.kind,
+    inlineAllowSelf: allowSelf,
+    inlinePromptSelf: allowSelf,
+    locatorMode: behavior.addressing.mode,
     pruning: config.passivePruning,
     pressure: {
       ...lim,
@@ -361,8 +483,9 @@ export function loadPiDcpConfigWithWarnings(
   } = {},
 ) {
   const warnings: string[] = [];
-  const globalPath =
-    opts.globalConfigPath ?? path.join(os.homedir(), ".pi", "agent", "pi-dcp.json");
+  const defaultAgentDir =
+    process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+  const globalPath = opts.globalConfigPath ?? path.join(defaultAgentDir, "pi-dcp.json");
   const projectPath =
     (opts.projectTrusted ?? true)
       ? (opts.projectConfigPath ??

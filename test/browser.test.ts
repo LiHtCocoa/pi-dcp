@@ -5,6 +5,7 @@ import { buildBrowserSnapshot, DcpBrowser, type BrowserSnapshot } from "../src/b
 import { ranges, renderIdSpaceSnapshot } from "../src/ranges.ts";
 import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import { buildBlockPlaceholderText } from "../src/projection.ts";
+import { hasZeroInjectionLeak } from "../src/locators/types.ts";
 import { DCP_CUSTOM_TYPE, DCP_SCHEMA_VERSION, type DcpChildRef } from "../src/protocol.ts";
 import { userMsg, assistantMsg } from "./helpers.ts";
 
@@ -252,5 +253,31 @@ describe("DCP read-only browser", () => {
       if (rows === 5) expect(lines.at(-1)).toContain("↑↓");
       if (rows === 2) expect(lines).toHaveLength(1);
     }
+  });
+
+  it("renders locator-aware snapshots and headers for line-prefix and seq modes", () => {
+    const entries = branchFixture();
+    const state = buildRuntimeStateFromBranch(entries, "e4");
+
+    const linePrefixSnap = buildBrowserSnapshot(state, true, { locatorMode: "line-prefix" });
+    expect(linePrefixSnap.headerLabel).toBe("Visible Timeline");
+    expect(linePrefixSnap.idSpace).toContain("--- Visible Timeline ---");
+    expect(linePrefixSnap.idSpace).toContain("topic second");
+    expect(hasZeroInjectionLeak(linePrefixSnap.idSpace)).toBe(false);
+    for (const topic of linePrefixSnap.topics) {
+      expect(topic.markdown).not.toMatch(/DCP Block #b\d+/);
+      expect(topic.markdown).toContain(
+        `[DCP Block | depth:0 | priority:2 | covers 2 msgs | ${topic.title}]`,
+      );
+    }
+    const { browser: lpBrowser } = view(linePrefixSnap);
+    expect(lpBrowser.render(80).join("\n")).toContain("Visible Timeline");
+
+    const seqSnap = buildBrowserSnapshot(state, true, { locatorMode: "seq" });
+    expect(seqSnap.headerLabel).toBe("ID Space");
+    expect(seqSnap.idSpace).toContain("--- Valid ID Space (SSOT) ---");
+    expect(seqSnap.topics[0].markdown).toContain("DCP Block #b2");
+    const { browser: seqBrowser } = view(seqSnap);
+    expect(seqBrowser.render(80).join("\n")).toContain("ID Space");
   });
 });

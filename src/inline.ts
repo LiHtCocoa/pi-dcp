@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import { parse, postprocess, preprocess } from "micromark";
 import type { Extension, State, Tokenizer } from "micromark-util-types";
+import type { LocatorMode } from "./config.ts";
 
 declare module "micromark-util-types" {
   interface TokenTypeMap {
@@ -18,6 +19,7 @@ export interface InlineToken {
 }
 export type InlineDiagnosticCode =
   | "unresolved"
+  | "ambiguous"
   | "invalid_expression"
   | "invalid_regex"
   | "no_match"
@@ -50,10 +52,18 @@ const tokenizeEmbed: Tokenizer = function (effects, ok, nok) {
   let size = 0;
   let brackets = 0;
   let inRe: ReturnType<typeof regexEnd> | undefined;
-  const start: State = (c) =>
-    c !== 33 ? nok(c) : (effects.enter("dcpEmbed"), effects.consume(c), open);
-  const open: State = (c) =>
-    c !== 91 ? nok(c) : (effects.consume(c), ++brackets === 2 ? body : open);
+  const start: State = (c) => {
+    if (c !== 33) return nok(c);
+    effects.enter("dcpEmbed");
+    effects.consume(c);
+    return open;
+  };
+  const open: State = (c) => {
+    if (c !== 91) return nok(c);
+    effects.consume(c);
+    brackets++;
+    return brackets === 2 ? body : open;
+  };
   const body: State = (c) => {
     if (++size > 16_384 || c === null || (c >= -5 && c <= -3)) return nok(c);
     if (inRe) {
@@ -66,8 +76,12 @@ const tokenizeEmbed: Tokenizer = function (effects, ok, nok) {
     effects.consume(c);
     return c === 93 ? close : body;
   };
-  const close: State = (c) =>
-    c !== 93 ? nok(c) : (effects.consume(c), effects.exit("dcpEmbed"), ok);
+  const close: State = (c) => {
+    if (c !== 93) return nok(c);
+    effects.consume(c);
+    effects.exit("dcpEmbed");
+    return ok;
+  };
   return start;
 };
 
@@ -75,7 +89,11 @@ const ext: Extension = {
   text: { 33: { name: "dcpEmbed", tokenize: tokenizeEmbed, add: "before" } },
 };
 
-export function parseExpression(src: string): InlineExpr | undefined {
+export function parseExpression(
+  src: string,
+  idMode: LocatorMode = "seq",
+  opts: { allowSelf?: boolean } = {},
+): InlineExpr | undefined {
   let i = 0;
   const skip = () => {
     while (i < src.length && /\s/.test(src[i])) i++;
@@ -86,22 +104,43 @@ export function parseExpression(src: string): InlineExpr | undefined {
     i += s.length;
     return true;
   };
-  function expr(depth: number): InlineExpr | undefined {
+  function expr(depth: number, stopAtRegex = false): InlineExpr | undefined {
     if (depth > 32) return;
     skip();
     const rest = src.slice(i);
     const self = /^self(?![\w$.])/.exec(rest);
     if (self) {
       i += self[0].length;
+      if (opts.allowSelf === false) return undefined;
       return { kind: "ref", id: "self" };
     }
-    const id = /^([mb]\d+)(\.text)?/.exec(rest);
-    if (id) {
-      i += id[0].length;
-      return id[2] ? { kind: "ref", id: id[1], field: "text" } : { kind: "ref", id: id[1] };
+    if (rest.startsWith("quote:")) {
+      let end = rest.length;
+      if (stopAtRegex) {
+        const boundary = /,\s*\//.exec(rest);
+        if (!boundary) return undefined;
+        end = boundary.index;
+      }
+      const raw = rest.slice(0, end).trimEnd();
+      const textMatch = /\.text$/.exec(raw);
+      const field: "text" | undefined = textMatch ? "text" : undefined;
+      const anchorRaw = textMatch ? raw.slice(0, -textMatch[0].length).trimEnd() : raw;
+      const anchor = anchorRaw.replace(/^quote:\s*/, "").trim();
+      if (!anchor) return undefined;
+      i += raw.length;
+      return field
+        ? { kind: "ref", id: `quote:${anchor}`, field }
+        : { kind: "ref", id: `quote:${anchor}` };
+    }
+    if (idMode === "seq") {
+      const id = /^([mb]\d+)(\.text)?/.exec(rest);
+      if (id) {
+        i += id[0].length;
+        return id[2] ? { kind: "ref", id: id[1], field: "text" } : { kind: "ref", id: id[1] };
+      }
     }
     if (!eat("match") || !eat("(")) return;
-    const inner = expr(depth + 1);
+    const inner = expr(depth + 1, true);
     if (!inner || !eat(",") || !eat("/")) return;
     const start = i;
     const closes = regexEnd();
@@ -120,7 +159,11 @@ export function parseExpression(src: string): InlineExpr | undefined {
 export const exprReferencesId = (e: InlineExpr | undefined, id: string): boolean =>
   !!e && (e.kind === "ref" ? e.id === id : exprReferencesId(e.source, id));
 
-export function parseInline(md: string): InlineToken[] {
+export function parseInline(
+  md: string,
+  idMode: LocatorMode = "seq",
+  opts: { allowSelf?: boolean } = {},
+): InlineToken[] {
   const bom = md.charCodeAt(0) === 0xfeff ? 1 : 0;
   const chunks = preprocess()(md.slice(bom), undefined, true);
   const events = postprocess(
@@ -132,15 +175,33 @@ export function parseInline(md: string): InlineToken[] {
   for (const [ev, tok] of events) {
     if (ev !== "enter" || tok.type !== "dcpEmbed") continue;
     const [start, end] = [tok.start.offset + bom, tok.end.offset + bom];
-    tokens.push({ start, end, expr: parseExpression(md.slice(start + 3, end - 2)) });
+    tokens.push({ start, end, expr: parseExpression(md.slice(start + 3, end - 2), idMode, opts) });
   }
   return tokens.sort((a, b) => a.start - b.start);
+}
+
+export async function runScopedRegex(
+  source: string,
+  pattern: string,
+  flags = "gm",
+  signal?: AbortSignal,
+): Promise<{ ok: true; text: string } | { ok: false; code: InlineDiagnosticCode }> {
+  const runner = new RegexRunner(signal);
+  try {
+    const res = await runner.match(source, pattern, flags, MAX_EXPANDED);
+    return "text" in res ? { ok: true, text: res.text } : { ok: false, code: res.code };
+  } finally {
+    runner.close();
+  }
 }
 
 class RegexRunner {
   private worker?: Worker;
   private readonly deadline = Date.now() + 2_000;
-  constructor(private readonly signal?: AbortSignal) {}
+  private readonly signal?: AbortSignal;
+  constructor(signal?: AbortSignal) {
+    this.signal = signal;
+  }
 
   close() {
     void this.worker?.terminate().catch(() => {});
@@ -189,8 +250,10 @@ class RegexRunner {
   }
 }
 
-const sourceId = (e: InlineExpr): string =>
-  e.kind === "ref" ? (e.field ? `${e.id}.${e.field}` : e.id) : sourceId(e.source);
+const sourceId = (e: InlineExpr): string => {
+  if (e.kind !== "ref") return sourceId(e.source);
+  return e.field ? `${e.id}.${e.field}` : e.id;
+};
 
 async function evaluate(
   e: InlineExpr,
@@ -211,6 +274,7 @@ export async function materializeSummary(
   scope: ReadonlyMap<string, string>,
   signal?: AbortSignal,
   parsed?: readonly InlineToken[],
+  idMode: LocatorMode = "seq",
 ): Promise<{ text: string; diagnostics: InlineDiagnostic[] }> {
   const diagnostics: InlineDiagnostic[] = [];
   const note = (code: InlineDiagnosticCode, id?: string) => {
@@ -220,7 +284,7 @@ export async function materializeSummary(
   try {
     const parts: string[] = [];
     let [cursor, expanded] = [0, 0];
-    for (const tok of parsed ?? parseInline(md)) {
+    for (const tok of parsed ?? parseInline(md, idMode)) {
       if (tok.start < cursor) continue;
       const orig = md.slice(tok.start, tok.end);
       parts.push(md.slice(cursor, tok.start));

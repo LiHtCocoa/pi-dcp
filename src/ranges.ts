@@ -5,6 +5,39 @@ export interface IdSpaceRenderOptions {
   includePriority?: boolean;
   heading?: string;
   blockMergeDominancePercent?: number;
+  labelOf?: (alias: string) => string;
+}
+
+export type SpaceSegment =
+  | { readonly kind: "block"; readonly block: Extract<TimelineSlot, { kind: "block" }> }
+  | {
+      readonly kind: "run";
+      readonly startIndex: number;
+      readonly endIndex: number;
+      readonly start: Extract<TimelineSlot, { kind: "message" }>;
+      readonly end: Extract<TimelineSlot, { kind: "message" }>;
+      readonly slots: readonly Extract<TimelineSlot, { kind: "message" }>[];
+      readonly chars: number;
+    };
+
+export interface SpaceSpanSummary {
+  readonly startSlot: TimelineSlot;
+  readonly endSlot: TimelineSlot;
+  readonly slots: readonly TimelineSlot[];
+  readonly chars: number;
+  readonly tokens: string;
+}
+
+export interface SpaceTopology {
+  readonly segments: readonly SpaceSegment[];
+  readonly runs: readonly Extract<SpaceSegment, { kind: "run" }>[];
+  readonly blocks: readonly Extract<TimelineSlot, { kind: "block" }>[];
+  readonly activeMessages: readonly Extract<TimelineSlot, { kind: "message" }>[];
+  readonly userMilestones: readonly Extract<TimelineSlot, { kind: "message" }>[];
+  readonly blockSharePercent: number;
+  readonly safeTopBlockCount: number;
+  readonly mergeCandidate?: SpaceSpanSummary;
+  readonly safeTail?: SpaceSpanSummary;
 }
 
 const sumChars = (slots: TimelineSlot[]) => slots.reduce((s, x) => s + x.textLength, 0);
@@ -37,17 +70,22 @@ function activeTurnLimit(state: DcpRuntimeState, callId?: string): number {
   return 0;
 }
 
-function resolveSlot(state: DcpRuntimeState, rawId: string): number | string {
+function resolveSlot(
+  state: DcpRuntimeState,
+  rawId: string,
+  labelOf: (alias: string) => string,
+): number | string {
   const alias = normalizeAlias(rawId);
   const node = state.byAlias.get(alias);
   if (!node) return `"${rawId}" is not a valid active ID`;
-  if (node.parent) return `"${alias}" is already covered by #${topLevel(node).alias}`;
-  return node.slotIndex >= 0 ? node.slotIndex : `"${alias}" is not in the active timeline`;
+  if (node.parent)
+    return `"${labelOf(alias)}" is already covered by #${labelOf(topLevel(node).alias)}`;
+  return node.slotIndex >= 0 ? node.slotIndex : `"${labelOf(alias)}" is not in the active timeline`;
 }
 
 function lastClosedEnd(state: DcpRuntimeState, start: number, limit: number): number {
   const needs = new Map<number, number>();
-  for (const [c, r] of state.edges) {
+  for (const [c, r] of state?.edges ?? []) {
     const [a, b] = [Math.min(c.slotIndex, r.slotIndex), Math.max(c.slotIndex, r.slotIndex)];
     if (a < start) {
       if (b >= start) limit = Math.min(limit, b);
@@ -61,7 +99,12 @@ function lastClosedEnd(state: DcpRuntimeState, start: number, limit: number): nu
   return end;
 }
 
-function widenForTools(state: DcpRuntimeState, first: number, last: number) {
+function widenForTools(
+  state: DcpRuntimeState,
+  first: number,
+  last: number,
+  labelOf: (alias: string) => string,
+) {
   let [start, end] = [first, last];
   const errors: string[] = [];
   for (const [c, r] of state.edges) {
@@ -71,8 +114,8 @@ function widenForTools(state: DcpRuntimeState, first: number, last: number) {
     [start, end] = [Math.min(start, a, b), Math.max(end, a, b)];
     errors.push(
       inA
-        ? `${c.alias} result (${r.alias}) outside range`
-        : `${r.alias} call (${c.alias}) precedes range`,
+        ? `${labelOf(c.alias)} result (${labelOf(r.alias)}) outside range`
+        : `${labelOf(r.alias)} call (${labelOf(c.alias)}) precedes range`,
     );
   }
   return { start, end, errors };
@@ -84,10 +127,14 @@ function selectRange(
   rawStart: string,
   rawEnd: string,
   autoClose: boolean,
+  labelOf: (alias: string) => string = (a) => a,
 ) {
   if (!state.kernel) return fail(["Block ownership is not contiguous"]);
   const slots = state.timelineSlots;
-  const [first, last] = [resolveSlot(state, rawStart), resolveSlot(state, rawEnd)];
+  const [first, last] = [
+    resolveSlot(state, rawStart, labelOf),
+    resolveSlot(state, rawEnd, labelOf),
+  ];
   if (typeof first === "string" || typeof last === "string") {
     return fail([first, last].filter((x): x is string => typeof x === "string"));
   }
@@ -99,14 +146,15 @@ function selectRange(
     | undefined;
 
   if (!ticket) {
-    if (first > last) return fail([`Reversed range: ${startAlias}..${endAlias}`]);
+    if (first > last) return fail([`Reversed range: ${labelOf(startAlias)}..${labelOf(endAlias)}`]);
     if (first === last && slots[first].kind === "block")
-      return fail([`${startAlias} is already a single block`]);
-    if (last >= limit) return fail([`${startAlias}..${endAlias} overlaps active turn`]);
-    let prop = widenForTools(state, first, last);
+      return fail([`${labelOf(startAlias)} is already a single block`]);
+    if (last >= limit)
+      return fail([`${labelOf(startAlias)}..${labelOf(endAlias)} overlaps active turn`]);
+    let prop = widenForTools(state, first, last, labelOf);
     const { errors } = prop;
     while (prop.end < limit) {
-      const next = widenForTools(state, prop.start, prop.end);
+      const next = widenForTools(state, prop.start, prop.end, labelOf);
       if (next.start === prop.start && next.end === prop.end) break;
       prop = next;
     }
@@ -164,74 +212,142 @@ export function ranges(state: DcpRuntimeState, callId?: string) {
     safeTopBlockCount: safeBlocks.length,
     blockSharePercent: totalSafe ? (safeBlockTokens / totalSafe) * 100 : 0,
     compressibleActiveTokens,
-    select: (start: string, end: string, autoClose = false) =>
-      selectRange(state, limit, start, end, autoClose),
+    select: (start: string, end: string, autoClose = false, labelOf?: (alias: string) => string) =>
+      selectRange(state, limit, start, end, autoClose, labelOf),
   };
 }
 
 export type RangeView = ReturnType<typeof ranges>;
 
-export function renderIdSpaceSnapshot(view: RangeView, opts: IdSpaceRenderOptions = {}): string {
-  const exact = (a: string, b: string) => {
+export function buildSpaceTopology(
+  view: RangeView,
+  opts: { readonly blockMergeDominancePercent?: number; readonly safeOnly?: boolean } = {},
+): SpaceTopology {
+  const selectSpan = (a: string, b: string): SpaceSpanSummary | undefined => {
     const r = view.select(a, b);
-    if (!r.ok || !r.slots.length) return;
-    const [s, e] = [r.slots[0].alias, r.slots.at(-1)!.alias];
-    return { label: spanLabel(s, e), endId: e, tok: tok(sumChars(r.slots)) };
+    if (!r.ok || !r.slots.length) return undefined;
+    const chars = sumChars(r.slots);
+    return {
+      startSlot: r.slots[0],
+      endSlot: r.slots.at(-1)!,
+      slots: r.slots,
+      chars,
+      tokens: tok(chars),
+    };
   };
   const dominance = opts.blockMergeDominancePercent ?? 50;
-  const merge =
+  const mergeCandidate =
     view.safeTopBlockCount >= 2 && view.blockSharePercent >= dominance
-      ? exact(view.safeBlocks[0].alias, view.safeBlocks.at(-1)!.alias)
+      ? selectSpan(view.safeBlocks[0].alias, view.safeBlocks.at(-1)!.alias)
       : undefined;
   const tailStart = view.safeBlocks.length ? view.safeBlocks.at(-1)!.slotIndex + 1 : 0;
   const tailEnd =
     tailStart < view.safe.length ? lastClosedEnd(view.state, tailStart, view.safe.length) : -1;
-  const tail =
-    tailEnd >= tailStart ? exact(view.safe[tailStart].alias, view.safe[tailEnd].alias) : undefined;
+  const safeTail =
+    tailEnd >= tailStart
+      ? selectSpan(view.safe[tailStart].alias, view.safe[tailEnd].alias)
+      : undefined;
 
-  const [segments, runs]: [string[], string[]] = [[], []];
-  for (let i = 0; i < view.slots.length; i++) {
-    const s = view.slots[i];
-    if (s.kind === "block") segments.push(`[${s.alias}]`);
-    else {
+  const sourceSlots = opts.safeOnly ? view.safe : view.slots;
+  const segments: SpaceSegment[] = [];
+  const runs: Extract<SpaceSegment, { kind: "run" }>[] = [];
+  const blocks: Extract<TimelineSlot, { kind: "block" }>[] = [];
+  const activeMessages: Extract<TimelineSlot, { kind: "message" }>[] = [];
+  for (let i = 0; i < sourceSlots.length; i++) {
+    const s = sourceSlots[i];
+    if (s.kind === "block") {
+      segments.push({ kind: "block", block: s });
+      blocks.push(s);
+    } else {
       let j = i;
-      while (view.slots[j + 1]?.kind === "message") j++;
-      const lbl = spanLabel(s.alias, view.slots[j].alias);
-      segments.push(`[${lbl}]`);
-      runs.push(lbl);
+      const runSlots: Extract<TimelineSlot, { kind: "message" }>[] = [s];
+      activeMessages.push(s);
+      while (sourceSlots[j + 1]?.kind === "message") {
+        j++;
+        const next = sourceSlots[j] as Extract<TimelineSlot, { kind: "message" }>;
+        runSlots.push(next);
+        activeMessages.push(next);
+      }
+      const run: Extract<SpaceSegment, { kind: "run" }> = {
+        kind: "run",
+        startIndex: s.slotIndex,
+        endIndex: runSlots.at(-1)!.slotIndex,
+        start: s,
+        end: runSlots.at(-1)!,
+        slots: runSlots,
+        chars: sumChars(runSlots),
+      };
+      segments.push(run);
+      runs.push(run);
       i = j;
     }
   }
+  const userMilestones = activeMessages.filter((n) => n.human);
+  return {
+    segments,
+    runs,
+    blocks,
+    activeMessages,
+    userMilestones,
+    blockSharePercent: view.blockSharePercent,
+    safeTopBlockCount: view.safeTopBlockCount,
+    ...(mergeCandidate ? { mergeCandidate } : {}),
+    ...(safeTail ? { safeTail } : {}),
+  };
+}
+
+export function renderIdSpaceSnapshot(view: RangeView, opts: IdSpaceRenderOptions = {}): string {
+  const label = opts.labelOf ?? ((a: string) => a);
+  const topo = buildSpaceTopology(view, {
+    blockMergeDominancePercent: opts.blockMergeDominancePercent,
+  });
+  const segments = topo.segments.map((seg) =>
+    seg.kind === "block"
+      ? `[${label(seg.block.alias)}]`
+      : `[${spanLabel(label(seg.start.alias), label(seg.end.alias))}]`,
+  );
+  const runs = topo.runs.map((run) => spanLabel(label(run.start.alias), label(run.end.alias)));
   const lines = [
     opts.heading ?? "--- Valid ID Space (SSOT) ---",
     `Timeline: ${segments.join(" -> ") || "(empty)"}`,
   ];
-  if (view.allBlocks.length) {
-    const pct = Math.round(view.blockSharePercent);
-    const share = view.safeTopBlockCount ? `, ${pct}% of compressible` : "";
+  if (topo.blocks.length) {
+    const pct = Math.round(topo.blockSharePercent);
+    const share = topo.safeTopBlockCount ? `, ${pct}% of compressible` : "";
     lines.push(
-      `Top-level blocks (${view.allBlocks.length}, ~${tok(sumChars(view.allBlocks))} tok${share}):`,
+      `Top-level blocks (${topo.blocks.length}, ~${tok(sumChars(topo.blocks as TimelineSlot[]))} tok${share}):`,
     );
-    for (const b of view.allBlocks) {
+    for (const b of topo.blocks) {
       const p = opts.includePriority === false ? "" : `, p:${b.priority}`;
       lines.push(
-        `- ${b.alias} (d:${b.depth}, ${b.coveredMessageCount} msgs, ~${tok(b.textLength)} tok${p}): ${b.title}`,
+        `- ${label(b.alias)} (d:${b.depth}, ${b.coveredMessageCount} msgs, ~${tok(b.textLength)} tok${p}): ${b.title}`,
       );
     }
-    if (merge) lines.push(`- Block merge candidate: ${merge.label} (${pct}% of compressible)`);
+    if (topo.mergeCandidate) {
+      const mergeLabel = spanLabel(
+        label(topo.mergeCandidate.startSlot.alias),
+        label(topo.mergeCandidate.endSlot.alias),
+      );
+      lines.push(`- Block merge candidate: ${mergeLabel} (${pct}% of compressible)`);
+    }
   }
-  const active = view.slots.filter((s) => s.kind === "message");
   lines.push(
     runs.length
-      ? `Active uncompressed ranges: ${runs.join(", ")} (${active.length} msgs, ~${tok(sumChars(active))} tokens)`
+      ? `Active uncompressed ranges: ${runs.join(", ")} (${topo.activeMessages.length} msgs, ~${tok(sumChars(topo.activeMessages as TimelineSlot[]))} tokens)`
       : "Active uncompressed ranges: (none)",
   );
-  const users = active.filter((n) => n.human).map((u) => u.alias);
+  const users = topo.userMilestones.map((u) => label(u.alias));
   if (users.length) {
     const list =
       users.length <= 6 ? users.join(", ") : `${users[0]}, ..., ${users.slice(-5).join(", ")}`;
     lines.push(`- User messages: ${list}${users.length > 1 ? ` (latest: ${users.at(-1)})` : ""}`);
   }
-  if (tail) lines.push(`- Safe tail: ${tail.label} (~${tail.tok} tok, closed at ${tail.endId})`);
+  if (topo.safeTail) {
+    const tailStart = label(topo.safeTail.startSlot.alias);
+    const tailEnd = label(topo.safeTail.endSlot.alias);
+    lines.push(
+      `- Safe tail: ${spanLabel(tailStart, tailEnd)} (~${topo.safeTail.tokens} tok, closed at ${tailEnd})`,
+    );
+  }
   return lines.join("\n");
 }

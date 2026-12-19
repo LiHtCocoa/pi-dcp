@@ -9,6 +9,11 @@ import { compress } from "../src/compression.ts";
 import { DcpSession } from "../src/session.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+const SEQ_CONFIG = {
+  ...DEFAULT_PI_DCP_CONFIG,
+  locator: { mode: "seq" as const },
+};
+
 // The oracle stores explicit lists of original positions, no cuts, aliases, or parent links.
 it("refines explicit leaf sets after every small legal sequence of persisted compressions", async () => {
   const sm = SessionManager.inMemory();
@@ -16,7 +21,7 @@ it("refines explicit leaf sets after every small legal sequence of persisted com
     {
       appendEntry: (k: string, data: unknown) => sm.appendCustomEntry(k, data),
     } as unknown as ExtensionAPI,
-    DEFAULT_PI_DCP_CONFIG,
+    SEQ_CONFIG,
   );
   const ctx = { sessionManager: sm, hasUI: false } as unknown as ExtensionContext;
   for (let i = 0; i < 4; i++) sm.appendMessage(userMsg(`source:${i}`, i + 1));
@@ -39,7 +44,7 @@ it("refines explicit leaf sets after every small legal sequence of persisted com
     const slots = state.timelineSlots;
     expect(slots.map((s) => ({ leaves: leaves(s), block: s.kind === "block" }))).toEqual(roots);
     const request = sm.buildSessionContext().messages;
-    const visible = project(request, state, resolvePolicy(DEFAULT_PI_DCP_CONFIG))
+    const visible = project(request, state, resolvePolicy(SEQ_CONFIG))
       .messages.map(textOf)
       .join(" ");
     for (const root of roots)

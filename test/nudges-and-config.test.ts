@@ -202,6 +202,10 @@ describe("contextLimits resolution & config trust/warnings", () => {
 
 describe("projector: echo stripping, protectedTools & anchored nudges", () => {
   it("strips echoed assistant markers before injecting the single authoritative @mN@", () => {
+    const seqConfig: PiDcpConfig = {
+      ...DEFAULT_PI_DCP_CONFIG,
+      locator: { mode: "seq" },
+    };
     const msgs: AgentMessage[] = [
       userMsg("Check auth"),
       assistantMsg("Looks good\n@m99@\n<dcp-system-reminder>stale</dcp-system-reminder>"),
@@ -209,7 +213,7 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const state = buildRuntimeStateFromBranch(entries, "e2");
 
-    const projected = projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG);
+    const projected = projectContextMessages(msgs, state, seqConfig);
     const assistantText = textOf(projected[1]);
     expect(assistantText).not.toContain("@m99@");
     expect(assistantText).not.toContain("stale");
@@ -301,10 +305,14 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
 
   it("plans an independent soft or critical reminder with the full ID space without touching the watermark", () => {
     let watermark = IDLE_WATERMARK;
+    const seqConfig: PiDcpConfig = {
+      ...DEFAULT_PI_DCP_CONFIG,
+      locator: { mode: "seq" },
+    };
     const msgs = [userMsg("Turn 1".padEnd(8_000, ".")), assistantMsg("Done"), userMsg("Turn 2")];
     const state = buildRuntimeStateFromBranch(msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m)));
     const plan = (tokens: number) =>
-      planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG, {
+      planContextProjection(msgs, state, seqConfig, {
         contextUsage: { tokens, contextWindow: 200_000, percent: tokens / 2_000 },
         watermark,
         createdAt: 100,
@@ -320,7 +328,7 @@ describe("projector: echo stripping, protectedTools & anchored nudges", () => {
     );
     expect(soft.pendingNudge?.text.match(/--- Current ID Space ---/g)).toHaveLength(1);
     expect(soft.pendingNudge?.text).toContain("Active uncompressed ranges:");
-    expect(soft.messages).toEqual(projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG));
+    expect(soft.messages).toEqual(projectContextMessages(msgs, state, seqConfig));
     expect(watermark.baseline).toBeNull();
     expect(plan(205_000).pendingNudge?.text).toContain(
       "Context budget exceeded: 205.0k / 160.0k tokens (configured ceiling)",
@@ -356,6 +364,7 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
 
       const loadConfig = vi.spyOn(configModule, "loadPiDcpConfig").mockReturnValue({
         ...DEFAULT_PI_DCP_CONFIG,
+        locator: { mode: "seq" },
         inlineReferences: { enabled },
       });
       try {
@@ -376,7 +385,7 @@ describe("index.ts hooks: before_agent_start & message_end", () => {
       expect(beforeStart).toBeDefined();
       await beforeStart!({ systemPromptOptions: { sections } }, ctx);
       expect(sections.dcp).toBe(
-        enabled ? `${DCP_SYSTEM_PROMPT}\n\n${DCP_INLINE_REFERENCE_PROMPT}` : DCP_SYSTEM_PROMPT,
+        configModule.formatDcpSystemPrompt("seq", enabled, { allowSelf: enabled }),
       );
 
       // Removes sections.dcp when compress tool is deactivated
@@ -843,6 +852,7 @@ describe("static model role policies", () => {
     const state = buildRuntimeStateFromBranch(messages.map((m, j) => makeMsgEntry(`e${j + 1}`, m)));
     const config: PiDcpConfig = {
       ...DEFAULT_PI_DCP_CONFIG,
+      locator: { mode: "seq" },
       modelRoles: { "a/model": "worker" },
       roles: {
         worker: {
@@ -1047,6 +1057,58 @@ describe("config immutability", () => {
       expect(config.contextLimits).not.toBe(DEFAULT_PI_DCP_CONFIG.contextLimits);
       expect(DEFAULT_PI_DCP_CONFIG.contextLimits.minContextPercent).toBe(50);
       expect(DEFAULT_PI_DCP_CONFIG.contextLimits.maxContextPercent).toBe(80);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves inlineReferences.mode alongside locator.mode without PARSERS key collision", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dcp-cfg-modes-"));
+    try {
+      for (const locatorMode of ["seq", "line-prefix"] as const) {
+        for (const inlineMode of ["off", "structured", "inline"] as const) {
+          const file = path.join(dir, `${locatorMode}-${inlineMode}.json`);
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              locator: { mode: locatorMode },
+              inlineReferences: {
+                enabled: inlineMode !== "off",
+                mode: inlineMode,
+                allowSelf: false,
+              },
+            }),
+          );
+          const { config, warnings } = loadPiDcpConfigWithWarnings({
+            globalConfigPath: file,
+            projectTrusted: false,
+          });
+          expect(warnings).toEqual([]);
+          expect(config.locator.mode).toBe(locatorMode);
+          expect(config.inlineReferences.mode).toBe(inlineMode);
+          expect(config.inlineReferences.allowSelf).toBe(false);
+          const policy = resolvePolicy(config, "openai/gpt-5", 200_000);
+          expect(policy.locatorMode).toBe(locatorMode);
+          expect(policy.inlineMode).toBe(inlineMode);
+          expect(policy.inlineAllowSelf).toBe(false);
+        }
+      }
+
+      const invalidFile = path.join(dir, "invalid-inline-mode.json");
+      fs.writeFileSync(
+        invalidFile,
+        JSON.stringify({
+          locator: { mode: "line-prefix" },
+          inlineReferences: { enabled: true, mode: "bogus", allowSelf: false },
+        }),
+      );
+      const { config, warnings } = loadPiDcpConfigWithWarnings({
+        globalConfigPath: invalidFile,
+        projectTrusted: false,
+      });
+      expect(config.locator.mode).toBe("line-prefix");
+      expect(config.inlineReferences.mode).toBe("inline");
+      expect(warnings.some((w) => w.includes("inlineReferences.mode"))).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

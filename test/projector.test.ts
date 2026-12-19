@@ -11,6 +11,11 @@ import {
   DCP_USER_ORIGIN_CUSTOM_TYPE,
 } from "../src/protocol.ts";
 
+const SEQ_CONFIG: PiDcpConfig = {
+  ...DEFAULT_PI_DCP_CONFIG,
+  locator: { mode: "seq" },
+};
+
 function makeMsgEntry(id: string, message: AgentMessage): SessionEntry {
   return {
     type: "message",
@@ -32,7 +37,7 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     const state = buildRuntimeStateFromBranch(entries, "e3");
 
     const snapshotBefore = JSON.stringify(msgs);
-    const projected = projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG);
+    const projected = projectContextMessages(msgs, state, SEQ_CONFIG);
 
     // Input array and objects must NEVER be mutated
     expect(JSON.stringify(msgs)).toBe(snapshotBefore);
@@ -46,9 +51,15 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     const msgsNext: AgentMessage[] = [...msgs, assistantMsg("All green")];
     const entriesNext = msgsNext.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const stateNext = buildRuntimeStateFromBranch(entriesNext, "e4");
-    const projectedNext = projectContextMessages(msgsNext, stateNext, DEFAULT_PI_DCP_CONFIG);
+    const projectedNext = projectContextMessages(msgsNext, stateNext, SEQ_CONFIG);
 
     expect(JSON.stringify(projectedNext.slice(0, 3))).toBe(JSON.stringify(projected));
+
+    // Default line-prefix mode injects zero @mN@ markers and preserves byte-identical history
+    const defaultProjected = projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG);
+    expect(textOf(defaultProjected[0])).toBe("Hello world");
+    expect(textOf(defaultProjected[1])).toBe("Hi there");
+    expect(textOf(defaultProjected[2])).toBe("Check status");
   });
 
   it("folds top-level blocks and normalizes adjacent synthetic blocks + user messages", () => {
@@ -108,7 +119,7 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     ];
 
     const state = buildRuntimeStateFromBranch(entries, "cb2");
-    const projected = projectContextMessages(msgs, state, DEFAULT_PI_DCP_CONFIG);
+    const projected = projectContextMessages(msgs, state, SEQ_CONFIG);
 
     // Adjacent b1, b2, and active user message m5 are normalized into a single user message with @m5@
     expect(projected.length).toBe(1);
@@ -123,7 +134,7 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     expect(textCombined).toContain("u3 active\n@m5@");
 
     const plan = planContextProjection(msgs, state, {
-      ...DEFAULT_PI_DCP_CONFIG,
+      ...SEQ_CONFIG,
       inlineReferences: { enabled: true },
     });
     expect(plan.messages).toEqual(projected);
@@ -151,7 +162,7 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     const mixedEntries = mixedMsgs.map((m, i) => makeMsgEntry(`em${i + 1}`, m));
     const mixedState = buildRuntimeStateFromBranch(mixedEntries, "em3");
     const mixedPlan = planContextProjection(mixedMsgs, mixedState, {
-      ...DEFAULT_PI_DCP_CONFIG,
+      ...SEQ_CONFIG,
       inlineReferences: { enabled: true },
     });
     expect(mixedPlan.visibleBlocks?.get("m2")).toEqual({
@@ -166,7 +177,8 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
       text: '[toolCall:bash] {"command":"pwd"}',
     });
     expect(mixedPlan.visibleBlocks?.get("m3")?.proseText).toBeUndefined();
-    expect(planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG).visibleBlocks).toBeUndefined();
+    expect(planContextProjection(msgs, state, SEQ_CONFIG).visibleBlocks).toBeUndefined();
+    expect(planContextProjection(msgs, state, DEFAULT_PI_DCP_CONFIG).visibleBlocks?.size).toBe(3);
     expect(
       planContextProjection([], state, {
         ...DEFAULT_PI_DCP_CONFIG,
@@ -297,9 +309,9 @@ describe("projector: 3-stage pure-function projection & passive pruning", () => 
     const entries = msgs.map((m, i) => makeMsgEntry(`e${i + 1}`, m));
     const state = buildRuntimeStateFromBranch(entries, `e${msgs.length}`);
     const config: PiDcpConfig = {
-      ...DEFAULT_PI_DCP_CONFIG,
+      ...SEQ_CONFIG,
       passivePruning: {
-        ...DEFAULT_PI_DCP_CONFIG.passivePruning,
+        ...SEQ_CONFIG.passivePruning,
         enabled: true,
         deduplicateTools: true,
         supersedeWrites: true,

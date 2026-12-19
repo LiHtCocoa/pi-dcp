@@ -9,9 +9,10 @@ import {
   type ExtensionToolContext,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import piDcpExtension from "../src/index.ts";
-import { DCP_SYSTEM_PROMPT } from "../src/config.ts";
+import * as configModule from "../src/config.ts";
+import { DCP_SYSTEM_PROMPT, DEFAULT_PI_DCP_CONFIG } from "../src/config.ts";
 import { stripAssistantMessageEcho } from "../src/messages.ts";
 import { buildRuntimeStateFromBranch } from "../src/history.ts";
 import { DCP_CUSTOM_TYPE, DCP_NUDGE_CUSTOM_TYPE, type DcpNudgeEventV1 } from "../src/protocol.ts";
@@ -46,20 +47,28 @@ function fixture() {
   let attempts = 0;
   let compressTool: ToolDefinition<Record<string, unknown>, Record<string, unknown>> | undefined;
   const hooks = new Map<string, Hook>();
-  piDcpExtension({
-    on: (name: string, hook: Hook) => hooks.set(name, hook),
-    registerCommand: () => {},
-    registerTool: (
-      definition: ToolDefinition<Record<string, unknown>, Record<string, unknown>>,
-    ) => {
-      if (definition.name === "compress") compressTool = definition;
-    },
-    appendEntry: (type: string, data: unknown) => {
-      attempts++;
-      if (failing) throw new Error("disk full");
-      session.appendCustomEntry(type, data);
-    },
-  } as unknown as ExtensionAPI);
+  const spy = vi.spyOn(configModule, "loadPiDcpConfig").mockReturnValue({
+    ...DEFAULT_PI_DCP_CONFIG,
+    locator: { mode: "seq" },
+  });
+  try {
+    piDcpExtension({
+      on: (name: string, hook: Hook) => hooks.set(name, hook),
+      registerCommand: () => {},
+      registerTool: (
+        definition: ToolDefinition<Record<string, unknown>, Record<string, unknown>>,
+      ) => {
+        if (definition.name === "compress") compressTool = definition;
+      },
+      appendEntry: (type: string, data: unknown) => {
+        attempts++;
+        if (failing) throw new Error("disk full");
+        session.appendCustomEntry(type, data);
+      },
+    } as unknown as ExtensionAPI);
+  } finally {
+    spy.mockRestore();
+  }
   const ctx = () =>
     ({
       sessionManager: session,

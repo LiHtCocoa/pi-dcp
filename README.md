@@ -9,6 +9,8 @@ losing it to a single linear compaction pass.
 
 *English · [中文](README.zh-CN.md)*
 
+*Locator & real-Pi evaluation summary: [docs/locator-evaluation.md](docs/locator-evaluation.md).*
+
 ## Why
 
 Pi's built-in compaction summarizes a whole prefix of the conversation. That is lossy in a
@@ -32,15 +34,16 @@ demand (see [Recall](#recall--expanding-blocks-back)).
 | Piece | What it does |
 | --- | --- |
 | Verified kernel | Dafny 4.11.0 fold/projection/delivery core (`kernel/*.dfy`) compiled to checked-in `build/core.cjs` |
-| `compress` tool | Folds a contiguous range of messages (`@mN@`) and/or top-level blocks (`#bK`) into one block |
-| ID space | `@mN@` for branch-local messages, `#bK` for top-level blocks; both assigned monotonically per branch |
+| Unified surface (`src/surface.ts`) | Compiles `(locator.mode, inlineReferences)` once into an exhaustive `AddressingBehavior × ReferenceBehavior` ADT so tool schema, system prompt, nudges, `/dcp` header, and runtime stay atomically aligned |
+| `compress` tool | Folds a contiguous range of messages and/or top-level blocks into one block; defaults to zero-injection `line-prefix` (`start`/`end`), with 100% legacy `seq` (`startId`/`endId`) compatibility |
+| Space topology (`src/ranges.ts`) | Locator-agnostic timeline topology rendering compact O(blocks+runs) `Visible Timeline` (zero-injection) or `ID Space` (`seq`) snapshots |
 | Persistence | Branch-local custom entries: `pi-dcp:block`, `pi-dcp:nudge` and `pi-dcp:user-origin` |
-| Projection | `context_with_system`: fold covered messages, inject block headers, tag active messages and replay anchored nudges |
+| Projection | `context_with_system`: fold covered messages, emit block summaries, keep active messages clean in zero-injection mode (or tag `@mN@` in `seq`), and replay anchored nudges |
 | Passive pruning | Optional, stateless, aggressive: dedupe tool results, supersede writes, purge old error arguments |
-| Recall | `tool_result` hook expands folded blocks when `session_search` hits inside them |
+| Recall | `tool_result` hook expands folded blocks when `session_search` hits inside them (locator-aware labels) |
 | Context limits | Optional anchored `<dcp-system-reminder>` nudges once usage crosses `minContextLimit`, escalating at `maxContextLimit` |
-| System prompt | `before_agent_start` adds a DCP section (anti-echo rule + when to compress) while `compress` is active |
-| Echo stripping | `message_end` removes echoed `@mN@` marker lines and reminder tags from assistant output |
+| System prompt | `before_agent_start` injects the mode-matched DCP prompt section while `compress` is active |
+| Echo stripping | `message_end` removes echoed reminder tags (and `@mN@` markers in injected modes) from assistant output |
 
 Because blocks are branch-bound custom entries, `/undo`, `/tree`, and forking behave correctly for
 free: a rewind to before a compression simply means those blocks are not on the branch anymore.
@@ -64,62 +67,92 @@ Pair it with [pi-session-search](https://github.com/LiHtCocoa/pi-session-search)
 
 ## The `compress` tool
 
+By default (`locator.mode: "line-prefix"`), pi-dcp uses **zero-injection line-prefix addressing**: no `@mN@` or `#bK` markers are injected into conversation messages. Ranges are addressed by copying a unique prefix of any visible line (or folded block title), with optional `user:` / `assistant:` / `tool:` / `block:` disambiguation prefixes (falling back to literal all-role matching when a line itself starts with e.g. `"user: ..."`).
+
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `startId` | string, required | — | Range start: message marker (`m5`, `@m5@`) or top-level block anchor (`b1`) |
-| `endId` | string, required | — | Range end, inclusive; same syntax, at or after `startId` |
+| `start` | string, required (zero-injection) | — | Unique prefix of the first message line (or block title) to fold; optional `user:`/`assistant:`/`tool:`/`block:` prefix |
+| `end` | string, required (zero-injection) | — | Unique prefix of the last message line (or block title) to fold, inclusive |
+| `startOccurrence` / `endOccurrence` | `"earliest"` \| `"latest"` \| number | — | Optional tie-breaker when a line prefix repeats across multiple turns |
+| `startId` / `endId` | string, required (legacy `seq`) | — | Injected-ID range bounds (`m5`, `@m5@`, `b1`) when `locator.mode` is `"seq"` |
 | `title` | string, required | — | Short semantic title for the folded sub-task (truncated to 80 chars) |
 | `summary` | string, required | — | Self-contained summary: decisions, exact paths, symbol names, verified facts, open constraints |
+| `excerpts` | array, optional (`mode: "structured"`) | — | Structured verbatim excerpts (`{ ref, lineContains?, pattern?, flags? }`) scoped to a single message/block inside the range |
 | `priority` | number, 1–5 | `3` | 1 = critical architectural decision, 5 = exploratory chatter |
 | `obligations` | record<string, string>, optional | — | Hard key/value facts or constraints carried forward by this block and verified against `summary` |
 | `resolvedObligations` | string[], optional | — | Keys of previously carried obligations explicitly discharged when re-folding child blocks |
 
-Typical flow:
+Typical flow (default zero-injection `line-prefix`):
 
 ```text
 1. … work on a self-contained sub-task …
-2. compress m3 m14 "auth race condition root cause" "<summary>"
-   → [DCP] Compressed (m3..m14) -> new block #b1 …
-3. later: compress b1 b2 "auth module milestone" "<summary>"
-   → new block #b3, depth 1
+2. compress start="Investigate auth race condition" end="All 14 auth tests passing"
+            title="auth race condition root cause" summary="<summary>"
+   → [DCP] Compressed range -> new summary block ("auth race condition root cause", depth: 0, …)
+3. later: compress start="auth race condition root cause" end="patch + verification"
+            title="auth module milestone" summary="<summary>"
+   → new block ("auth module milestone", depth: 1)
 ```
+
+Legacy `seq` mode (`"locator": { "mode": "seq" }`) preserves the original `@mN@` / `#bK` workflow and `startId` / `endId` schema with 100% compatibility, and `session_start` dynamically re-registers the `compress` tool schema whenever project configuration overrides `locator.mode` or `inlineReferences`.
+
+### Addressing modes & unified behavior/knowledge surface
+
+Tool behavior and model-facing knowledge are compiled together in `src/surface.ts` from a single typed ADT (`CompressBehavior = AddressingBehavior × ReferenceBehavior`). Changing `locator.mode` or `inlineReferences` atomically updates:
+
+- `compress` tool parameters, description, and `promptSnippet`
+- `before_agent_start` DCP system prompt section
+- `<dcp-system-reminder>` action wording, `![[self]]` codemode tip, and snapshot heading
+- `/dcp` browser header (`Visible Timeline` vs `ID Space`) and block rendering
+- Runtime boundary validation, silent-toolCall auto-closure, and recall enrichment
+
+| Config branch | Addressing family | Marker injection | Tool endpoints |
+| --- | --- | --- | --- |
+| `locator.mode: "line-prefix"` *(default)* | `zero-injection` | None (strict 0 marker leak) | `start`, `end` (+ optional `role:` prefix with literal fallback) |
+| `locator.mode: "seq"` *(legacy compatible)* | `injected-id` | `@mN@` / `#bK` | `startId`, `endId` |
 
 ### When a call is invalid
 
-IDs and good-compression invariants are validated by the verified kernel before the block is
+IDs, line prefixes, and good-compression invariants are validated by the verified kernel before the block is
 written. Calls with empty/whitespace titles or materialized summaries, invalid obligation keys or
 values, dropped/mutated required obligations (including obligations inherited from folded child
 blocks unless listed in `resolvedObligations`), or summaries that omit required obligation facts
 are rejected (`isError: true`) without mutating session history. If only the end cuts a tool batch, `compress`
-automatically extends it through the contiguous matching results in the safe prefix. The tool
-reports the requested and actual ends and the added aliases (`details.autoExpandedEnd`). This
-is built into the tool, not a config key. It never
-moves the start, absorbs unrelated messages or crosses into the executing assistant batch.
+automatically extends it through the contiguous matching results in the safe prefix (`details.autoExpandedEnd`).
+In zero-injection modes, if `start` lands on a `toolResult` whose paired assistant turn contains only silent `toolCall`/thinking blocks (no visible prose to anchor on), `compress` automatically closes the range start over those silent assistant turns while still failing closed on visible-prose splits or partial parallel tool batches.
 
 For invalid ranges, including splits that cannot be closed safely, the error includes:
 
-* the **Valid ID Space (SSOT)** — a compact snapshot of what currently exists on this branch, and
-* **validated presets**, when available, for retrying with the current branch state.
+* the current **Visible Timeline** (zero-injection) or **Valid ID Space (SSOT)** (`seq`) — an O(blocks+runs) decision map of what currently exists on this branch, and
+* **validated copyable ranges / presets**, when available, for retrying with the current branch state.
 
-Snapshots show estimated sizes and a `Safe compressible tail` ending at a validated boundary
-(`closed at mN`) when available. This is the trailing uncompressed run, not a reason to refold
-an earlier block. A block merge candidate requires at least two safe top-level blocks whose
-combined share reaches `blockMergeDominancePercent`. Check for intervening messages: the
-proposed range includes them too.
+Snapshots show estimated sizes, any **Block merge candidate** (at least two safe top-level blocks whose combined share reaches `blockMergeDominancePercent`), and a **Safe tail** ending at a validated boundary when available. In legacy `seq` mode, tolerant ID parsing still normalizes `@m0012@`, `#b01`, `m12:3`, and ` M5 ` to `m12`, `b1`, `m12`, and `m5`.
 
-For example, `@m0012@`, `#b01`, `m12:3`, and ` M5 ` normalize to `m12`, `b1`, `m12`, and `m5`.
+### Context references (`inlineReferences`, opt-in)
 
-### Inline context references (opt-in)
+Off by default (`inlineReferences: { enabled: false }`). Two opt-in modes are supported across both zero-injection and legacy `seq` locators:
+
+- **`mode: "structured"`** — exposes an optional `excerpts` array on `compress` to copy exact lines or single-message-scoped RegExp matches from inside the folded range without inventing custom Markdown tags.
+- **`mode: "inline"`** — legacy `![[...]]` Markdown embed syntax inside `compress.summary` (`![[m12]]` / `![[b3]]` / `![[m12.text]]` / `![[match(...)]]` in `seq`, or `![[quote:<prefix>]]` / `![[match(quote:<prefix>, /re/flags)]]` in zero-injection). `allowSelf` defaults to `false` when `inlineReferences` is off or structured, and can be set explicitly (`allowSelf: false | true`) in `inline` mode; `![[self]]` hints appear in prompts and nudges strictly if and only if `inline` + `allowSelf: true` is active.
 
 Enable in `~/.pi/agent/pi-dcp.json` or a trusted workspace's `.pi/pi-dcp.json`:
 
 ```json
 {
-  "inlineReferences": { "enabled": true }
+  "inlineReferences": { "enabled": true, "mode": "structured" }
 }
 ```
 
-The existing `compress.summary` Markdown can then mix generated notes and verbatim excerpts:
+Or legacy `seq` inline embeds:
+
+```json
+{
+  "locator": { "mode": "seq" },
+  "inlineReferences": { "enabled": true, "mode": "inline", "allowSelf": true }
+}
+```
+
+In `mode: "inline"`, `compress.summary` Markdown can mix generated notes and verbatim excerpts:
 
 ```markdown
 The parser's current implementation:
@@ -131,20 +164,20 @@ Relevant failing tests:
 Prior decision: [[b2]]
 ```
 
-- `![[mN]]` / `![[bK]]` embeds a visible text body **within the selected compression range**. Use the canonical IDs shown in the current context. A block embeds its current summary, not its hidden descendants. Tool-call arguments are represented as inert text; images, private reasoning and DCP control metadata are not embedded.
+- `![[mN]]` / `![[bK]]` (or `![[quote:<prefix>]]` in zero-injection) embeds a visible text body **within the selected compression range**. A block embeds its current summary, not its hidden descendants. Tool-call arguments are represented as inert text; images, private reasoning and DCP control metadata are not embedded.
 - `![[mN.text]]` embeds only visible prose text blocks of message `mN`, excluding `[toolCall:...]` JSON blocks (tool-call-only messages report `unresolved`). Works inside `match(...)` as well, e.g. `![[match(m12.text, /^Error:.*$/gm)]]`.
-- `![[self]]` embeds the visible assistant text block written **immediately before** the `compress` call (or the enclosing `codemode` call), stripping echoed DCP markers and running a single non-recursive pass over any inline references inside that text. It works standalone (`summary: "![[self]]"`), mixed with other text/embeds (`User: ![[m1]]\n\n![[self]]`), or inside `match(...)` (`![[match(self, /^## Summary[\s\S]*$/m)]]`). Useful in `codemode` to avoid JS template-literal backtick escaping errors. Active `![[self]]` embeds require `inlineReferences.enabled: true` and an immediately preceding non-empty assistant text block; otherwise the call is rejected with an actionable error instead of storing literal `"![[self]]"`.
-- `![[match(mN, /pattern/flags)]]` selects full matches using native JavaScript RegExp. Without `g`, it takes the first match; with `g`, matches are joined with newlines. Nested `match` calls can refine the selection.
+- `![[self]]` (only when `mode: "inline"` and `allowSelf: true`) embeds the visible assistant text block written **immediately before** the `compress` call (or the enclosing `codemode` call), stripping echoed DCP markers and running a single non-recursive pass over any inline references inside that text. When `allowSelf` is `false` or inline mode is off/structured, active `![[self]]` embeds are rejected with an actionable error instead of storing literal `"![[self]]"`.
+- `![[match(target, /pattern/flags)]]` selects full matches using native JavaScript RegExp scoped strictly to that single message/block. Without `g`, it takes the first match; with `g`, matches are joined with newlines. Nested `match` calls can refine the selection.
 - Plain `[[mN]]`, embeds outside the range or not visible, and invalid or timed-out expressions remain literal. A valid regex with no match inserts no text. The success response reports bounded diagnostics; none of these cases rejects an otherwise valid compression.
 - CommonMark code spans, fenced/indented code blocks and escaped openers are literal. Repeated embeds and arbitrary ordering are allowed. Only expressions in the newly authored Markdown are evaluated; inserted text is never evaluated again.
 - Evaluation is a one-shot operation against the originating DCP projection. The final Markdown is stored as the existing schema-v1 summary. Later compression, undo, recall, and disabling the feature do not re-evaluate it. Use `session_search` to recover archived details.
 
-Regular expressions run in a bounded worker with no dynamic code evaluation. Expansion is resource-limited; exceeding an enhancement budget retains the affected expression. The DCP prompt advertises this syntax when enabled (and `prompts.injectSystemPrompt` is enabled). No new tool or persistence migration is required.
+Regular expressions run in a bounded worker with no dynamic code evaluation. Expansion is resource-limited; exceeding an enhancement budget retains the affected expression. The DCP prompt advertises only the active mode's syntax when `prompts.injectSystemPrompt` is enabled. No new tool or persistence migration is required.
 
 ### Browse context with `/dcp`
 
 Run `/dcp` in interactive Pi to inspect a read-only snapshot of the current branch.
-The header shows the same ID-space renderer used by `compress` results; press `i` to expand/collapse it, or `Tab` to switch focus between the expanded header and the topic index. The index lists compression topics newest first, marking blocks as currently active, folded into a parent, or inactive (e.g. after native compaction). Press `Enter` on a topic to read the stored summary with Pi's Markdown renderer. Use arrows, Page Up/Down, Home/End to navigate; Esc returns to the index or closes the browser. The command does not send any message to the model, expand hidden descendants, or modify the session.
+The header is locator-aware (`Visible Timeline` in zero-injection mode, `ID Space` in `seq`) and shares the exact same snapshot renderer and block formatter used by `compress`; press `i` to expand/collapse it, or `Tab` to switch focus between the expanded header and the topic index. The index lists compression topics newest first, marking blocks as currently active, folded into a parent, or inactive (e.g. after native compaction). Press `Enter` on a topic to read the stored summary with Pi's Markdown renderer. Use arrows, Page Up/Down, Home/End to navigate; Esc returns to the index or closes the browser. The command does not send any message to the model, expand hidden descendants, or modify the session.
 
 ## Projection: what the model actually sees
 
@@ -155,16 +188,26 @@ The hook plans the projection without mutating its inputs:
 2. **Role normalization** — adjacent block placeholders, and a block that lands right before an
    active user message, are merged so the message stream stays role-alternating.
 3. **Passive pruning** (optional) — see below; only touches active, uncompressed messages.
-4. **Tagging** — every remaining active message gets a trailing `\n@mN@` marker so the model can
-   reference it in the next `compress` call.
+4. **Addressing / tagging** — in the default zero-injection `line-prefix` mode, active messages stay completely untouched (zero injected markers). In legacy `seq` mode, every remaining active message gets a trailing `\n@mN@` marker.
 
-Existing reminders replay at surviving anchors. Unchanged prefixes keep their original markers
+Existing reminders replay at surviving anchors. Unchanged prefixes keep their original bytes
 and reminder text; a normal non-triggering request writes no nudge entry.
 
 Pi extension inputs matched to user messages are marked with `pi-dcp:user-origin` on the branch.
-They retain message IDs but do not count as human turns for iteration pressure, pruning or the
-ID-space user list. Matching is best-effort (input text, then message text and timestamp). Old
+They retain internal IDs but do not count as human turns for iteration pressure, pruning or the
+snapshot user list. Matching is best-effort (input text, then message text and timestamp). Old
 sessions, transformed inputs or missing metadata can fall back to ordinary user treatment.
+
+## Real-Pi evaluation summary
+
+Live end-to-end evaluations were run in real Pi (`cliproxy/deepseek-flash`, all 13 native tools enabled, 24-item multi-wave audit + 9-question synthesis + 4-slot verbatim fidelity benchmark) across M3B, M3C, and post-polish regression (`post-polish-v1`, 6/6 completed, 0 censored, `AUDIT_VERDICT: PASS`) with independent read-only audits — see [docs/locator-evaluation.md](docs/locator-evaluation.md) for full tables and audit verdicts:
+
+| Finding | Measured Evidence (real Pi, `cliproxy/deepseek-flash`) |
+| --- | --- |
+| Zero marker leakage | Across M3B/M3C and `post-polish-v1`, all `pi-dcp` outputs in zero-injection arms leaked **0** `@mN@`/`#bK`/`@xxxx@` markers and produced **0** visible-text marker echoes, vs **6–30 turns/run** pre-strip `@mN@` echo in `seq` (9–23 turns/run in `post-polish-v1`) |
+| Silent-toolCall boundary closure | After adding silent-toolCall start closure, `rangeBoundary` rejections dropped from **15/56 (26.8%)** in M3B to **0/13 (0%)** in M3C and **0/22 (0%)** in `post-polish-v1` (18 live silent-start closures verified across M3C + `post-polish-v1`; 4/4 `endpointNotFound` rejections in `post-polish-v1` recovered within 1–2 turns) |
+| Unified `line-prefix` & task accuracy | In `post-polish-v1`, all 4 `line-prefix-*` runs (`line-prefix-off` & `line-prefix-structured`) completed with **24/24 (100%)** audit accuracy, **9/9 (100%)** final synthesis, **4/4 (100%)** verbatim fidelity, **0** stale-value errors, and clean resolution of both bare literal (41/44) and optional `user:`/`tool:` prefixed anchors (3/44) |
+| Why `inlineReferences` defaults to `off` | Across 32 live runs (M3B + M3C + `post-polish-v1`), live adoption of `excerpts` and `![[...]]` was **0** while direct summary writing achieved 100% verbatim fidelity; keeping it opt-in avoids unused prompt/schema tokens |
 
 ## Passive pruning (opt-in)
 
@@ -201,7 +244,8 @@ Defaults:
 ```json
 {
   "enabled": true,
-  "inlineReferences": { "enabled": false },
+  "locator": { "mode": "line-prefix" },
+  "inlineReferences": { "enabled": false, "allowSelf": false, "mode": "inline" },
   "disabledModels": [],
   "modelRoles": {},
   "roles": {},
@@ -382,7 +426,7 @@ Global and trusted project role definitions merge by field, and model assignment
 
 | Hook | Purpose |
 | --- | --- |
-| `session_start` | Load config, report validation warnings, rebuild the block tree, refresh the status bar, clean expired temp files |
+| `session_start` | Load config, dynamically sync the `compress` tool schema/surface, report validation warnings, rebuild the block tree, refresh the status bar, clean expired temp files |
 | `session_tree` | Rebuild after `/tree` navigation or `/undo`, and drop the stale nudge watermark |
 | `session_shutdown` | Drop cached state, the nudge tracker, and the status entry |
 | `before_agent_start` | Add or remove the DCP system prompt section (`prompts.injectSystemPrompt`) |
@@ -446,18 +490,22 @@ kernel/
 docs/
   SPEC.md             # formal specification & host assumptions
   CONTRACTS.md        # kernel / refinement / host / product contract matrix
+  locator-evaluation.md # distilled zero-injection locator & real-Pi evaluation report
   adr/                # architecture decision records (ADR-0001)
   economics/          # economic timing model, sequential optimality & validation records
 GLOSSARY.md           # domain vocabulary for folding & reminder economics
 build/
   core.cjs            # pre-built LF-normalized JS kernel (checked in, zero-build install)
 src/
-  index.ts            # extension entry: hooks + compress tool + /dcp command
+  index.ts            # extension entry: hooks + dynamic compress tool + /dcp command
+  surface.ts          # exhaustive AddressingBehavior x ReferenceBehavior -> tool/prompt/nudge/browser surface
+  locators/           # locator strategy registry & production implementations (line-prefix, seq)
+  locator.ts          # clean slot body extraction & shared locator utilities
   kernel.ts           # narrow ABI adapter over build/core.cjs
-  economics.ts        # branch cooldown fact replay & filter-only economic gate adapter
+  economics.ts        # branch cooldown fact replay, candidate span addressability & filter-only economic gate
   history.ts          # branch recovery, intervals, aliases, tool edges & checkpoint import
-  compression.ts      # range authorization, inline materialization & block commits
-  ranges.ts           # safe prefix metrics, ID-space snapshots & validated presets
+  compression.ts      # range authorization, silent-toolCall closure, excerpts/inline & block commits
+  ranges.ts           # locator-agnostic SpaceTopology, safe prefix metrics, snapshots & validated presets
   projection.ts       # alignment, folding, passive pruning, markers & reminder replay
   session.ts          # branch cache, pressure watermark, delivery & commit coordination
   config.ts           # configuration loading, validation, model roles & prompt templates

@@ -18,6 +18,7 @@ import {
 } from "./economics.ts";
 import { buildRuntimeStateFromBranch, type DcpRuntimeState } from "./history.ts";
 import { decide, delivery, due, type GateReasonKind } from "./kernel.ts";
+import { buildCleanSlotBodies } from "./locator.ts";
 import {
   estimateTokensFromChars,
   formatTokenCount,
@@ -33,7 +34,8 @@ import {
   type DcpContextUsage,
   type DcpNudgeEventV1,
 } from "./protocol.ts";
-import { ranges, renderIdSpaceSnapshot } from "./ranges.ts";
+import { ranges } from "./ranges.ts";
+import { resolveCompressSurface } from "./surface.ts";
 
 export interface NudgeWatermark {
   readonly baseline: { tokens: number; percent: number; topBlockCount: number } | null;
@@ -157,6 +159,18 @@ export function planContextProjection(
   if (!finish || trigger === "none" || opts.createdAt === undefined)
     return { ...projection, pressure };
 
+  const surface = resolveCompressSurface(policy.behavior);
+  const { strategy } = surface;
+  const mode = surface.behavior.addressing.mode;
+  const cleanBodies = strategy.usesProseOnly
+    ? buildCleanSlotBodies(state, projection.visibleBlocks, mode)
+    : [];
+  const idSpaceSnapshot = strategy.renderSpaceSnapshot(view, cleanBodies, {
+    includePriority: true,
+    heading: surface.nudge.snapshotHeading,
+    blockMergeDominancePercent: pol.blockMergeDominancePercent,
+  });
+
   const key = `context-pressure:${anchor.entryId}`;
   const pendingNudge: DcpNudgeEventV1 = {
     version: 1,
@@ -186,13 +200,9 @@ export function planContextProjection(
       ceiling: max ?? usage.contextWindow ?? 0,
       assistantSteps: steps,
       pressure: policy.prompts.pressure,
-      inlineReferencesEnabled: policy.inline,
+      behavior: policy.behavior,
       codemodeActive: opts.codemodeActive,
-      idSpaceSnapshot: renderIdSpaceSnapshot(view, {
-        includePriority: true,
-        heading: "--- Current ID Space ---",
-        blockMergeDominancePercent: pol.blockMergeDominancePercent,
-      }),
+      idSpaceSnapshot,
     }),
   };
   return { ...projection, pressure, pendingNudge, finish };
@@ -323,7 +333,10 @@ export class DcpSession {
       const replayed = replayCooldownFacts(ctx.sessionManager.getBranch(), state);
       const stepTokens = resolveCooldownStep(policy.pressure, contextUsage?.contextWindow);
       const ticks = policy.pressure.iterationNudgeThreshold;
-      const candidateSpan = findClosedCandidateSpan(state);
+      const candidateSpan = findClosedCandidateSpan(state, {
+        locatorMode: policy.locatorMode,
+        visibleBlocks: plan.visibleBlocks,
+      });
       const provided = this.options?.evidenceProvider?.({
         state,
         plan,

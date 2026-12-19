@@ -2,6 +2,10 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isDeepStrictEqual } from "node:util";
 import type { Policy } from "./config.ts";
 import { buildRuntimeStateFromBranch, type DcpRuntimeState } from "./history.ts";
+import { buildCleanSlotBodies, type CleanSlotBody } from "./locator.ts";
+import { getStrategy } from "./locators/registry.ts";
+import type { LocatorMode } from "./locators/types.ts";
+import type { VisibleContextBlock } from "./projection.ts";
 import {
   advanceMark,
   assessGate,
@@ -47,17 +51,55 @@ export type EconomicEvidenceProvider = (
   input: EconomicEvidenceInput,
 ) => EconomicEvidence | undefined;
 
+export interface CandidateSpanOptions {
+  readonly locatorMode?: LocatorMode;
+  readonly visibleBlocks?: ReadonlyMap<string, VisibleContextBlock>;
+}
+
+const isZeroInjectionSpanAddressable = (
+  startIdx: number,
+  endIdx: number,
+  byIndex: ReadonlyMap<number, CleanSlotBody>,
+): boolean => {
+  const endBody = byIndex.get(endIdx);
+  if (!endBody || !endBody.locatable) return false;
+  const startBody = byIndex.get(startIdx);
+  if (startBody?.locatable) return true;
+  // Mirror runtime zero-injection silent-assistant start auto-closure in compression.ts:
+  // a silent (toolCall-only, non-locatable) assistant start is still reachable if there is
+  // a locatable entry inside (startIdx, endIdx] preceded only by silent assistant messages.
+  for (let k = startIdx; k <= endIdx; k++) {
+    const body = byIndex.get(k);
+    if (!body) return false;
+    if (body.locatable) return k > startIdx;
+    if (body.kind !== "message" || body.role !== "assistant") return false;
+  }
+  return false;
+};
+
 export function findClosedCandidateSpan(
   state: DcpRuntimeState,
+  opts?: CandidateSpanOptions,
 ): readonly [string, string] | undefined {
   if (!state.kernel) return undefined;
   const view = ranges(state);
   const { slots, limit } = view;
+  const zeroInjection = opts?.locatorMode ? !getStrategy(opts.locatorMode).injectsMarkers : false;
+  const byIndex = zeroInjection
+    ? new Map(
+        buildCleanSlotBodies(state, opts?.visibleBlocks, opts?.locatorMode).map((b) => [
+          b.slotIndex,
+          b,
+        ]),
+      )
+    : undefined;
   for (let i = 0; i < limit; i++) {
     for (let j = limit - 1; j >= i; j--) {
       const start = slots[i].alias;
       const end = slots[j].alias;
-      if (view.select(start, end).ok) return [start, end];
+      if (!view.select(start, end).ok) continue;
+      if (byIndex && !isZeroInjectionSpanAddressable(i, j, byIndex)) continue;
+      return [start, end];
     }
   }
   return undefined;

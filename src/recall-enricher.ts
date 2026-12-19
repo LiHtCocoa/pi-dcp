@@ -2,8 +2,9 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { PiDcpConfig } from "./config.ts";
+import type { LocatorMode, PiDcpConfig } from "./config.ts";
 import { ancestors, messagesOf, type DcpRuntimeState } from "./history.ts";
+import { getStrategy } from "./locators/registry.ts";
 import { messageText } from "./messages.ts";
 import type { IncomingSessionSearchDetails } from "./protocol.ts";
 
@@ -11,6 +12,11 @@ export interface RecallEnrichResult {
   enrichedText: string;
   expandedBlockIds: string[];
   overflowFiles: string[];
+}
+
+export interface RecallEnrichOptions {
+  tempDir?: string;
+  locatorMode?: LocatorMode;
 }
 
 const defaultDir = () => path.join(os.tmpdir(), "pi-dcp");
@@ -36,9 +42,16 @@ export function enrichSessionSearchResult(
   details: IncomingSessionSearchDetails,
   state: DcpRuntimeState,
   config: PiDcpConfig["recall"],
-  options: { tempDir?: string } = {},
+  options: RecallEnrichOptions = {},
 ): RecallEnrichResult {
   const tempDir = options.tempDir ?? defaultDir();
+  const mode: LocatorMode = options.locatorMode ?? "seq";
+  const strategy = getStrategy(mode);
+  const fmt = strategy.formatRecall();
+  const blockLabel = (b: { alias: string; title: string }) => fmt.blockLabel(b);
+  const blockHeading = (b: { alias: string; title: string }) => fmt.blockHeading(b);
+  const blockBulletPrefix = (b: { alias: string; title: string }) => fmt.blockBulletPrefix(b);
+  const msgPrefix = (alias: string) => fmt.msgPrefix(alias);
   const { maxInlineChars, overflowSnippetRadius } = config;
   const hdr = `[session_search + DCP Recall] query=${JSON.stringify(details.query)} scope=${details.scope} (${details.hits.length}/${details.totalMatches} hits)`;
   const incomplete = Boolean(
@@ -69,9 +82,10 @@ export function enrichSessionSearchResult(
       const meta = `${roleTag(h.role, h.toolName)} | entry: ${h.entryId} | ${fmtTime(h.timestamp)}]`;
       const alias =
         h.branchStatus === "active_branch" ? state.byEntryId.get(h.entryId)?.alias : undefined;
+      const activeMarker = alias ? fmt.activeMarker(alias) : "";
       const prefix =
         h.branchStatus === "active_branch"
-          ? `[active uncompressed${alias ? ` | @${alias}@` : ""} | `
+          ? `[active uncompressed${activeMarker} | `
           : h.branchStatus === "other_branch"
             ? "[other branch | "
             : `[cross-session | ${h.sessionId} | `;
@@ -82,21 +96,21 @@ export function enrichSessionSearchResult(
       expandedBlockIds.push(item.blockId);
       const hitIds = new Set(hits.map((h) => h.entryId));
       const msgs = messagesOf(state, item);
-      const head = `${num}. [folded recall | #${item.alias} | hits: ${[...hitIds].join(", ")}]`;
+      const head = `${num}. [folded recall | ${blockLabel(item)} | hits: ${[...hitIds].join(", ")}]`;
       const pathNodes = [...ancestors(item).reverse(), item];
       const chain = [
-        `  Ancestor Summary Path: ${pathNodes.map((b, i) => `#${b.alias}${pathNodes.length === 1 ? "" : i === 0 ? " (top-level)" : i === pathNodes.length - 1 ? " (leaf)" : ""}`).join(" -> ")}`,
+        `  Ancestor Summary Path: ${pathNodes.map((b, i) => `${blockLabel(b)}${pathNodes.length === 1 ? "" : i === 0 ? " (top-level)" : i === pathNodes.length - 1 ? " (leaf)" : ""}`).join(" -> ")}`,
         ...pathNodes.flatMap((b) => [
-          `  - #${b.alias} [d:${b.depth}, ${b.coveredMessageCount} msgs] ${b.title}`,
+          `  - ${blockBulletPrefix(b)}[d:${b.depth}, ${b.coveredMessageCount} msgs] ${b.title}`,
           `    Summary: ${b.summary}`,
         ]),
       ].join("\n");
       const transcript = [
-        `=== Leaf Block #${item.alias} (${item.title}) — ${msgs.length} raw message(s) ===`,
+        `=== Leaf Block ${blockHeading(item)} — ${msgs.length} raw message(s) ===`,
         ...msgs.map((n) => {
           const tool = n.message.role === "toolResult" ? n.message.toolName : undefined;
           const badge = hitIds.has(n.entryId) ? " <<< HIT >>>" : "";
-          return `\n[${n.alias} | ${roleTag(n.message.role, tool)} | entry: ${n.entryId} | ${fmtTime(n.timestamp)}]${badge}\n${messageText(n.message)?.text ?? ""}`;
+          return `\n[${msgPrefix(n.alias)}${roleTag(n.message.role, tool)} | entry: ${n.entryId} | ${fmtTime(n.timestamp)}]${badge}\n${messageText(n.message)?.text ?? ""}`;
         }),
       ].join("\n");
       const full = `${head}\n${chain}\n\n${transcript}`;
@@ -105,9 +119,10 @@ export function enrichSessionSearchResult(
       } else {
         fs.mkdirSync(tempDir, { recursive: true });
         const file = path.join(tempDir, `recall-${crypto.randomUUID()}.md`);
+        const overflowTitle = fmt.overflowTitle(item);
         fs.writeFileSync(
           file,
-          `# DCP Recall Overflow — #${item.alias}: ${item.title}\n\n${chain}\n\n---\n\n${transcript}\n`,
+          `# DCP Recall Overflow — ${overflowTitle}\n\n${chain}\n\n---\n\n${transcript}\n`,
           { flag: "wx", mode: 0o600 },
         );
         overflowFiles.push(file);
@@ -119,9 +134,16 @@ export function enrichSessionSearchResult(
             details.isRegex,
             overflowSnippetRadius,
           );
-          return `  [Local Window | ${n.alias} | ${entryId} <<< HIT >>>]\n${w}`;
+          const winTag = fmt.windowTag({
+            alias: n.alias,
+            message: {
+              role: n.message.role,
+              ...(n.message.role === "toolResult" ? { toolName: n.message.toolName } : {}),
+            },
+          });
+          return `  [Local Window | ${winTag} | ${entryId} <<< HIT >>>]\n${w}`;
         });
-        text = `${head}\n${chain}\n\n${wins.join("\n")}\n\n[DCP Recall Overflow] #${item.alias} (${msgs.length} msgs, ${transcript.length} chars) exceeds ${maxInlineChars} chars.\nFull raw transcript saved to: ${file}\nUse the built-in \`read\` tool to inspect specific lines.`;
+        text = `${head}\n${chain}\n\n${wins.join("\n")}\n\n[DCP Recall Overflow] ${blockLabel(item)} (${msgs.length} msgs, ${transcript.length} chars) exceeds ${maxInlineChars} chars.\nFull raw transcript saved to: ${file}\nUse the built-in \`read\` tool to inspect specific lines.`;
       }
     }
     sections.push(text);
