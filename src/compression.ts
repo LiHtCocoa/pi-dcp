@@ -3,7 +3,12 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import type { TimelineSlot } from "./history.ts";
 import type { InlineDiagnostic } from "./inline.ts";
-import { readable } from "./kernel.ts";
+import {
+  readable,
+  validateCompression,
+  type CompressionVerdictKind,
+  type ObligationEntry,
+} from "./kernel.ts";
 import {
   estimateTokensFromChars,
   formatTokenCount,
@@ -26,6 +31,17 @@ export const CompressParams = Type.Object({
   }),
   priority: Type.Optional(
     Type.Number({ minimum: 1, maximum: 5, default: 3, description: "Importance 1..5." }),
+  ),
+  obligations: Type.Optional(
+    Type.Record(Type.String(), Type.String(), {
+      description:
+        "Hard key/value obligations carried by this block (must appear verbatim in summary and be carried forward on nested re-folds unless resolved).",
+    }),
+  ),
+  resolvedObligations: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "Obligation keys from covered child blocks explicitly discharged by this fold.",
+    }),
   ),
 });
 
@@ -58,6 +74,42 @@ function precedingText(slot: TimelineSlot | undefined, callId: string): string |
   const idxs = parts.flatMap((p, i) => (p?.type === "toolCall" && p.id === callId ? [i] : []));
   const prev = idxs.length === 1 ? parts[idxs[0] - 1] : undefined;
   return prev?.type === "text" && prev.text.trim() ? prev.text : undefined;
+}
+
+const QUALITY_MESSAGES: Record<Exclude<CompressionVerdictKind, "accepted">, string> = {
+  "empty-title": "Title must not be empty or whitespace-only.",
+  "empty-summary": "Summary must not be empty or whitespace-only.",
+  "invalid-obligation": "Obligation keys and values must be non-empty.",
+  "duplicate-obligation": "Conflicting or duplicate hard obligations must be resolved explicitly.",
+  "missing-obligation": "Summary omitted one or more required or carried-over hard obligations.",
+  "mutated-obligation": "Summary mutated the value of a required or carried-over hard obligation.",
+  "summary-omits-obligation":
+    "Summary text must verbatim retain every declared hard obligation value.",
+};
+
+function collectRequiredObligations(
+  slots: readonly TimelineSlot[],
+  resolved: readonly string[] | undefined,
+  extra: Readonly<Record<string, string>> | undefined,
+): ObligationEntry[] {
+  const discharged = new Set((resolved ?? []).map((k) => k.trim()));
+  const out: ObligationEntry[] = [];
+  const add = (key: string, value: string) => {
+    if (out.some((e) => e.key === key && e.value === value)) return;
+    out.push({ key, value });
+  };
+  for (const s of slots) {
+    if (s.kind !== "block" || !s.obligations) continue;
+    for (const [k, v] of Object.entries(s.obligations)) {
+      if (!discharged.has(k.trim())) add(k, v);
+    }
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (!discharged.has(k.trim())) add(k, v);
+    }
+  }
+  return out;
 }
 
 const fail = (text: string, errors?: string[]) => ({
@@ -159,6 +211,29 @@ export async function compress(
   if (signal?.aborted) return fail("[DCP] Compression cancelled; no block was written.");
 
   const title = params.title.trim().slice(0, 80);
+  const requiredObligations = collectRequiredObligations(
+    range.slots,
+    params.resolvedObligations,
+    session.requiredObligations?.(ctx),
+  );
+  const declaredObligations: ObligationEntry[] = params.obligations
+    ? Object.entries(params.obligations).map(([key, value]) => ({ key, value }))
+    : [];
+  const verdict = validateCompression({
+    title,
+    summary: summaryText,
+    required: requiredObligations,
+    declared: declaredObligations,
+  });
+  if (verdict !== "accepted") {
+    return fail(
+      `[DCP Error] Compression rejected (good-compression violation: ${verdict}): ${QUALITY_MESSAGES[verdict]}`,
+      [verdict],
+    );
+  }
+  const persistedObligations = declaredObligations.length
+    ? Object.fromEntries(declaredObligations.map((o) => [o.key, o.value]))
+    : undefined;
   const record: DcpBlockRecord = {
     version: DCP_SCHEMA_VERSION,
     blockId: `blk_${crypto.randomUUID().replace(/-/g, "")}`,
@@ -173,6 +248,7 @@ export async function compress(
       range.estimatedOriginalChars - title.length - summaryText.length,
     ),
     createdAt: Date.now(),
+    ...(persistedObligations ? { obligations: persistedObligations } : {}),
   };
   if (view.state.blocksById.has(record.blockId))
     return fail("[DCP] Duplicate block ID; no block was written.");

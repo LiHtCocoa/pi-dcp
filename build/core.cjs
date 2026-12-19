@@ -1285,6 +1285,62 @@ let _module = (function() {
       let _0_emit = (_module.__default.Offer(seen, safe, trigger)) && (written);
       return _module.Delivery.create_Delivery((seen) || (_0_emit), _0_emit);
     };
+    static Screen(s, raw, floor, step, ticks, open, critical, worthwhile, p) {
+      if ((!(open)) || ((s).is_Waiting)) {
+        return _module.Trigger.create_Quiet();
+      } else if (critical) {
+        return _module.Trigger.create_Critical();
+      } else if (((((raw).isLessThan(floor)) || (!(_module.__default.Cool(s, raw, step, ticks)))) || (!(worthwhile))) || ((p).is_Critical)) {
+        return _module.Trigger.create_Quiet();
+      } else {
+        return p;
+      }
+    };
+    static Assess(m, compatible, t, raw, step, ticks, closed, cert) {
+      if ((t).is_Quiet) {
+        return _module.GateReason.create_NoOffer();
+      } else if ((!(compatible)) || ((m).is_Waiting)) {
+        return _module.GateReason.create_Incompatible();
+      } else if ((t).is_Critical) {
+        return _module.GateReason.create_CriticalPass();
+      } else if (((step).isEqualTo(_dafny.ZERO)) || ((ticks).isEqualTo(_dafny.ZERO))) {
+        return _module.GateReason.create_CertUnknown();
+      } else if (!(_module.__default.Cool(m, raw, step, ticks))) {
+        return _module.GateReason.create_Cooldown();
+      } else if (!(closed)) {
+        return _module.GateReason.create_NoClosure();
+      } else {
+        let _source0 = _module.__default.Compare(cert);
+        {
+          if (_source0.is_Positive) {
+            return _module.GateReason.create_CertPositive();
+          }
+        }
+        {
+          if (_source0.is_NonPositive) {
+            return _module.GateReason.create_CertNonPositive();
+          }
+        }
+        {
+          return _module.GateReason.create_CertUnknown();
+        }
+      }
+    };
+    static GateTrigger(t, reason, economic) {
+      if (!(economic)) {
+        return t;
+      } else if ((((reason).is_Incompatible) || ((reason).is_CriticalPass)) || ((reason).is_CertPositive)) {
+        return t;
+      } else {
+        return _module.Trigger.create_Quiet();
+      }
+    };
+    static GateOffer(seen, safe, t, reason, economic) {
+      return _module.__default.Offer(seen, safe, _module.__default.GateTrigger(t, reason, economic));
+    };
+    static GateFinish(seen, safe, t, reason, economic, written) {
+      return _module.__default.Finish(seen, safe, _module.__default.GateTrigger(t, reason, economic), written);
+    };
     static Checkpoint(s, owners) {
       let _pat_let_tv0 = s;
       let _pat_let_tv1 = s;
@@ -1349,6 +1405,206 @@ let _module = (function() {
           return true;
         }
       }));
+    };
+    static Advance(s, e) {
+      let _source0 = e;
+      {
+        if (_source0.is_Folded) {
+          return _module.Mark.create_Waiting();
+        }
+      }
+      {
+        if (_source0.is_Sent) {
+          let _0_t = (_source0).raw;
+          return _module.Mark.create_Base(_0_t, _dafny.ZERO);
+        }
+      }
+      {
+        let _1_t = (_source0).tokens;
+        if ((s).is_Waiting) {
+          return _module.Mark.create_Base(_1_t, _dafny.ZERO);
+        } else if ((s).is_Base) {
+          return _module.Mark.create_Base((s).dtor_tokens, ((s).dtor_age).plus(_dafny.ONE));
+        } else {
+          return _module.Mark.create_Ready();
+        }
+      }
+    };
+    static RunFacts(s, xs) {
+      TAIL_CALL_START: while (true) {
+        if ((new BigNumber((xs).length)).isEqualTo(_dafny.ZERO)) {
+          return s;
+        } else {
+          let _in0 = _module.__default.Advance(s, (xs)[_dafny.ZERO]);
+          let _in1 = (xs).slice(_dafny.ONE);
+          s = _in0;
+          xs = _in1;
+          continue TAIL_CALL_START;
+        }
+      }
+    };
+    static Compare(c) {
+      if ((((!((c).dtor_valid)) || (!((c).dtor_quality))) || (((c).dtor_waitHi).isLessThan((c).dtor_waitLo))) || (((c).dtor_nowHi).isLessThan((c).dtor_nowLo))) {
+        return _module.Verdict.create_Unknown();
+      } else if ((((c).dtor_nowHi).plus((c).dtor_margin)).isLessThan((c).dtor_waitLo)) {
+        return _module.Verdict.create_Positive();
+      } else if (((c).dtor_waitHi).isLessThanOrEqualTo(((c).dtor_nowLo).plus((c).dtor_margin))) {
+        return _module.Verdict.create_NonPositive();
+      } else {
+        return _module.Verdict.create_Unknown();
+      }
+    };
+    static Dot(w, x) {
+      let _0___accumulator = _dafny.ZERO;
+      TAIL_CALL_START: while (true) {
+        if ((new BigNumber((w).length)).isEqualTo(_dafny.ZERO)) {
+          return (_dafny.ZERO).plus(_0___accumulator);
+        } else {
+          _0___accumulator = (_0___accumulator).plus(((w)[_dafny.ZERO]).multipliedBy((x)[_dafny.ZERO]));
+          let _in0 = (w).slice(_dafny.ONE);
+          let _in1 = (x).slice(_dafny.ONE);
+          w = _in0;
+          x = _in1;
+          continue TAIL_CALL_START;
+        }
+      }
+    };
+    static PositiveBundle(w, lo, margin) {
+      return ((new BigNumber((w).length)).isEqualTo(new BigNumber((lo).length))) && ((margin).isLessThan(_module.__default.Dot(w, lo)));
+    };
+    static Cool(s, raw, step, ticks) {
+      return ((s).is_Ready) || ((((s).is_Base) && ((_dafny.ZERO).isLessThan((s).dtor_age))) && (((((s).dtor_tokens).plus(step)).isLessThanOrEqualTo(raw)) || ((ticks).isLessThanOrEqualTo((s).dtor_age))));
+    };
+    static BillCert(waitCost, nowCost, margin, quality) {
+      return _module.Cert.create_Cert(true, quality, waitCost, waitCost, nowCost, nowCost, margin);
+    };
+    static UpliftCert(deltaPNum, foldValue, den, nudgeCost, margin, quality) {
+      if ((den).isEqualTo(_dafny.ZERO)) {
+        return _module.Cert.create_Cert(false, false, _dafny.ZERO, _dafny.ZERO, _dafny.ZERO, _dafny.ZERO, _dafny.ZERO);
+      } else {
+        let _0_scaledGain = (deltaPNum).multipliedBy(foldValue);
+        let _1_scaledCost = (den).multipliedBy(nudgeCost);
+        return _module.Cert.create_Cert(true, quality, _0_scaledGain, _0_scaledGain, _1_scaledCost, _1_scaledCost, (den).multipliedBy(margin));
+      }
+    };
+    static HasNonSpace(s) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((s).length)), false, function (_exists_var_0) {
+        let _0_i = _exists_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return ((_0_i).isLessThan(new BigNumber((s).length))) && ((((!_dafny.areEqual((s)[_0_i], new _dafny.CodePoint(' '.codePointAt(0)))) && (!_dafny.areEqual((s)[_0_i], new _dafny.CodePoint('\t'.codePointAt(0))))) && (!_dafny.areEqual((s)[_0_i], new _dafny.CodePoint('\n'.codePointAt(0))))) && (!_dafny.areEqual((s)[_0_i], new _dafny.CodePoint('\r'.codePointAt(0)))));
+        } else {
+          return false;
+        }
+      });
+    };
+    static MatchesAt(haystack, needle, i) {
+      return (((i).plus(new BigNumber((needle).length))).isLessThanOrEqualTo(new BigNumber((haystack).length))) && (_dafny.areEqual((haystack).slice(i, (i).plus(new BigNumber((needle).length))), needle));
+    };
+    static ContainsSubstr(haystack, needle) {
+      return ((new BigNumber((needle).length)).isLessThanOrEqualTo(new BigNumber((haystack).length))) && (_dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, ((new BigNumber((haystack).length)).minus(new BigNumber((needle).length))).plus(_dafny.ONE)), false, function (_exists_var_0) {
+        let _0_i = _exists_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return ((_0_i).isLessThanOrEqualTo((new BigNumber((haystack).length)).minus(new BigNumber((needle).length)))) && (_module.__default.MatchesAt(haystack, needle, _0_i));
+        } else {
+          return false;
+        }
+      }));
+    };
+    static ValidObligationList(xs) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((xs).length)), true, function (_forall_var_0) {
+        let _0_i = _forall_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return !((_0_i).isLessThan(new BigNumber((xs).length))) || ((_module.__default.HasNonSpace(((xs)[_0_i]).dtor_key)) && (_module.__default.HasNonSpace(((xs)[_0_i]).dtor_value)));
+        } else {
+          return true;
+        }
+      });
+    };
+    static UniqueObligationKeys(xs) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((xs).length)), true, function (_forall_var_0) {
+        let _0_i = _forall_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((xs).length)), true, function (_forall_var_1) {
+            let _1_j = _forall_var_1;
+            if (_System.nat._Is(_1_j)) {
+              return !(((_0_i).isLessThan(_1_j)) && ((_1_j).isLessThan(new BigNumber((xs).length)))) || (!_dafny.areEqual(((xs)[_0_i]).dtor_key, ((xs)[_1_j]).dtor_key));
+            } else {
+              return true;
+            }
+          });
+        } else {
+          return true;
+        }
+      });
+    };
+    static HasKey(xs, k) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((xs).length)), false, function (_exists_var_0) {
+        let _0_i = _exists_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return ((_0_i).isLessThan(new BigNumber((xs).length))) && (_dafny.areEqual(((xs)[_0_i]).dtor_key, k));
+        } else {
+          return false;
+        }
+      });
+    };
+    static HasEntry(xs, k, v) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((xs).length)), false, function (_exists_var_0) {
+        let _0_i = _exists_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return ((_0_i).isLessThan(new BigNumber((xs).length))) && ((_dafny.areEqual(((xs)[_0_i]).dtor_key, k)) && (_dafny.areEqual(((xs)[_0_i]).dtor_value, v)));
+        } else {
+          return false;
+        }
+      });
+    };
+    static MissingAnyKey(req, decl) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((req).length)), false, function (_exists_var_0) {
+        let _0_i = _exists_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return ((_0_i).isLessThan(new BigNumber((req).length))) && (!(_module.__default.HasKey(decl, ((req)[_0_i]).dtor_key)));
+        } else {
+          return false;
+        }
+      });
+    };
+    static PreservesObligations(req, decl) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((req).length)), true, function (_forall_var_0) {
+        let _0_i = _forall_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return !((_0_i).isLessThan(new BigNumber((req).length))) || (_module.__default.HasEntry(decl, ((req)[_0_i]).dtor_key, ((req)[_0_i]).dtor_value));
+        } else {
+          return true;
+        }
+      });
+    };
+    static SummaryMentionsAll(summary, decl) {
+      return _dafny.Quantifier(_dafny.IntegerRange(_dafny.ZERO, new BigNumber((decl).length)), true, function (_forall_var_0) {
+        let _0_i = _forall_var_0;
+        if (_System.nat._Is(_0_i)) {
+          return !((_0_i).isLessThan(new BigNumber((decl).length))) || (_module.__default.ContainsSubstr(summary, ((decl)[_0_i]).dtor_value));
+        } else {
+          return true;
+        }
+      });
+    };
+    static ValidateCompression(title, summary, required, declared) {
+      if (!(_module.__default.HasNonSpace(title))) {
+        return _module.CompressionVerdict.create_EmptyTitle();
+      } else if (!(_module.__default.HasNonSpace(summary))) {
+        return _module.CompressionVerdict.create_EmptySummary();
+      } else if ((!(_module.__default.ValidObligationList(required))) || (!(_module.__default.ValidObligationList(declared)))) {
+        return _module.CompressionVerdict.create_InvalidObligation();
+      } else if ((!(_module.__default.UniqueObligationKeys(required))) || (!(_module.__default.UniqueObligationKeys(declared)))) {
+        return _module.CompressionVerdict.create_DuplicateObligation();
+      } else if (_module.__default.MissingAnyKey(required, declared)) {
+        return _module.CompressionVerdict.create_MissingObligation();
+      } else if (!(_module.__default.PreservesObligations(required, declared))) {
+        return _module.CompressionVerdict.create_MutatedObligation();
+      } else if (!(_module.__default.SummaryMentionsAll(summary, declared))) {
+        return _module.CompressionVerdict.create_SummaryOmitsObligation();
+      } else {
+        return _module.CompressionVerdict.create_CompressionAccepted();
+      }
     };
     static Cut(s, i) {
       if ((i).isEqualTo(_dafny.ZERO)) {
@@ -1789,6 +2045,505 @@ let _module = (function() {
       return class {
         static get Default() {
           return Ticket.Default();
+        }
+      };
+    }
+  }
+
+  $module.Mark = class Mark {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_Ready() {
+      let $dt = new Mark(0);
+      return $dt;
+    }
+    static create_Waiting() {
+      let $dt = new Mark(1);
+      return $dt;
+    }
+    static create_Base(tokens, age) {
+      let $dt = new Mark(2);
+      $dt.tokens = tokens;
+      $dt.age = age;
+      return $dt;
+    }
+    get is_Ready() { return this.$tag === 0; }
+    get is_Waiting() { return this.$tag === 1; }
+    get is_Base() { return this.$tag === 2; }
+    get dtor_tokens() { return this.tokens; }
+    get dtor_age() { return this.age; }
+    toString() {
+      if (this.$tag === 0) {
+        return "Mark.Ready";
+      } else if (this.$tag === 1) {
+        return "Mark.Waiting";
+      } else if (this.$tag === 2) {
+        return "Mark.Base" + "(" + _dafny.toString(this.tokens) + ", " + _dafny.toString(this.age) + ")";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0;
+      } else if (this.$tag === 1) {
+        return other.$tag === 1;
+      } else if (this.$tag === 2) {
+        return other.$tag === 2 && _dafny.areEqual(this.tokens, other.tokens) && _dafny.areEqual(this.age, other.age);
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.Mark.create_Ready();
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return Mark.Default();
+        }
+      };
+    }
+  }
+
+  $module.Fact = class Fact {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_Folded() {
+      let $dt = new Fact(0);
+      return $dt;
+    }
+    static create_Sample(tokens) {
+      let $dt = new Fact(1);
+      $dt.tokens = tokens;
+      return $dt;
+    }
+    static create_Sent(raw) {
+      let $dt = new Fact(2);
+      $dt.raw = raw;
+      return $dt;
+    }
+    get is_Folded() { return this.$tag === 0; }
+    get is_Sample() { return this.$tag === 1; }
+    get is_Sent() { return this.$tag === 2; }
+    get dtor_tokens() { return this.tokens; }
+    get dtor_raw() { return this.raw; }
+    toString() {
+      if (this.$tag === 0) {
+        return "Fact.Folded";
+      } else if (this.$tag === 1) {
+        return "Fact.Sample" + "(" + _dafny.toString(this.tokens) + ")";
+      } else if (this.$tag === 2) {
+        return "Fact.Sent" + "(" + _dafny.toString(this.raw) + ")";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0;
+      } else if (this.$tag === 1) {
+        return other.$tag === 1 && _dafny.areEqual(this.tokens, other.tokens);
+      } else if (this.$tag === 2) {
+        return other.$tag === 2 && _dafny.areEqual(this.raw, other.raw);
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.Fact.create_Folded();
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return Fact.Default();
+        }
+      };
+    }
+  }
+
+  $module.Cert = class Cert {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_Cert(valid, quality, waitLo, waitHi, nowLo, nowHi, margin) {
+      let $dt = new Cert(0);
+      $dt.valid = valid;
+      $dt.quality = quality;
+      $dt.waitLo = waitLo;
+      $dt.waitHi = waitHi;
+      $dt.nowLo = nowLo;
+      $dt.nowHi = nowHi;
+      $dt.margin = margin;
+      return $dt;
+    }
+    get is_Cert() { return this.$tag === 0; }
+    get dtor_valid() { return this.valid; }
+    get dtor_quality() { return this.quality; }
+    get dtor_waitLo() { return this.waitLo; }
+    get dtor_waitHi() { return this.waitHi; }
+    get dtor_nowLo() { return this.nowLo; }
+    get dtor_nowHi() { return this.nowHi; }
+    get dtor_margin() { return this.margin; }
+    toString() {
+      if (this.$tag === 0) {
+        return "Cert.Cert" + "(" + _dafny.toString(this.valid) + ", " + _dafny.toString(this.quality) + ", " + _dafny.toString(this.waitLo) + ", " + _dafny.toString(this.waitHi) + ", " + _dafny.toString(this.nowLo) + ", " + _dafny.toString(this.nowHi) + ", " + _dafny.toString(this.margin) + ")";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0 && this.valid === other.valid && this.quality === other.quality && _dafny.areEqual(this.waitLo, other.waitLo) && _dafny.areEqual(this.waitHi, other.waitHi) && _dafny.areEqual(this.nowLo, other.nowLo) && _dafny.areEqual(this.nowHi, other.nowHi) && _dafny.areEqual(this.margin, other.margin);
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.Cert.create_Cert(false, false, _dafny.ZERO, _dafny.ZERO, _dafny.ZERO, _dafny.ZERO, _dafny.ZERO);
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return Cert.Default();
+        }
+      };
+    }
+  }
+
+  $module.Verdict = class Verdict {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_Positive() {
+      let $dt = new Verdict(0);
+      return $dt;
+    }
+    static create_NonPositive() {
+      let $dt = new Verdict(1);
+      return $dt;
+    }
+    static create_Unknown() {
+      let $dt = new Verdict(2);
+      return $dt;
+    }
+    get is_Positive() { return this.$tag === 0; }
+    get is_NonPositive() { return this.$tag === 1; }
+    get is_Unknown() { return this.$tag === 2; }
+    static get AllSingletonConstructors() {
+      return this.AllSingletonConstructors_();
+    }
+    static *AllSingletonConstructors_() {
+      yield Verdict.create_Positive();
+      yield Verdict.create_NonPositive();
+      yield Verdict.create_Unknown();
+    }
+    toString() {
+      if (this.$tag === 0) {
+        return "Verdict.Positive";
+      } else if (this.$tag === 1) {
+        return "Verdict.NonPositive";
+      } else if (this.$tag === 2) {
+        return "Verdict.Unknown";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0;
+      } else if (this.$tag === 1) {
+        return other.$tag === 1;
+      } else if (this.$tag === 2) {
+        return other.$tag === 2;
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.Verdict.create_Positive();
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return Verdict.Default();
+        }
+      };
+    }
+  }
+
+  $module.GateReason = class GateReason {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_NoOffer() {
+      let $dt = new GateReason(0);
+      return $dt;
+    }
+    static create_Incompatible() {
+      let $dt = new GateReason(1);
+      return $dt;
+    }
+    static create_CriticalPass() {
+      let $dt = new GateReason(2);
+      return $dt;
+    }
+    static create_Cooldown() {
+      let $dt = new GateReason(3);
+      return $dt;
+    }
+    static create_NoClosure() {
+      let $dt = new GateReason(4);
+      return $dt;
+    }
+    static create_CertPositive() {
+      let $dt = new GateReason(5);
+      return $dt;
+    }
+    static create_CertNonPositive() {
+      let $dt = new GateReason(6);
+      return $dt;
+    }
+    static create_CertUnknown() {
+      let $dt = new GateReason(7);
+      return $dt;
+    }
+    get is_NoOffer() { return this.$tag === 0; }
+    get is_Incompatible() { return this.$tag === 1; }
+    get is_CriticalPass() { return this.$tag === 2; }
+    get is_Cooldown() { return this.$tag === 3; }
+    get is_NoClosure() { return this.$tag === 4; }
+    get is_CertPositive() { return this.$tag === 5; }
+    get is_CertNonPositive() { return this.$tag === 6; }
+    get is_CertUnknown() { return this.$tag === 7; }
+    static get AllSingletonConstructors() {
+      return this.AllSingletonConstructors_();
+    }
+    static *AllSingletonConstructors_() {
+      yield GateReason.create_NoOffer();
+      yield GateReason.create_Incompatible();
+      yield GateReason.create_CriticalPass();
+      yield GateReason.create_Cooldown();
+      yield GateReason.create_NoClosure();
+      yield GateReason.create_CertPositive();
+      yield GateReason.create_CertNonPositive();
+      yield GateReason.create_CertUnknown();
+    }
+    toString() {
+      if (this.$tag === 0) {
+        return "GateReason.NoOffer";
+      } else if (this.$tag === 1) {
+        return "GateReason.Incompatible";
+      } else if (this.$tag === 2) {
+        return "GateReason.CriticalPass";
+      } else if (this.$tag === 3) {
+        return "GateReason.Cooldown";
+      } else if (this.$tag === 4) {
+        return "GateReason.NoClosure";
+      } else if (this.$tag === 5) {
+        return "GateReason.CertPositive";
+      } else if (this.$tag === 6) {
+        return "GateReason.CertNonPositive";
+      } else if (this.$tag === 7) {
+        return "GateReason.CertUnknown";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0;
+      } else if (this.$tag === 1) {
+        return other.$tag === 1;
+      } else if (this.$tag === 2) {
+        return other.$tag === 2;
+      } else if (this.$tag === 3) {
+        return other.$tag === 3;
+      } else if (this.$tag === 4) {
+        return other.$tag === 4;
+      } else if (this.$tag === 5) {
+        return other.$tag === 5;
+      } else if (this.$tag === 6) {
+        return other.$tag === 6;
+      } else if (this.$tag === 7) {
+        return other.$tag === 7;
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.GateReason.create_NoOffer();
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return GateReason.Default();
+        }
+      };
+    }
+  }
+
+  $module.Obligation = class Obligation {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_Obligation(key, value) {
+      let $dt = new Obligation(0);
+      $dt.key = key;
+      $dt.value = value;
+      return $dt;
+    }
+    get is_Obligation() { return this.$tag === 0; }
+    get dtor_key() { return this.key; }
+    get dtor_value() { return this.value; }
+    toString() {
+      if (this.$tag === 0) {
+        return "Obligation.Obligation" + "(" + this.key.toVerbatimString(true) + ", " + this.value.toVerbatimString(true) + ")";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0 && _dafny.areEqual(this.key, other.key) && _dafny.areEqual(this.value, other.value);
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.Obligation.create_Obligation(_dafny.Seq.UnicodeFromString(""), _dafny.Seq.UnicodeFromString(""));
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return Obligation.Default();
+        }
+      };
+    }
+  }
+
+  $module.CompressionVerdict = class CompressionVerdict {
+    constructor(tag) {
+      this.$tag = tag;
+    }
+    static create_CompressionAccepted() {
+      let $dt = new CompressionVerdict(0);
+      return $dt;
+    }
+    static create_EmptyTitle() {
+      let $dt = new CompressionVerdict(1);
+      return $dt;
+    }
+    static create_EmptySummary() {
+      let $dt = new CompressionVerdict(2);
+      return $dt;
+    }
+    static create_InvalidObligation() {
+      let $dt = new CompressionVerdict(3);
+      return $dt;
+    }
+    static create_DuplicateObligation() {
+      let $dt = new CompressionVerdict(4);
+      return $dt;
+    }
+    static create_MissingObligation() {
+      let $dt = new CompressionVerdict(5);
+      return $dt;
+    }
+    static create_MutatedObligation() {
+      let $dt = new CompressionVerdict(6);
+      return $dt;
+    }
+    static create_SummaryOmitsObligation() {
+      let $dt = new CompressionVerdict(7);
+      return $dt;
+    }
+    get is_CompressionAccepted() { return this.$tag === 0; }
+    get is_EmptyTitle() { return this.$tag === 1; }
+    get is_EmptySummary() { return this.$tag === 2; }
+    get is_InvalidObligation() { return this.$tag === 3; }
+    get is_DuplicateObligation() { return this.$tag === 4; }
+    get is_MissingObligation() { return this.$tag === 5; }
+    get is_MutatedObligation() { return this.$tag === 6; }
+    get is_SummaryOmitsObligation() { return this.$tag === 7; }
+    static get AllSingletonConstructors() {
+      return this.AllSingletonConstructors_();
+    }
+    static *AllSingletonConstructors_() {
+      yield CompressionVerdict.create_CompressionAccepted();
+      yield CompressionVerdict.create_EmptyTitle();
+      yield CompressionVerdict.create_EmptySummary();
+      yield CompressionVerdict.create_InvalidObligation();
+      yield CompressionVerdict.create_DuplicateObligation();
+      yield CompressionVerdict.create_MissingObligation();
+      yield CompressionVerdict.create_MutatedObligation();
+      yield CompressionVerdict.create_SummaryOmitsObligation();
+    }
+    toString() {
+      if (this.$tag === 0) {
+        return "CompressionVerdict.CompressionAccepted";
+      } else if (this.$tag === 1) {
+        return "CompressionVerdict.EmptyTitle";
+      } else if (this.$tag === 2) {
+        return "CompressionVerdict.EmptySummary";
+      } else if (this.$tag === 3) {
+        return "CompressionVerdict.InvalidObligation";
+      } else if (this.$tag === 4) {
+        return "CompressionVerdict.DuplicateObligation";
+      } else if (this.$tag === 5) {
+        return "CompressionVerdict.MissingObligation";
+      } else if (this.$tag === 6) {
+        return "CompressionVerdict.MutatedObligation";
+      } else if (this.$tag === 7) {
+        return "CompressionVerdict.SummaryOmitsObligation";
+      } else  {
+        return "<unexpected>";
+      }
+    }
+    equals(other) {
+      if (this === other) {
+        return true;
+      } else if (this.$tag === 0) {
+        return other.$tag === 0;
+      } else if (this.$tag === 1) {
+        return other.$tag === 1;
+      } else if (this.$tag === 2) {
+        return other.$tag === 2;
+      } else if (this.$tag === 3) {
+        return other.$tag === 3;
+      } else if (this.$tag === 4) {
+        return other.$tag === 4;
+      } else if (this.$tag === 5) {
+        return other.$tag === 5;
+      } else if (this.$tag === 6) {
+        return other.$tag === 6;
+      } else if (this.$tag === 7) {
+        return other.$tag === 7;
+      } else  {
+        return false; // unexpected
+      }
+    }
+    static Default() {
+      return _module.CompressionVerdict.create_CompressionAccepted();
+    }
+    static Rtd() {
+      return class {
+        static get Default() {
+          return CompressionVerdict.Default();
         }
       };
     }

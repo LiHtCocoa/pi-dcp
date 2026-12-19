@@ -8,3 +8,4 @@ build/core-js.dtr
 *.tsbuildinfo
 .DS_Store
 Thumbs.db
+scripts/economics/.bridge-*/

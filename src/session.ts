@@ -7,8 +7,17 @@ import {
   type PiDcpConfig,
   type Policy,
 } from "./config.ts";
+import {
+  applyEconomicGate,
+  findClosedCandidateSpan,
+  replayCooldownFacts,
+  resolveCooldownStep,
+  type EconomicEvidence,
+  type EconomicEvidenceProvider,
+  type ReminderTimingMode,
+} from "./economics.ts";
 import { buildRuntimeStateFromBranch, type DcpRuntimeState } from "./history.ts";
-import { decide, delivery, due } from "./kernel.ts";
+import { decide, delivery, due, type GateReasonKind } from "./kernel.ts";
 import {
   estimateTokensFromChars,
   formatTokenCount,
@@ -37,6 +46,11 @@ export interface ContextPlan extends Projection {
     gatedByLowYield: boolean;
     watermark: NudgeWatermark;
     deliveryWatermark: NudgeWatermark;
+  };
+  economics?: {
+    mode: ReminderTimingMode;
+    reason: GateReasonKind;
+    gated: boolean;
   };
   pendingNudge?: DcpNudgeEventV1;
   finish?: (written: boolean) => boolean;
@@ -187,12 +201,20 @@ export function planContextProjection(
 const modelKeyOf = (ctx: ExtensionContext) =>
   ctx.model?.provider && ctx.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 
+export interface DcpSessionOptions {
+  readonly evidenceProvider?: EconomicEvidenceProvider;
+  readonly requiredObligations?: (
+    ctx: ExtensionContext,
+  ) => Readonly<Record<string, string>> | undefined;
+}
+
 export class DcpSession {
   private cached?: DcpRuntimeState;
   private epoch = 0;
   private revision = 0;
   private watermark = IDLE_WATERMARK;
   private lastModelKey?: string;
+  private lastEconomics?: ContextPlan["economics"];
   private snapshot?: {
     sessionId: string;
     leafId: string | null;
@@ -200,10 +222,15 @@ export class DcpSession {
     blocks: ReadonlyMap<string, VisibleContextBlock>;
   };
 
-  constructor(
-    private pi: ExtensionAPI,
-    public config: PiDcpConfig,
-  ) {}
+  private pi: ExtensionAPI;
+  public config: PiDcpConfig;
+  private options?: DcpSessionOptions;
+
+  constructor(pi: ExtensionAPI, config: PiDcpConfig, options?: DcpSessionOptions) {
+    this.pi = pi;
+    this.config = config;
+    this.options = options;
+  }
 
   endTurn = () => {
     this.epoch++;
@@ -213,12 +240,15 @@ export class DcpSession {
     this.endTurn();
     this.watermark = IDLE_WATERMARK;
     this.cached = undefined;
+    this.lastEconomics = undefined;
   };
   invalidate = () => {
     this.cached = undefined;
   };
   enabled = (ctx: ExtensionContext) => isDcpEnabledForModel(this.config, modelKeyOf(ctx));
   policy = (ctx: ExtensionContext) => resolvePolicy(this.config, modelKeyOf(ctx));
+  requiredObligations = (ctx: ExtensionContext) => this.options?.requiredObligations?.(ctx);
+  economicsDiagnostic = () => this.lastEconomics;
 
   history({ sessionManager }: ExtensionContext) {
     const [leafId, branch] = [sessionManager.getLeafId(), sessionManager.getBranch()];
@@ -278,21 +308,50 @@ export class DcpSession {
     const contextUsage = ctx.getContextUsage?.();
     const state = this.history(ctx);
     const compat = ctx.model?.compat;
-    const plan = planContextProjection(
-      input,
-      state,
-      resolvePolicy(this.config, modelKey, contextUsage?.contextWindow),
-      {
-        contextUsage,
-        watermark: this.watermark,
-        createdAt: typeof this.pi.appendEntry === "function" ? Date.now() : undefined,
-        codemodeActive: this.pi.getActiveTools?.()?.includes("codemode"),
-        requiresAssistantAfterToolResult:
-          !!compat &&
-          "requiresAssistantAfterToolResult" in compat &&
-          compat.requiresAssistantAfterToolResult === true,
-      },
-    );
+    const policy = resolvePolicy(this.config, modelKey, contextUsage?.contextWindow);
+    let plan = planContextProjection(input, state, policy, {
+      contextUsage,
+      watermark: this.watermark,
+      createdAt: typeof this.pi.appendEntry === "function" ? Date.now() : undefined,
+      codemodeActive: this.pi.getActiveTools?.()?.includes("codemode"),
+      requiresAssistantAfterToolResult:
+        !!compat &&
+        "requiresAssistantAfterToolResult" in compat &&
+        compat.requiresAssistantAfterToolResult === true,
+    });
+    if (policy.pressure.reminderTiming !== "legacy") {
+      const replayed = replayCooldownFacts(ctx.sessionManager.getBranch(), state);
+      const stepTokens = resolveCooldownStep(policy.pressure, contextUsage?.contextWindow);
+      const ticks = policy.pressure.iterationNudgeThreshold;
+      const candidateSpan = findClosedCandidateSpan(state);
+      const provided = this.options?.evidenceProvider?.({
+        state,
+        plan,
+        mark: replayed.ok ? replayed.mark : undefined,
+        compatible: replayed.ok,
+        candidateSpan,
+        stepTokens,
+        ticks,
+      });
+      const evidence: EconomicEvidence | undefined = provided
+        ? {
+            ...provided,
+            closed: provided.closed ?? candidateSpan !== undefined,
+            span: provided.span ?? candidateSpan,
+          }
+        : candidateSpan
+          ? { closed: true, span: candidateSpan }
+          : undefined;
+      plan = applyEconomicGate(plan, state, {
+        mode: policy.pressure.reminderTiming,
+        mark: replayed.ok ? replayed.mark : undefined,
+        compatible: replayed.ok,
+        stepTokens,
+        ticks,
+        evidence,
+      }).plan;
+    }
+    this.lastEconomics = plan.economics;
     if (plan.visibleBlocks) {
       this.snapshot = {
         sessionId: ctx.sessionManager.getSessionId(),
