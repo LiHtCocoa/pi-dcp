@@ -518,8 +518,8 @@ describe("line-prefix recovery, snapshot, and compatibility helpers", () => {
     expect(snap).toContain("Top-level blocks (1,");
     expect(snap).toContain("- Gamma release notes");
     expect(snap).toContain("Active uncompressed ranges (2 msgs,");
-    expect(snap).toContain("Alpha deployment checklist");
-    expect(snap).toContain("Beta incident review");
+    expect(snap).toContain("- Alpha -> Beta (2 msgs,");
+    expect(snap).not.toContain("Alpha deployment checklist");
     expect(snap).toContain("User messages (1):");
     expect(snap).not.toContain("- user: ");
     expect(snap).not.toContain("Delta active turn");
@@ -534,12 +534,13 @@ describe("line-prefix recovery, snapshot, and compatibility helpers", () => {
     });
     const longCtx = makeCtx([longJson], 1);
     const longSnap = linePrefixStrategy.renderSpaceSnapshot(longCtx.view, longCtx.cleanBodies, {});
-    const rangeLine = longSnap.split("\n").find((line) => line.startsWith('- {"payload":"'));
+    const rangeLine = longSnap.split("\n").find((line) => line.startsWith('- {"pa'));
     expect(rangeLine).toBeDefined();
-    expect(rangeLine!.length).toBeLessThanOrEqual(200);
+    expect(rangeLine!.length).toBeLessThanOrEqual(80);
     expect(longSnap).not.toContain("...");
     expect(longSnap).not.toContain("\u2026");
     const copiedPrefix = rangeLine!.slice(2, rangeLine!.indexOf(" (1 msg"));
+    expect(copiedPrefix.length).toBeLessThanOrEqual(32);
     expect(linePrefixStrategy.resolveRef(copiedPrefix, undefined, longCtx)).toMatchObject({
       ok: true,
       slotIndex: 0,
@@ -577,6 +578,118 @@ describe("line-prefix recovery, snapshot, and compatibility helpers", () => {
     const snap2 = linePrefixStrategy.renderSpaceSnapshot(ctx2.view, ctx2.cleanBodies);
     expect(snap2).not.toContain("Hidden placeholder");
     expect(hasZeroInjectionLeak(snap2)).toBe(false);
+  });
+
+  it("computes minimal unique snapshot prefixes and falls back to (occ:N) over max len", () => {
+    const shared = "2026-12-24T05:00:00Z [INFO] service=billing-worker request=";
+    const bodies = [
+      makeBody({
+        slotIndex: 0,
+        role: "toolResult",
+        text: shared + "alpha-001 completed",
+      }),
+      makeBody({
+        slotIndex: 1,
+        role: "toolResult",
+        text: shared + "beta-002 completed",
+      }),
+      makeBody({
+        slotIndex: 2,
+        role: "user",
+        text: "请帮我检查一下配置文件里面的端口设置",
+      }),
+      makeBody({
+        slotIndex: 3,
+        role: "user",
+        text: "请帮我检查一下数据库连接的超时参数",
+      }),
+    ];
+    const ctx = makeCtx(bodies, 4);
+    const snap = linePrefixStrategy.renderSpaceSnapshot(ctx.view, ctx.cleanBodies, {});
+
+    // Shared >32-char prefix falls back to bounded short prefix + 1-based (occ:N)
+    const rangeLine = snap
+      .split("\n")
+      .find((line) => line.startsWith("- 2026-12-24T05:00:00Z [INFO] (occ:1) -> "));
+    expect(rangeLine).toBeDefined();
+    expect(rangeLine).toContain("请帮我检查一下数 (4 msgs,");
+    expect(snap).toContain("- 请帮我检查一下配\n");
+    expect(snap).not.toContain("配置文件");
+    expect(snap).not.toContain("alpha-001");
+    expect(snap).not.toContain("...");
+    expect(hasZeroInjectionLeak(snap)).toBe(false);
+
+    // Verify (occ:1) and (occ:2) resolve deterministically via startOccurrence/endOccurrence
+    const occRange = linePrefixStrategy.resolveRange(
+      {
+        start: "2026-12-24T05:00:00Z [INFO]",
+        startOccurrence: 1,
+        end: "2026-12-24T05:00:00Z [INFO]",
+        endOccurrence: 2,
+      },
+      ctx,
+    );
+    expect(occRange).toMatchObject({ ok: true, startSlotIndex: 0, endSlotIndex: 1 });
+
+    // CJK minimal unique prefix resolves uniquely and stays compact
+    expect(linePrefixStrategy.resolveRef("请帮我检查一下配", undefined, ctx)).toMatchObject({
+      ok: true,
+      slotIndex: 2,
+      matchCount: 1,
+    });
+    expect(linePrefixStrategy.resolveRef("请帮我检查一下数", undefined, ctx)).toMatchObject({
+      ok: true,
+      slotIndex: 3,
+      matchCount: 1,
+    });
+  });
+
+  it("picks a shorter unique later line over max len and numbers same-role duplicates", () => {
+    const sharedHeader = "==== VERBOSE LOG HEADER FOR WORKER PIPELINE ====";
+    const bodies = [
+      makeBody({
+        slotIndex: 0,
+        role: "toolResult",
+        text: sharedHeader + "\nFAIL src/auth.ts",
+      }),
+      makeBody({
+        slotIndex: 1,
+        role: "toolResult",
+        text: sharedHeader + "\nPASS src/billing.ts",
+      }),
+      makeBody({
+        slotIndex: 2,
+        role: "user",
+        text: "Check status now",
+      }),
+      makeBody({
+        slotIndex: 3,
+        role: "user",
+        text: "Check status now",
+      }),
+    ];
+    const ctx = makeCtx(bodies, 4);
+    const snap = linePrefixStrategy.renderSpaceSnapshot(ctx.view, ctx.cleanBodies, {});
+
+    // Line 1 shared header (>32 chars) skipped in favor of compact unique line 2 ("FAIL")
+    expect(snap).toContain("- FAIL -> Check status now (occ:2) (4 msgs,");
+    expect(snap).toContain("- Check status now (occ:1)");
+    expect(snap).toContain("- Check status now (occ:2)");
+    expect(linePrefixStrategy.resolveRef("FAIL", undefined, ctx)).toMatchObject({
+      ok: true,
+      slotIndex: 0,
+      matchCount: 1,
+    });
+    expect(linePrefixStrategy.resolveRef("Check status now", 1, ctx)).toMatchObject({
+      ok: true,
+      slotIndex: 2,
+      matchCount: 2,
+    });
+    expect(linePrefixStrategy.resolveRef("Check status now", 2, ctx)).toMatchObject({
+      ok: true,
+      slotIndex: 3,
+      matchCount: 2,
+    });
   });
 
   it("extracts excerpts via ref and legacy source anchors inside range", () => {
@@ -801,7 +914,7 @@ describe("zero-injection silent-toolCall boundary closure", () => {
     const errText = res.content[0]?.text ?? "";
     expect(errText).toContain("splits a toolCall/toolResult pair");
     expect(errText).toContain("Suggested range (closes tool pairs):");
-    expect(errText).toContain("Checking billing-api");
+    expect(errText).toContain('start="Checking", end="Manifest"');
   });
 
   it("still rejects fail-closed on parallel toolCalls starting at 2nd toolResult and suggests retryable range", async () => {
@@ -847,8 +960,7 @@ describe("zero-injection silent-toolCall boundary closure", () => {
     expect(firstTry.details?.ok).toBe(false);
     const errText = firstTry.content[0]?.text ?? "";
     expect(errText).toContain("Suggested range (closes tool pairs):");
-    expect(errText).toContain("First parallel payload");
-    expect(errText).toContain("Second parallel payload");
+    expect(errText).toContain('start="First", end="Second"');
 
     const retry = await compress(h.session, h.ctx, "cmp_par", {
       start: "tool: First parallel payload",
@@ -975,7 +1087,7 @@ describe("zero-injection silent-toolCall boundary closure", () => {
     expect(snap).toContain("- Billing queue audit (d:0, 2 msgs,");
     expect(snap).toContain("p:2)");
     expect(snap).toContain("- Block merge candidate: Auth schema audit -> Billing queue audit");
-    expect(snap).toContain("- Safe tail: Active trailing turn: keep inspecting");
+    expect(snap).toContain("- Safe tail: Active (");
     expect(hasZeroInjectionLeak(snap)).toBe(false);
   });
 });
