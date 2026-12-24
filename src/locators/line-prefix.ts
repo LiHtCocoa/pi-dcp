@@ -28,6 +28,9 @@ import {
 
 const ELLIPSIS_RE = /\.{3,}|\u2026/;
 const FMT = (text: string): string => text.replace(/~/g, String.fromCharCode(96));
+const SNAPSHOT_PREFIX_MIN_LEN = 4;
+const SNAPSHOT_PREFIX_MAX_LEN = 32;
+const SNAPSHOT_SCAN_LINES = 5;
 
 type RoleName = "user" | "assistant" | "tool" | "block";
 type Occurrence = "earliest" | "latest" | number;
@@ -66,12 +69,15 @@ const cleanBoundary = (text: string, maxLen: number): string => {
   return nextSpace > 0 ? flat.slice(0, nextSpace) : flat;
 };
 
-const snapshotLinePrefix = (text: string, maxLen = 140): string => {
+const boundedShortPrefix = (text: string, maxLen: number): string => {
   const flat = collapseWhitespace(text);
   if (flat.length <= maxLen) return flat;
-  const bounded = cleanBoundary(flat, maxLen);
-  if (bounded.length > 0 && bounded.length <= maxLen + 24) return bounded;
-  return flat.slice(0, maxLen).trimEnd();
+  const slice = flat.slice(0, maxLen);
+  const wordBoundary = slice.lastIndexOf(" ");
+  if (wordBoundary >= Math.floor(maxLen * 0.5)) {
+    return slice.slice(0, wordBoundary).trimEnd();
+  }
+  return slice.trimEnd();
 };
 
 const offPrompt = (): string =>
@@ -107,7 +113,7 @@ const inlinePrompt = (): string =>
 
 const linePrefixNudgeAction = (): string =>
   FMT(
-    "Consider folding completed ranges with ~compress~ using unique line-prefix anchors (optionally role-prefixed) from the visible timeline below.",
+    "Consider folding completed ranges with ~compress~ using the compact line-prefix anchors below (when an anchor ends with ~(occ:N)~, pass ~N~ as ~startOccurrence~/~endOccurrence~).",
   );
 
 const summaryDescription = (opts: StrategyReferenceOptions): string => {
@@ -474,6 +480,7 @@ const uniqueAnchorFromLine = (
   target: CleanSlotBody,
   pool: readonly CleanSlotBody[],
   rolesEnabled: boolean,
+  maxFormattedLen?: number,
 ): string | undefined => {
   const lineNorm = collapseWhitespace(line);
   if (!lineNorm || nonWhitespaceLength(lineNorm) < 1) return undefined;
@@ -481,6 +488,14 @@ const uniqueAnchorFromLine = (
   const capIndex = ellipsisMatch ? ellipsisMatch.index : lineNorm.length;
   const capped = lineNorm.slice(0, capIndex).trimEnd();
   if (!capped || hasForbiddenAnchorMetadata(capped)) return undefined;
+
+  const rolePrefixLen = rolesEnabled ? roleOf(target).length + 2 : 0;
+  const effectiveMaxLen =
+    maxFormattedLen !== undefined
+      ? Math.min(capped.length, maxFormattedLen - rolePrefixLen)
+      : capped.length;
+  if (effectiveMaxLen < 1) return undefined;
+
   const targetRole = rolesEnabled ? roleOf(target) : undefined;
   let maxLcp = 0;
   for (const body of pool) {
@@ -494,14 +509,19 @@ const uniqueAnchorFromLine = (
       if (!otherLine) continue;
       const lcp = commonPrefixLength(lineNorm, otherLine);
       if (lcp > maxLcp) maxLcp = lcp;
-      if (maxLcp >= lineNorm.length) break;
+      if (maxLcp >= effectiveMaxLen) break;
     }
-    if (maxLcp >= lineNorm.length) break;
+    if (maxLcp >= effectiveMaxLen) break;
   }
+
   const minLen = Math.max(1, maxLcp + 1);
-  const preferredLen = Math.min(capped.length, Math.max(minLen, 36));
-  const tryRange = (fromLen: number, toLen: number): string | undefined => {
-    for (let len = fromLen; len <= toLen; len++) {
+  if (minLen > effectiveMaxLen) return undefined;
+
+  const floorLen = Math.min(effectiveMaxLen, Math.max(minLen, SNAPSHOT_PREFIX_MIN_LEN));
+
+  if (/\s/.test(capped)) {
+    const wordCap = Math.min(effectiveMaxLen, floorLen + 16);
+    for (let len = floorLen; len <= wordCap; len++) {
       const atBoundary = len === capped.length || /\s/.test(lineNorm[len]);
       if (!atBoundary) continue;
       const candidate = lineNorm.slice(0, len).trimEnd();
@@ -514,38 +534,18 @@ const uniqueAnchorFromLine = (
         return formatAnchor(candidate, target, rolesEnabled);
       }
     }
-    return undefined;
-  };
-  const readableHit = tryRange(
-    preferredLen,
-    Math.min(capped.length, Math.max(preferredLen + 40, minLen + 24)),
-  );
-  if (readableHit) return readableHit;
-  // For spaceless lines (e.g. long JSON/URLs), prefer a readable bounded prefix before falling back.
-  if (minLen <= capped.length) {
-    const directLen = Math.min(capped.length, Math.max(minLen, 60));
-    const directCandidate = lineNorm.slice(0, directLen).trimEnd();
-    if (
-      directCandidate &&
-      !hasForbiddenAnchorMetadata(directCandidate) &&
-      isUniqueAnchorForBody(directCandidate, target.slotIndex, pool, rolesEnabled, target)
-    ) {
-      return formatAnchor(directCandidate, target, rolesEnabled);
-    }
   }
-  const minimalHit = tryRange(minLen, capped.length);
-  if (minimalHit) return minimalHit;
-  if (
-    minLen <= capped.length &&
-    isUniqueAnchorForBody(
-      lineNorm.slice(0, minLen).trimEnd(),
-      target.slotIndex,
-      pool,
-      rolesEnabled,
-      target,
-    )
-  ) {
-    return formatAnchor(lineNorm.slice(0, minLen).trimEnd(), target, rolesEnabled);
+
+  for (const len of [floorLen, minLen]) {
+    const candidate = lineNorm.slice(0, len).trimEnd();
+    if (
+      candidate &&
+      nonWhitespaceLength(candidate) >= 1 &&
+      !hasForbiddenAnchorMetadata(candidate) &&
+      isUniqueAnchorForBody(candidate, target.slotIndex, pool, rolesEnabled, target)
+    ) {
+      return formatAnchor(candidate, target, rolesEnabled);
+    }
   }
   return undefined;
 };
@@ -555,12 +555,13 @@ const uniqueAnchorsForBody = (
   pool: readonly CleanSlotBody[],
   rolesEnabled: boolean,
   maxCount = 2,
+  maxFormattedLen?: number,
 ): string[] => {
   if (!isEligibleBody(body)) return [];
   const out: string[] = [];
   for (const line of normalizedLines(body.matchText)) {
     if (!line) continue;
-    const candidate = uniqueAnchorFromLine(line, body, pool, rolesEnabled);
+    const candidate = uniqueAnchorFromLine(line, body, pool, rolesEnabled, maxFormattedLen);
     if (candidate && !out.includes(candidate)) out.push(candidate);
     if (out.length >= maxCount) break;
   }
@@ -677,6 +678,51 @@ const mapRangeFailureCode = (code: InternalFailureCode): string => {
   return code;
 };
 
+const shortestUniqueAnchorInLines = (
+  body: CleanSlotBody,
+  pool: readonly CleanSlotBody[],
+  rolesEnabled: boolean,
+  maxFormattedLen: number,
+  maxScanLines = SNAPSHOT_SCAN_LINES,
+): string | undefined => {
+  if (!isEligibleBody(body)) return undefined;
+  let scanned = 0;
+  let best: string | undefined;
+  for (const line of normalizedLines(body.matchText)) {
+    if (!line) continue;
+    scanned++;
+    const candidate = uniqueAnchorFromLine(line, body, pool, rolesEnabled, maxFormattedLen);
+    if (candidate) {
+      if (scanned === 1) return candidate;
+      if (!best || candidate.length < best.length) best = candidate;
+    }
+    if (scanned >= maxScanLines) break;
+  }
+  return best;
+};
+
+const numberedOccurrenceAnchorForBody = (
+  body: CleanSlotBody,
+  pool: readonly CleanSlotBody[],
+  maxPrefixLen: number,
+): string | undefined => {
+  for (const line of normalizedLines(body.matchText)) {
+    if (!line || hasForbiddenAnchorMetadata(line)) continue;
+    const ellipsisMatch = ELLIPSIS_RE.exec(line);
+    const clean = (ellipsisMatch ? line.slice(0, ellipsisMatch.index) : line).trimEnd();
+    if (!clean || hasForbiddenAnchorMetadata(clean)) continue;
+    const base = boundedShortPrefix(clean, maxPrefixLen);
+    if (!base || hasForbiddenAnchorMetadata(base)) continue;
+    const parsed = parseLinePrefixQuery(base, "anchor");
+    if (!parsed.ok) continue;
+    const { matches } = resolveMatchesForParsed(pool, parsed);
+    const idx = matches.findIndex((item) => item.slotIndex === body.slotIndex);
+    if (idx < 0) continue;
+    return matches.length === 1 ? base : `${base} (occ:${idx + 1})`;
+  }
+  return undefined;
+};
+
 const snapshotAnchorForBody = (
   body: CleanSlotBody,
   pool: readonly CleanSlotBody[],
@@ -686,30 +732,28 @@ const snapshotAnchorForBody = (
     const rawTitle = normalizedLines(body.title ?? "").find(
       (line) => line.length > 0 && !hasForbiddenAnchorMetadata(line),
     );
-    if (rawTitle) {
-      const capped = snapshotLinePrefix(rawTitle, 96);
-      if (isUniqueAnchorForBody(capped, body.slotIndex, pool, labelWithRole, body)) {
-        return formatAnchor(capped, body, labelWithRole);
+    if (rawTitle && rawTitle.length <= SNAPSHOT_PREFIX_MAX_LEN) {
+      if (isUniqueAnchorForBody(rawTitle, body.slotIndex, pool, labelWithRole, body)) {
+        return formatAnchor(rawTitle, body, labelWithRole);
       }
-      if (!labelWithRole && isUniqueAnchorForBody(capped, body.slotIndex, pool, true, body)) {
-        return formatAnchor(capped, body, true);
+      const roleTitle = formatAnchor(rawTitle, body, true);
+      if (
+        !labelWithRole &&
+        roleTitle.length <= SNAPSHOT_PREFIX_MAX_LEN &&
+        isUniqueAnchorForBody(rawTitle, body.slotIndex, pool, true, body)
+      ) {
+        return roleTitle;
       }
     }
   }
-  const [unique] = uniqueAnchorsForBody(body, pool, labelWithRole, 1);
-  if (unique) return snapshotLinePrefix(unique, 120);
+  const unique = shortestUniqueAnchorInLines(body, pool, labelWithRole, SNAPSHOT_PREFIX_MAX_LEN);
+  if (unique) return unique;
   if (!labelWithRole) {
-    const [roleUnique] = uniqueAnchorsForBody(body, pool, true, 1);
-    if (roleUnique) return snapshotLinePrefix(roleUnique, 120);
+    const roleUnique = shortestUniqueAnchorInLines(body, pool, true, SNAPSHOT_PREFIX_MAX_LEN);
+    if (roleUnique) return roleUnique;
   }
-  const firstLine = normalizedLines(body.matchText).find(
-    (line) => line.length > 0 && !hasForbiddenAnchorMetadata(line),
-  );
-  if (firstLine) {
-    const ellipsisMatch = ELLIPSIS_RE.exec(firstLine);
-    const clean = (ellipsisMatch ? firstLine.slice(0, ellipsisMatch.index) : firstLine).trimEnd();
-    if (clean) return formatAnchor(snapshotLinePrefix(clean, 120), body, labelWithRole);
-  }
+  const numbered = numberedOccurrenceAnchorForBody(body, pool, SNAPSHOT_PREFIX_MAX_LEN);
+  if (numbered) return numbered;
   return fallbackPrefixForBody(body, labelWithRole);
 };
 
@@ -1011,7 +1055,7 @@ export const linePrefixStrategy: LocatorStrategy = {
     for (const seg of topo.segments) {
       if (seg.kind === "block") {
         const label = anchorForSlot(seg.block.slotIndex);
-        if (label) segments.push(`[${snapshotLinePrefix(label, 64)}]`);
+        if (label) segments.push(`[${label}]`);
       } else {
         const count = seg.slots.length;
         segments.push(`[${count} ${count === 1 ? "msg" : "msgs"}]`);
