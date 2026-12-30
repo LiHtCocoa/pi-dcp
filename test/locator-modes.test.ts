@@ -169,6 +169,8 @@ describe("seq mode backward compatibility", () => {
   it("defaults to line-prefix and keeps explicit seq prompts, tool schema, markers, and compression identical to v2.0", async () => {
     expect(DEFAULT_PI_DCP_CONFIG.locator).toEqual({ mode: "line-prefix" });
     expect(formatDcpSystemPrompt("seq", false)).toBe(DCP_SYSTEM_PROMPT);
+    expect(DCP_SYSTEM_PROMPT).toContain('await tools.compress({ startId: "m3"');
+    expect(DCP_SYSTEM_PROMPT).toContain('api("compress")` prints the schema.');
     expect(formatDcpSystemPrompt("seq", true)).toBe(
       `${DCP_SYSTEM_PROMPT}\n\n${DCP_INLINE_REFERENCE_PROMPT}`,
     );

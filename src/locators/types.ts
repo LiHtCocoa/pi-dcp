@@ -18,6 +18,7 @@ export const LOCATOR_MODES: readonly LocatorMode[] = ["seq", "line-prefix"];
 export const DCP_SYSTEM_PROMPT = `This session uses \`compress\` to keep working context high-signal and within the configured token budget.
 
 - Mechanics: \`compress\` folds a chronological range of messages (\`mN\`) and/or top-level blocks (\`bK\`) into one summary block in active context. Raw history remains lossless in the session log. Ranges cannot overlap the current turn or split a \`toolCall\`/\`toolResult\` pair.
+- Example (codemode): \`await tools.compress({ startId: "m3", endId: "m9", title: "<short title>", summary: "<self-contained summary>" })\`; \`api("compress")\` prints the schema.
 - Summaries: A summary replaces its range in active context, so keep exact file paths, symbol names, decisions, open constraints, and user intent (quoting short directives verbatim).
 - Markers: \`@mN@\`, \`[DCP Block #bK ...]\`, and \`<dcp-system-reminder>\` are environment-injected metadata—never output, repeat, or invent them.
 - Pressure reminders are snapshots from the time they were sent. Always follow the latest visible ID space and compression results over older reminders.`;
