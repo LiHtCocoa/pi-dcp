@@ -7,7 +7,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { compress } from "../../src/compression.ts";
-import { DEFAULT_PI_DCP_CONFIG } from "../../src/config.ts";
+import { DCP_SYSTEM_PROMPT, DEFAULT_PI_DCP_CONFIG } from "../../src/config.ts";
 import type { TimelineSlot } from "../../src/history.ts";
 import { ranges, type RangeView } from "../../src/ranges.ts";
 import { buildCleanSlotBodies, type CleanSlotBody } from "../../src/locator.ts";
@@ -136,8 +136,11 @@ describe("line-prefix strategy identity and prompts", () => {
 
   it("keeps off-mode prompt within 15% of the seq baseline and leak-free", () => {
     const off = linePrefixStrategy.formatPrompt({ inlineMode: "off", allowSelf: false });
-    expect(off.length).toBeGreaterThanOrEqual(728);
-    expect(off.length).toBeLessThanOrEqual(984);
+    const baseline = DCP_SYSTEM_PROMPT.length;
+    expect(off.length).toBeGreaterThanOrEqual(Math.floor(baseline * 0.85));
+    expect(off.length).toBeLessThanOrEqual(Math.ceil(baseline * 1.15));
+    expect(off).toContain("await tools.compress({ start:");
+    expect(off).toContain('api("compress")` prints the schema.');
     expect(off).not.toContain("excerpts");
     expect(off).not.toContain("![[");
     expect(hasZeroInjectionLeak(off)).toBe(false);

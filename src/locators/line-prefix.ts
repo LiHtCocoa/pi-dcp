@@ -80,6 +80,7 @@ const offPrompt = (): string =>
       "This session uses ~compress~ to keep working context high-signal and within the configured token budget.",
       "",
       "- Mechanics: ~compress~ folds a chronological range of messages and/or top-level summary blocks into one summary block using ~start~ and ~end~ unique line-prefix anchors copied from visible lines (whitespace normalized; no ellipsis). Optional ~user:/assistant:/tool:/block:~ prefix scopes a match; ~startOccurrence~/~endOccurrence~ disambiguates repeats. Unresolved or ambiguous anchors fail closed. Raw history stays lossless. Ranges cannot overlap the current turn or split a ~toolCall~/~toolResult~ pair.",
+      '- Example (codemode): ~await tools.compress({ start: "<unique line prefix>", end: "<unique line prefix>", title: "<short title>", summary: "<self-contained summary>" })~; ~api("compress")~ prints the schema.',
       "- Summaries: Keep exact file paths, symbols, decisions, constraints, and user intent.",
       "- Metadata: DCP block headers and ~<dcp-system-reminder>~ blocks are environment metadata; never reuse them as anchors.",
       "- Pressure reminders are snapshots; follow the latest visible timeline and compression results.",
